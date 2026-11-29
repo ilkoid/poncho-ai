@@ -302,6 +302,54 @@ func TestEnrichRowStockCascade(t *testing.T) {
 	}
 }
 
+// TestEnrichRowStockValueWB — «Держит ₽ WB» и приоритет P1 по нему (правки 29.11):
+// произведение двух сырьёв одного WB-периметра; P1 больше не считается по оценке
+// товарного отчёта (invalidData-строки слепы на половину денег среза).
+func TestEnrichRowStockValueWB(t *testing.T) {
+	cfg := defaultConfig()
+	const today = "2026-11-09"
+	start := "2026-11-05" // 3 полных дня тишины → slow_start
+
+	withPrice := rawRow{
+		NmID: 1, Article: "32600010", Title: "Куртка детская тёплая", Subject: "Куртки",
+		FirstStock: &start, StockQty: int64Ptr(61), FunnelDays: intPtr(7),
+		PriceWB: floatPtr(25000),
+	}
+	r := EnrichRow(withPrice, cfg, today)
+	if r == nil {
+		t.Fatal("тишина 3 дня при остатке — slow_start, строка обязана быть")
+	}
+	if r.StockValueWB == nil || *r.StockValueWB != 1525000 {
+		t.Errorf("Держит ₽ WB = %v, want 1525000 (61 × 25000)", r.StockValueWB)
+	}
+	if r.P1Significant == nil || !*r.P1Significant {
+		t.Errorf("1,5 млн ≥ порога 1 млн → значимый остаток, got %v", r.P1Significant)
+	}
+	if r.Priority != "P1" {
+		t.Errorf("значимый остаток → P1, got %q", r.Priority)
+	}
+
+	// Нет цены → н/д: значимость не назначается даже при большой оценке
+	// товарного отчёта — P1 считается только по «Держит ₽ WB».
+	noPrice := withPrice
+	noPrice.NmID = 2
+	noPrice.PriceWB = nil
+	noPrice.StockValue = int64Ptr(5000000)
+	r2 := EnrichRow(noPrice, cfg, today)
+	if r2 == nil {
+		t.Fatal("строка без цены остаётся в вотчлисте")
+	}
+	if r2.StockValueWB != nil {
+		t.Errorf("нет цены → Держит ₽ WB = н/д, got %v", *r2.StockValueWB)
+	}
+	if r2.P1Significant != nil {
+		t.Errorf("нет цены → значимость н/д, got %v", *r2.P1Significant)
+	}
+	if r2.Priority != "P2" {
+		t.Errorf("без значимого остатка и критичных ошибок → P2, got %q", r2.Priority)
+	}
+}
+
 // TestEnrichRowMinSizesRatioGate — критерий входа презентации ОЭК (≥51% ряда):
 // выбитый ряд не мониторим как «нет заказов»; н/д-ряд входа не блокирует.
 func TestEnrichRowMinSizesRatioGate(t *testing.T) {

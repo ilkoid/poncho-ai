@@ -72,6 +72,7 @@ var reportColumns = []column{
 	{"Темп зак/д", 8, func(r *Row) interface{} { return pctCell(r.OrdersRate) }},
 	{"Запас дней", 8, func(r *Row) interface{} { return pctCell(r.DaysLeft) }},
 	{"Риск распродажи", 9, func(r *Row) interface{} { return triCell(r.FastSellRisk) }},
+	{"Держит ₽ WB", 12, func(r *Row) interface{} { return int64Cell(r.StockValueWB) }},
 	{"Остаток ₽ розн.", 11, func(r *Row) interface{} { return int64Cell(r.StockValue) }},
 	{"Значимый ост.", 8, func(r *Row) interface{} { return triCell(r.P1Significant) }},
 	{"Приоритет", 8, func(r *Row) interface{} { return r.Priority }},
@@ -191,7 +192,7 @@ func videoCell(r *Row) string {
 	return "—"
 }
 
-// availabilityRu — «Доступность товара» (оценка оборачиваемости WB, портал;
+// availabilityRu — «Доступность товара» (оценка оборачиваемости WB, товарный отчёт;
 // русские ярлыки — сваггер 11-analytics.yaml availabilityFilters) человеческим
 // языком для xlsx; в БД остаются сырые коды WB.
 func availabilityRu(code string) string {
@@ -542,8 +543,8 @@ func addSummarySheet(f *excelize.File, rows []Row, cfg *Config, snapshotDate, re
 		if r.FastSellRisk != nil && *r.FastSellRisk {
 			fastSell++
 		}
-		if r.StockValue != nil {
-			stockValues = append(stockValues, float64(*r.StockValue))
+		if r.StockValueWB != nil {
+			stockValues = append(stockValues, float64(*r.StockValueWB))
 		}
 		hypo[r.HypoCode]++
 	}
@@ -614,10 +615,10 @@ func addSummarySheet(f *excelize.File, rows []Row, cfg *Config, snapshotDate, re
 		row++
 	}
 
-	// Оценка остатков вотчлиста в розничных ценах (для калибровки порога P1
-	// «значимый остаток» — утверждают ОЭК+ДУА, вердикт С4/П4 семаудита).
+	// «Держит ₽ WB» вотчлиста (главный денежной показатель, решение 29.11) —
+	// для калибровки порога P1 «значимый остаток» (утверждают ОЭК+ДУА).
 	row++
-	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ОЦЕНКА ОСТАТКОВ В РОЗНИЧНЫХ ЦЕНАХ (НЕ СЕБЕСТОИМОСТЬ)")
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ДЕРЖИТ НА WB: ПОТЕНЦИАЛЬНАЯ ВЫРУЧКА МАРКЕТПЛЕЙСА, ₽")
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), labelStyle)
 	row++
 	sort.Float64s(stockValues)
@@ -702,7 +703,7 @@ func addLegendSheet(f *excelize.File, st *reportStyles, cfg *Config) {
 		{st.warn, "янтарный", "«Кампаний»: нет кампаний и нет открытий — карточку не находят."},
 		{st.warn, "янтарный", fmt.Sprintf("«Откр→Корз %%»: конверсия ниже %.0f%% при достоверности «ок» (открытий ≥150 за 7д).", cfg.Thresholds.ConvOpenCartPct)},
 		{st.warn, "янтарный", fmt.Sprintf("«Корз→Зак %%»: конверсия ниже %.0f%% при достоверности «ок».", cfg.Thresholds.ConvCartOrderPct)},
-		{st.bad, "красный", "«Приоритет P1»: значимый остаток (стоимость ≥ порога) ИЛИ критическая ошибка карточки — ускоренная эскалация (презентация ОЭК)."},
+		{st.bad, "красный", "«Приоритет P1»: значимый остаток («Держит ₽ WB» ≥ порога) ИЛИ критическая ошибка карточки — ускоренная эскалация (презентация ОЭК)."},
 		{st.gray, "н/д", "серым: данных нет (воронка/оценки не покрыли карточку) — не вердикт; «н/д ≠ 0» — ноль всегда фактический."},
 	}
 	if !cfg.Watch.SlowStartOnly() {

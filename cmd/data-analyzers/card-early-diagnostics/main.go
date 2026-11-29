@@ -436,6 +436,7 @@ func mockRows(cfg *Config, today string) []Row {
 			FirstPortal: &start, Opens7d: 98, Carts7d: 0, PhotoCount: 8, CharCount: 10,
 			Orders7d: int64Ptr(0), FunnelDays: intPtr(7),
 			PortalQty: int64Ptr(61), StockValue: int64Ptr(1500000), PortalAvail: "nonLiquid",
+			PriceWB: floatPtr(25000),
 			Sizes1C: intPtr(6), FboStorage: "Внуково", Feedbacks: 0, Questions: 0,
 			Campaigns: 0},
 		// Стоп-кейс: разгонялась (12 заказов за жизнь), тишина 4 дня → stall.
@@ -446,7 +447,7 @@ func mockRows(cfg *Config, today string) []Row {
 			PhotoCount: 9, CharCount: 15, StockQty: int64Ptr(140), StockSizes: intPtr(4),
 			Orders7d: int64Ptr(12), FunnelDays: intPtr(7),
 			Orders14: int64Ptr(64), Buyouts14: int64Ptr(20), Cancels14: int64Ptr(28),
-			StockValue: int64Ptr(320000), Feedbacks: 7, Questions: 2,
+			StockValue: int64Ptr(320000), PriceWB: floatPtr(2286), Feedbacks: 7, Questions: 2,
 			WhrQty: nil, Sizes1C: intPtr(6), FboStorage: "РВБ ФБО", Campaigns: 1},
 		// Скрытая из каталога (0 заказов → slow_start); описания нет.
 		{NmID: nmC, Article: "32599045", Title: "Сапоги демисезонные для девочки", Subject: "Сапоги",
@@ -463,7 +464,7 @@ func mockRows(cfg *Config, today string) []Row {
 			FirstPortal: &start, OrdersTotal: 2, LastOrder: strPtr(shiftDate(today, -6)), Opens7d: 40, Carts7d: 3,
 			PhotoCount: 2, CharCount: 9,
 			StockQty: int64Ptr(20), StockSizes: intPtr(2), Sizes1C: intPtr(6), FboStorage: "Внуково",
-			StockValue: int64Ptr(40000), Feedbacks: 1, Questions: 0,
+			StockValue: int64Ptr(40000), PriceWB: floatPtr(2000), Feedbacks: 1, Questions: 0,
 			PortalAvail: "balanced", Campaigns: 0},
 	}
 	rows := make([]Row, 0, len(raws))
@@ -476,6 +477,7 @@ func mockRows(cfg *Config, today string) []Row {
 }
 
 func int64Ptr(v int64) *int64 { return &v }
+func floatPtr(v float64) *float64 { return &v }
 func intPtr(v int) *int       { return &v }
 func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }

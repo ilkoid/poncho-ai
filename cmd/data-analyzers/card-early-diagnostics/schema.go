@@ -68,8 +68,9 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
     orders_rate_7d DOUBLE PRECISION,    -- заказов/день за 7д (воронка = спрос, вкл. отменённые)
     stock_days_left DOUBLE PRECISION,   -- запас в днях = остаток/темп; NULL при темпе 0 (не 0 и не ∞)
     fast_sell_risk BOOLEAN,             -- риск ранней распродажи: days_left < горизонта (решение о цене — ДУА)
-    stock_value_rub BIGINT,             -- оценка остатков в РОЗНИЧНЫХ ценах (stock_products.stock_sum), не себестоимость
-    p1_significant_stock BOOLEAN,       -- «значимый остаток»: stock_value_rub ≥ порога p1_stock_value_rub
+    stock_value_rub BIGINT,             -- оценка ВСЕГО товара артикула в розничных ценах WB (stock_products.stock_sum), не себестоимость
+    stock_value_wb_rub BIGINT,          -- «держит на WB»: остаток WB × цена WB (product_prices); nil = н/д (решение 29.11)
+    p1_significant_stock BOOLEAN,       -- «значимый остаток»: stock_value_wb_rub ≥ порога p1_stock_value_rub
     priority TEXT,                      -- P1 (значимый остаток ИЛИ критическая ошибка) | P2 (стандарт) | P3 (мало данных)
 
     -- Г. Итог
@@ -117,6 +118,12 @@ const migrateV11 = `ALTER TABLE analytical.card_health_daily
     ADD COLUMN IF NOT EXISTS p1_significant_stock BOOLEAN,
     ADD COLUMN IF NOT EXISTS priority TEXT`
 
+// migrateV12 — эволюция схемы v1.2 (правки 29.11 по итогам curl-проб и разбора
+// периметров): «Держит ₽ WB» — главный денежной показатель; P1 «значимый остаток»
+// переключён на него. Без DEFAULT: nil = н/д.
+const migrateV12 = `ALTER TABLE analytical.card_health_daily
+    ADD COLUMN IF NOT EXISTS stock_value_wb_rub BIGINT`
+
 // ensureSchema создаёт схему и таблицу, если их нет.
 func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 	stmts := []struct {
@@ -131,6 +138,7 @@ func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 		{"migrate_description_len", migrateDescriptionLen},
 		{"migrate_has_video", migrateHasVideo},
 		{"migrate_v11", migrateV11},
+		{"migrate_v12", migrateV12},
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(ctx, s.sql); err != nil {
@@ -160,7 +168,7 @@ INSERT INTO analytical.card_health_daily (
     funnel_days_7d, conv_open_cart_7d, conv_cart_order_7d, conv_reliability,
     buyout_pct_14d, buyout_orders_14d,
     orders_rate_7d, stock_days_left, fast_sell_risk,
-    stock_value_rub, p1_significant_stock, priority,
+    stock_value_rub, stock_value_wb_rub, p1_significant_stock, priority,
     updated_at
 ) VALUES (
     $1,$2,
@@ -176,7 +184,7 @@ INSERT INTO analytical.card_health_daily (
     $34,$35,$36,$37,
     $38,$39,
     $40,$41,$42,
-    $43,$44,$45,
+    $43,$44,$45,$46,
     TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 )
 ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
@@ -205,8 +213,8 @@ ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
     buyout_pct_14d = EXCLUDED.buyout_pct_14d, buyout_orders_14d = EXCLUDED.buyout_orders_14d,
     orders_rate_7d = EXCLUDED.orders_rate_7d, stock_days_left = EXCLUDED.stock_days_left,
     fast_sell_risk = EXCLUDED.fast_sell_risk,
-    stock_value_rub = EXCLUDED.stock_value_rub, p1_significant_stock = EXCLUDED.p1_significant_stock,
-    priority = EXCLUDED.priority,
+    stock_value_rub = EXCLUDED.stock_value_rub, stock_value_wb_rub = EXCLUDED.stock_value_wb_rub,
+    p1_significant_stock = EXCLUDED.p1_significant_stock, priority = EXCLUDED.priority,
     updated_at = EXCLUDED.updated_at`
 
 // trimRetentionSQL — срезы старше N дней (0 = не чистить).

@@ -34,8 +34,9 @@ type Row struct {
 	OrdersRate      *float64 // заказов/день за 7д (воронка)
 	DaysLeft        *float64 // запас в днях; nil при темпе 0
 	FastSellRisk    *bool    // дней запаса меньше горизонта
-	StockValue      *int64   // оценка остатков в розничных ценах, ₽
-	P1Significant   *bool    // «значимый остаток»; nil = стоимости нет
+	StockValue      *int64   // оценка ВСЕГО товара артикула в розничных ценах WB (товарный отчёт); nil = н/д
+	StockValueWB    *int64   // «держит на WB»: остаток WB × цена WB, ₽ — главный денежной показатель (решение 29.11)
+	P1Significant   *bool    // «значимый остаток» по «Держит ₽ WB»; nil = стоимости нет
 	Priority        string   // P1 | P2 | P3 ('' не бывает для строк среза)
 
 	// В. Факторы
@@ -72,7 +73,7 @@ func (r *Row) AnchorSourceRu() string {
 	case "stocks":
 		return "остаток WB"
 	case "stock_products":
-		return "портал"
+		return "товарный отчёт"
 	case "funnel_open":
 		return "первый показ"
 	case "cards_created":

@@ -6,8 +6,10 @@
 //     onec_goods дедуплицируется DISTINCT ON (article) по свежести (конвенция v1);
 //   - stocks_daily_warehouses — FBO-остатки: первый день qty>0 (якорь) и последний
 //     срез (сумма + размеры по chrt);
-//   - stock_products — портальный агрегат: первый срез stock_count>0 (якорь-fallback
-//     для карточек-«невидимок») и последний срез (количество + availability);
+//   - stock_products — товарный отчёт WB (API stocks-report/products, stockType=""
+//     = все склады: WB + склад продавца): первый срез stock_count>0 (якорь-fallback
+//     для карточек-«невидимок») и последний срез (количество + availability +
+//     stock_sum; availability=invalidData = «не рассчитано» → все три = н/д);
 //   - warehouse_remains — fallback размерных остатков (tech_size);
 //   - funnel_metrics_daily — первый open (якорь-fallback) + окно 7д
 //     (opens/carts/orders + дни со строками — признак «есть данные» для н/д≠0)
@@ -19,12 +21,15 @@
 //   - card_photos / card_characteristics — количества;
 //   - campaign_products ⋈ campaigns — живые кампании (статус из конфига);
 //   - onec_rests ⋈ onec_goods_sku-каскад — размеры 1С на складе каскада
-//     («РВБ ФБО» → «Внуково»): приоритет склада через unnest WITH ORDINALITY.
+//     («РВБ ФБО» → «Внуково»): приоритет склада через unnest WITH ORDINALITY;
+//   - product_prices — розничная цена WB последнего среза (discounted_price =
+//     цена сайта; fallback price) — множитель «Держит ₽ WB» (решение 29.11).
 package main
 
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -72,8 +77,9 @@ type rawRow struct {
 	StockSizes  *int   // stocks, последний срез
 	WhrQty      *int64 // warehouse_remains, последний срез
 	WhrSizes    *int   // warehouse_remains, последний срез
-	PortalQty   *int64 // stock_products, последний срез
-	StockValue  *int64 // stock_products.stock_sum — оценка остатков в розничных ценах
+	PortalQty   *int64 // stock_products, последний срез (invalidData → NULL)
+	StockValue  *int64 // stock_products.stock_sum — оценка ВСЕГО товара в розничных ценах WB; nil = н/д
+	PriceWB     *float64 // product_prices, последний срез: розничная цена WB (сайтовая)
 	PortalAvail string
 	Sizes1C     *int
 	FboStorage  string
@@ -128,8 +134,17 @@ whr_last AS (
     GROUP BY nm_id
 ),
 portal AS (
-    SELECT DISTINCT ON (nm_id) nm_id, stock_count, availability, stock_sum
+    -- invalidData = «не рассчитано» (проверено curl-пробами 29.11): WB сам не
+    -- посчитал строку — остаток и сумма такой строки н/д, а не ноль.
+    SELECT DISTINCT ON (nm_id) nm_id,
+           CASE WHEN availability = 'invalidData' THEN NULL ELSE stock_count END AS stock_count,
+           availability,
+           CASE WHEN availability = 'invalidData' THEN NULL ELSE stock_sum END AS stock_sum
     FROM public.stock_products ORDER BY nm_id, snapshot_date DESC
+),
+prices AS (
+    SELECT DISTINCT ON (nm_id) nm_id, COALESCE(discounted_price, price) AS p
+    FROM public.product_prices ORDER BY nm_id, snapshot_date DESC
 ),
 portal_first AS (
     SELECT nm_id, MIN(snapshot_date) AS d
@@ -206,7 +221,8 @@ SELECT p.nm_id, p.article, p.title, p.subject_name, p.category_1c, p.season_1c,
        sl.qty, sl.sizes, wl.qty, wl.sizes, po.stock_count, po.stock_sum, COALESCE(po.availability, ''),
        fp.sizes, COALESCE(fp.storage_name, ''),
        COALESCE(cm.cnt, 0),
-       COALESCE(fb.cnt, 0), COALESCE(qs.cnt, 0)
+       COALESCE(fb.cnt, 0), COALESCE(qs.cnt, 0),
+       pr.p
 FROM pop p
 LEFT JOIN stocks_first sf ON sf.nm_id = p.nm_id
 LEFT JOIN portal_first  pf ON pf.nm_id = p.nm_id
@@ -224,6 +240,7 @@ LEFT JOIN fbo_pick      fp ON fp.article = p.article
 LEFT JOIN camp          cm ON cm.nm_id = p.nm_id
 LEFT JOIN fb            fb ON fb.nm_id = p.nm_id
 LEFT JOIN qs            qs ON qs.nm_id = p.nm_id
+LEFT JOIN prices        pr ON pr.nm_id = p.nm_id
 `
 
 // loadRaw — выполняет сырую выборку и сканирует строки. buyoutFrom/today задают
@@ -261,6 +278,7 @@ func loadRaw(ctx context.Context, db *pgxpool.Pool, cfg *Config, funnelFrom, buy
 			&r.Sizes1C, &r.FboStorage,
 			&r.Campaigns,
 			&r.Feedbacks, &r.Questions,
+			&r.PriceWB,
 		); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
@@ -280,8 +298,9 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 	fullDays := FullDaysNoOrders(today, lastOrder, salesStart)
 
 	// Каскад суммарного остатка: первый источник с qty>0 (stocks → warehouse_remains
-	// → портал), иначе первый существующий (честный 0). Приоритет «положительности»
-	// важен для FBS-товаров: строки stocks есть, но FBO=0, а в портале остаток живой.
+	// → товарный отчёт), иначе первый существующий (честный 0). Приоритет
+	// «положительности» важен для FBS-товаров: строки stocks есть, но FBO=0,
+	// а в товарном отчёте остаток живой.
 	wbStock := pickPositive(r.StockQty, r.WhrQty, r.PortalQty)
 	if wbStock == nil {
 		wbStock = firstNonnull(r.StockQty, r.WhrQty, r.PortalQty)
@@ -329,9 +348,20 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 		v := *daysLeft < float64(cfg.Thresholds.FastSellHorizonDays)
 		fastSell = &v
 	}
+	// «Держит ₽ WB» — потенциальная выручка на маркетплейсе (решение 29.11:
+	// главный денежной показатель). Расчёт из двух сырьёв одного WB-периметра
+	// (остаток складов WB × розничная цена WB); нет цены или данных остатка = н/д.
+	var stockValueWB *int64
+	if wbStock != nil && r.PriceWB != nil {
+		v := int64(math.Round(float64(*wbStock) * *r.PriceWB))
+		stockValueWB = &v
+	}
+
+	// «Значимый остаток» — по главному показателю («Держит ₽ WB»): оценка
+	// товарного отчёта слепа на invalidData-строках и не видит половину денег.
 	var p1Significant *bool
-	if r.StockValue != nil {
-		v := *r.StockValue >= cfg.Thresholds.P1StockValueRub
+	if stockValueWB != nil {
+		v := *stockValueWB >= cfg.Thresholds.P1StockValueRub
 		p1Significant = &v
 	}
 	titleBad := TitleBad(r.Title, r.Subject, &cfg.Thresholds)
@@ -364,6 +394,7 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 		DaysLeft:        daysLeft,
 		FastSellRisk:    fastSell,
 		StockValue:      r.StockValue,
+		StockValueWB:    stockValueWB,
 		P1Significant:   p1Significant,
 		Priority:        priority,
 		IsShadowed:      r.IsShadowed,
@@ -450,7 +481,7 @@ func saveSnapshot(ctx context.Context, db *pgxpool.Pool, rows []Row) (int, error
 				r.FunnelDays, r.ConvOpenCart, r.ConvCartOrder, r.ConvReliability,
 				r.BuyoutPct, r.BuyoutOrders,
 				r.OrdersRate, r.DaysLeft, r.FastSellRisk,
-				r.StockValue, r.P1Significant, r.Priority)
+				r.StockValue, r.StockValueWB, r.P1Significant, r.Priority)
 		}
 		if err = tx.SendBatch(ctx, b).Close(); err != nil {
 			return 0, fmt.Errorf("insert chunk %d: %w", start, err)
@@ -552,7 +583,7 @@ func deref(s *string) string {
 }
 
 // pickPositive — первый указатель со значением >0 (каскад остатков: важен для
-// FBS-товаров с нулевым FBO, но живым портальным остатком).
+// FBS-товаров с нулевым FBO, но живым остатком товарного отчёта).
 func pickPositive(vals ...*int64) *int64 {
 	for _, v := range vals {
 		if v != nil && *v > 0 {
