@@ -16,6 +16,7 @@ import (
 
 // sendReport читает xlsx (path) и отправляет его вложением на адреса из EmailConfig.
 func sendReport(ctx context.Context, ec EmailConfig, path string, watchTotal, escalated int) error {
+	//nolint:gosec // путь — из нашего флага/конфига (config.yaml, --xlsx), не внешний ввод
 	xlsxBytes, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("чтение xlsx для вложения (%s): %w", path, err)

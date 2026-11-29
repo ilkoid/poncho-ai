@@ -2,6 +2,7 @@
 // из какого сырья (RAW, схема public) и как читать. Ключ = заголовок из
 // reportColumns, порядок строк — тот же: глоссарий генерируется из того же
 // списка и не может разойтись с колонками (тест TestGlossaryCoversAllColumns).
+// Ошибки excelize гасятся присваиванием в «_» — политика в шапке report.go.
 package main
 
 import (
@@ -173,7 +174,7 @@ var glossary = map[string]glossaryEntry{
 // reportColumns. Отсутствующее описание помечается явно (и роняет тест).
 func addGlossarySheet(f *excelize.File) {
 	sheet := "Глоссарий"
-	f.NewSheet(sheet)
+	_, _ = f.NewSheet(sheet)
 
 	title, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 14}})
 	head, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Color: "FFFFFF"},
@@ -181,14 +182,14 @@ func addGlossarySheet(f *excelize.File) {
 	bold, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
 	wrap, _ := f.NewStyle(&excelize.Style{Alignment: &excelize.Alignment{WrapText: true, Vertical: "top"}})
 
-	f.SetCellValue(sheet, "A1", "ГЛОССАРИЙ КОЛОНОК: СМЫСЛ — СЫРЬЁ — НЮАНСЫ")
-	f.SetCellStyle(sheet, "A1", "A1", title)
-	f.SetCellValue(sheet, "A2", "Сырьё — таблицы RAW (схема public) и расчёты. Порядок строк = порядок колонок отчёта.")
+	_ = f.SetCellValue(sheet, "A1", "ГЛОССАРИЙ КОЛОНОК: СМЫСЛ — СЫРЬЁ — НЮАНСЫ")
+	_ = f.SetCellStyle(sheet, "A1", "A1", title)
+	_ = f.SetCellValue(sheet, "A2", "Сырьё — таблицы RAW (схема public) и расчёты. Порядок строк = порядок колонок отчёта.")
 
 	row := 4
 	for i, h := range []string{"Колонка", "Что показывает", "Сырьё (RAW / расчёт)", "Нюансы чтения"} {
 		xSet(f, sheet, row, i+1, h)
-		f.SetCellStyle(sheet, fmt.Sprintf("%s%d", string(rune('A'+i)), row),
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", string(rune('A'+i)), row),
 			fmt.Sprintf("%s%d", string(rune('A'+i)), row), head)
 	}
 	row++
@@ -198,46 +199,46 @@ func addGlossarySheet(f *excelize.File) {
 			g = glossaryEntry{meaning: "⚠ НЕТ ОПИСАНИЯ — добавьте в glossary.go", source: "—", notes: "—"}
 		}
 		xSet(f, sheet, row, 1, c.header)
-		f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), bold)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), bold)
 		xSet(f, sheet, row, 2, g.meaning)
 		xSet(f, sheet, row, 3, g.source)
 		xSet(f, sheet, row, 4, g.notes)
 		for col := 'A'; col <= 'D'; col++ {
-			f.SetCellStyle(sheet, fmt.Sprintf("%c%d", col, row), fmt.Sprintf("%c%d", col, row), wrap)
+			_ = f.SetCellStyle(sheet, fmt.Sprintf("%c%d", col, row), fmt.Sprintf("%c%d", col, row), wrap)
 		}
-		f.SetRowHeight(sheet, row, 30)
+		_ = f.SetRowHeight(sheet, row, 30)
 		row++
 	}
 
-	f.SetColWidth(sheet, "A", "A", 18)
-	f.SetColWidth(sheet, "B", "B", 52)
-	f.SetColWidth(sheet, "C", "C", 52)
-	f.SetColWidth(sheet, "D", "D", 48)
+	_ = f.SetColWidth(sheet, "A", "A", 18)
+	_ = f.SetColWidth(sheet, "B", "B", 52)
+	_ = f.SetColWidth(sheet, "C", "C", 52)
+	_ = f.SetColWidth(sheet, "D", "D", 48)
 
 	// Смежные термины, звучащие рядом с отчётом, но не являющиеся колонками.
 	// Атрибуция обязательна: чей термин — WB / общепринятый / наш.
 	row += 1
 	xSet(f, sheet, row, 1, "СМЕЖНЫЕ ТЕРМИНЫ (не колонки отчёта)")
-	f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), title)
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), title)
 	row++
 	for i, h := range []string{"Термин", "Чей термин", "Смысл и связь с отчётом", ""} {
 		if h == "" {
 			continue
 		}
 		xSet(f, sheet, row, i+1, h)
-		f.SetCellStyle(sheet, fmt.Sprintf("%s%d", string(rune('A'+i)), row),
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", string(rune('A'+i)), row),
 			fmt.Sprintf("%s%d", string(rune('A'+i)), row), head)
 	}
 	row++
 	for _, t := range relatedTerms {
 		xSet(f, sheet, row, 1, t.term)
-		f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), bold)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), bold)
 		xSet(f, sheet, row, 2, t.whose)
 		xSet(f, sheet, row, 3, t.meaning)
 		for col := 'A'; col <= 'C'; col++ {
-			f.SetCellStyle(sheet, fmt.Sprintf("%c%d", col, row), fmt.Sprintf("%c%d", col, row), wrap)
+			_ = f.SetCellStyle(sheet, fmt.Sprintf("%c%d", col, row), fmt.Sprintf("%c%d", col, row), wrap)
 		}
-		f.SetRowHeight(sheet, row, 42)
+		_ = f.SetRowHeight(sheet, row, 42)
 		row++
 	}
 }
@@ -283,7 +284,7 @@ var availabilityCategories = []struct {
 // «Доступность товара» с разведением «от WB дословно» и «наша расшифровка».
 func addAvailabilitySheet(f *excelize.File) {
 	sheet := "Оценка WB"
-	f.NewSheet(sheet)
+	_, _ = f.NewSheet(sheet)
 
 	title, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 14}})
 	head, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Color: "FFFFFF"},
@@ -292,17 +293,17 @@ func addAvailabilitySheet(f *excelize.File) {
 	official, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true},
 		Alignment: &excelize.Alignment{WrapText: true, Vertical: "top"}})
 
-	f.SetCellValue(sheet, "A1", "ОЦЕНКА WB: «ДОСТУПНОСТЬ ТОВАРА»")
-	f.SetCellStyle(sheet, "A1", "A1", title)
-	f.SetCellValue(sheet, "A2", "Классификация и названия категорий — официальные, из документации API Wildberries (аналитика продавца).")
-	f.SetCellValue(sheet, "A3", "Это оценка самого маркетплейса, а не наша и не AI-агента. Расшифровки простыми словами — наши, в отдельной колонке.")
-	f.SetCellValue(sheet, "A4", "Значение приходит в отчёт из портала продавца WB (остатки → доступность); в базе хранится исходный код WB.")
+	_ = f.SetCellValue(sheet, "A1", "ОЦЕНКА WB: «ДОСТУПНОСТЬ ТОВАРА»")
+	_ = f.SetCellStyle(sheet, "A1", "A1", title)
+	_ = f.SetCellValue(sheet, "A2", "Классификация и названия категорий — официальные, из документации API Wildberries (аналитика продавца).")
+	_ = f.SetCellValue(sheet, "A3", "Это оценка самого маркетплейса, а не наша и не AI-агента. Расшифровки простыми словами — наши, в отдельной колонке.")
+	_ = f.SetCellValue(sheet, "A4", "Значение приходит в отчёт из портала продавца WB (остатки → доступность); в базе хранится исходный код WB.")
 
 	row := 6
 	for i, h := range []string{"Код API WB", "Название WB (официальное, дословно)", "Расшифровка (наша, для бизнеса)", "Практическое следствие (наше)"} {
 		xSet(f, sheet, row, i+1, h)
 		cell, _ := excelize.CoordinatesToCellName(i+1, row)
-		f.SetCellStyle(sheet, cell, cell, head)
+		_ = f.SetCellStyle(sheet, cell, cell, head)
 	}
 	row++
 	for _, c := range availabilityCategories {
@@ -311,17 +312,17 @@ func addAvailabilitySheet(f *excelize.File) {
 		xSet(f, sheet, row, 3, c.plain)
 		xSet(f, sheet, row, 4, c.effect)
 		cellB := fmt.Sprintf("B%d", row)
-		f.SetCellStyle(sheet, cellB, cellB, official)
+		_ = f.SetCellStyle(sheet, cellB, cellB, official)
 		for col := 'A'; col <= 'D'; col++ {
 			cell := fmt.Sprintf("%c%d", col, row)
-			f.SetCellStyle(sheet, cell, cell, wrap)
+			_ = f.SetCellStyle(sheet, cell, cell, wrap)
 		}
-		f.SetRowHeight(sheet, row, 30)
+		_ = f.SetRowHeight(sheet, row, 30)
 		row++
 	}
 
-	f.SetColWidth(sheet, "A", "A", 14)
-	f.SetColWidth(sheet, "B", "B", 30)
-	f.SetColWidth(sheet, "C", "C", 52)
-	f.SetColWidth(sheet, "D", "D", 48)
+	_ = f.SetColWidth(sheet, "A", "A", 14)
+	_ = f.SetColWidth(sheet, "B", "B", 30)
+	_ = f.SetColWidth(sheet, "C", "C", 52)
+	_ = f.SetColWidth(sheet, "D", "D", 48)
 }

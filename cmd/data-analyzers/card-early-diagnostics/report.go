@@ -4,6 +4,11 @@
 // Подсветка: дней без заказов 3-4 янтарь / 5-6 оранж / 7+ красный; сработавшие триггеры
 // (наименование, фото, размерный ряд, скрытость) — точечно. Лист «7+ дней» — кандидаты
 // на эскалацию. Лист «Сводка» — raw counts. Лист «Легенда» — свотчи теми же стилями.
+//
+// Политика ошибок рендера: вызовы excelize с аргументами, валидными по построению
+// (имена листов/ячеек — константы или CoordinatesToCellName), ошибок не дают —
+// возврат сознательно погашен присваиванием в «_» (явное игнорирование, errcheck).
+// Проверяются SaveAs, AutoFilter и вызовы с внешними данными (гиперссылка, картинка).
 package main
 
 import (
@@ -189,7 +194,7 @@ func newReportStyles(f *excelize.File) *reportStyles {
 func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, embed bool, snapshotDate, revision string) error {
 	f := excelize.NewFile()
 	sheet := "Вотчлист"
-	f.SetSheetName("Sheet1", sheet)
+	_ = f.SetSheetName("Sheet1", sheet)
 
 	st := newReportStyles(f)
 	ncol := len(reportColumns)
@@ -197,10 +202,10 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 	// ── Шапка и ширины ──
 	for i, c := range reportColumns {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
-		f.SetCellValue(sheet, cell, c.header)
-		f.SetCellStyle(sheet, cell, cell, st.header)
+		_ = f.SetCellValue(sheet, cell, c.header)
+		_ = f.SetCellStyle(sheet, cell, cell, st.header)
 		col, _ := excelize.ColumnNumberToName(i + 1)
-		f.SetColWidth(sheet, col, col, c.width)
+		_ = f.SetColWidth(sheet, col, col, c.width)
 	}
 
 	// ── Данные ──
@@ -216,7 +221,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 		}
 
 		if embed {
-			f.SetRowHeight(sheet, row, 56.4)
+			_ = f.SetRowHeight(sheet, row, 56.4)
 		}
 
 		// Миниатюра в колонке «Фото» (клик → полноразмерное фото). Плавающее
@@ -243,16 +248,18 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 		// Ссылка на полноразмерное фото.
 		if r.PhotoBig != "" {
 			linkCell, _ := excelize.CoordinatesToCellName(colIndexByHeader("Ссылка на фото"), row)
-			f.SetCellValue(sheet, linkCell, "фото")
-			f.SetCellHyperLink(sheet, linkCell, r.PhotoBig, "External")
-			f.SetCellStyle(sheet, linkCell, linkCell, st.link)
+			_ = f.SetCellValue(sheet, linkCell, "фото")
+			if err := f.SetCellHyperLink(sheet, linkCell, r.PhotoBig, "External"); err != nil {
+				fmt.Printf("WARN: hyperlink nm_id=%d: %v\n", r.NmID, err)
+			}
+			_ = f.SetCellStyle(sheet, linkCell, linkCell, st.link)
 		}
 
 		// pre_sales — серая строка целиком (info-категория, вне процесса 3/5/7).
 		if r.Signal == SignalPreSales {
 			start, _ := excelize.CoordinatesToCellName(1, row)
 			end, _ := excelize.CoordinatesToCellName(ncol, row)
-			f.SetCellStyle(sheet, start, end, st.muted)
+			_ = f.SetCellStyle(sheet, start, end, st.muted)
 		}
 
 		// Подсветка: дни без заказов (3-4 / 5-6 / 7+).
@@ -264,7 +271,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 			} else if r.FullDays >= 5 {
 				style = st.days5
 			}
-			f.SetCellStyle(sheet, dCell, dCell, style)
+			_ = f.SetCellStyle(sheet, dCell, dCell, style)
 		}
 
 		// Триггеры факторов.
@@ -286,7 +293,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 	}
 
 	// Закрепить шапку (строка 1) и колонку «Фото» (A).
-	f.SetPanes(sheet, &excelize.Panes{
+	_ = f.SetPanes(sheet, &excelize.Panes{
 		Freeze:      true,
 		XSplit:      1,
 		YSplit:      1,
@@ -319,17 +326,17 @@ func highlightCell(f *excelize.File, sheet string, row int, header string, bad, 
 	}
 	cell, _ := excelize.CoordinatesToCellName(colIndexByHeader(header), row)
 	if bad {
-		f.SetCellStyle(sheet, cell, cell, st.bad)
+		_ = f.SetCellStyle(sheet, cell, cell, st.bad)
 		return
 	}
-	f.SetCellStyle(sheet, cell, cell, st.warn)
+	_ = f.SetCellStyle(sheet, cell, cell, st.warn)
 }
 
 // addEscalationSheet — лист «7+ дней»: кандидаты на эскалацию руководителю ОЭК
 // (письмо гендира, п.5). Вычисляется на лету из счётчика дней — состояния нет.
 func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshotDate string) {
 	sheet := "7+ дней"
-	f.NewSheet(sheet)
+	_, _ = f.NewSheet(sheet)
 
 	esc := make([]Row, 0)
 	for _, r := range rows {
@@ -339,9 +346,9 @@ func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshot
 	}
 
 	title, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 14}})
-	f.SetCellValue(sheet, "A1", "ЭСКАЛАЦИЯ: 7+ ДНЕЙ БЕЗ ЗАКАЗОВ")
-	f.SetCellStyle(sheet, "A1", "A1", title)
-	f.SetCellValue(sheet, "A2", fmt.Sprintf("Карточек: %d — передаются руководителю ОЭК (процесс гендира, п.5). Дата среза: %s",
+	_ = f.SetCellValue(sheet, "A1", "ЭСКАЛАЦИЯ: 7+ ДНЕЙ БЕЗ ЗАКАЗОВ")
+	_ = f.SetCellStyle(sheet, "A1", "A1", title)
+	_ = f.SetCellValue(sheet, "A2", fmt.Sprintf("Карточек: %d — передаются руководителю ОЭК (процесс гендира, п.5). Дата среза: %s",
 		len(esc), snapshotDate))
 
 	// Те же колонки, что в «Вотчлисте» (кроме фото), начиная со строки 4.
@@ -355,10 +362,10 @@ func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshot
 		}
 		ci++
 		cell, _ := excelize.CoordinatesToCellName(ci, 4)
-		f.SetCellValue(sheet, cell, c.header)
-		f.SetCellStyle(sheet, cell, cell, st.header)
+		_ = f.SetCellValue(sheet, cell, c.header)
+		_ = f.SetCellStyle(sheet, cell, cell, st.header)
 		col, _ := excelize.ColumnNumberToName(ci)
-		f.SetColWidth(sheet, col, col, c.width)
+		_ = f.SetColWidth(sheet, col, col, c.width)
 	}
 	for i := range esc {
 		r := &esc[i]
@@ -381,7 +388,7 @@ func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshot
 // addSummarySheet — лист «Сводка»: raw counts без скора.
 func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string) {
 	sheet := "Сводка"
-	f.NewSheet(sheet)
+	_, _ = f.NewSheet(sheet)
 
 	titleStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 14}})
 	labelStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
@@ -414,10 +421,10 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 		hypo[r.HypoCode]++
 	}
 
-	f.SetCellValue(sheet, "A1", "РАННЯЯ ДИАГНОСТИКА: КАРТОЧКИ БЕЗ ЗАКАЗОВ")
-	f.SetCellStyle(sheet, "A1", "A1", titleStyle)
-	f.SetCellValue(sheet, "A2", "Срез "+snapshotDate+" — только карточки по критериям гендира (нет заказов N полных дней с начала продаж)")
-	f.SetCellValue(sheet, "A3", "Собрано утилитой card-early-diagnostics, ревизия кода: "+revision)
+	_ = f.SetCellValue(sheet, "A1", "РАННЯЯ ДИАГНОСТИКА: КАРТОЧКИ БЕЗ ЗАКАЗОВ")
+	_ = f.SetCellStyle(sheet, "A1", "A1", titleStyle)
+	_ = f.SetCellValue(sheet, "A2", "Срез "+snapshotDate+" — только карточки по критериям гендира (нет заказов N полных дней с начала продаж)")
+	_ = f.SetCellValue(sheet, "A3", "Собрано утилитой card-early-diagnostics, ревизия кода: "+revision)
 
 	stats := []struct {
 		label string
@@ -434,20 +441,20 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 		{"Без открытий за 7 дней (не видны)", noVis},
 	}
 	row := 4
-	f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "Показатель")
-	f.SetCellValue(sheet, fmt.Sprintf("B%d", row), "Кол-во")
-	f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("B%d", row), labelStyle)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "Показатель")
+	_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", row), "Кол-во")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("B%d", row), labelStyle)
 	row++
 	for _, s := range stats {
-		f.SetCellValue(sheet, fmt.Sprintf("A%d", row), s.label)
-		f.SetCellValue(sheet, fmt.Sprintf("B%d", row), s.value)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), s.label)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", row), s.value)
 		row++
 	}
 
 	// Распределение гипотез (отсортировано по частоте).
 	row++
-	f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ГЛАВНЫЕ ГИПОТЕЗЫ")
-	f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), labelStyle)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ГЛАВНЫЕ ГИПОТЕЗЫ")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), labelStyle)
 	row++
 	type hc struct {
 		code string
@@ -459,30 +466,30 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].n > list[j].n })
 	for _, h := range list {
-		f.SetCellValue(sheet, fmt.Sprintf("A%d", row), h.code)
-		f.SetCellValue(sheet, fmt.Sprintf("B%d", row), h.n)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), h.code)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", row), h.n)
 		row++
 	}
 
-	f.SetColWidth(sheet, "A", "A", 48)
-	f.SetColWidth(sheet, "B", "B", 12)
+	_ = f.SetColWidth(sheet, "A", "A", 48)
+	_ = f.SetColWidth(sheet, "B", "B", 12)
 }
 
 // addLegendSheet — лист «Легенда»: свотчи теми же ID стилей, что и подсветка.
 func addLegendSheet(f *excelize.File, st *reportStyles) {
 	sheet := "Легенда"
-	f.NewSheet(sheet)
+	_, _ = f.NewSheet(sheet)
 
 	titleStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 14}})
 	blockStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 12}})
 	wrapStyle, _ := f.NewStyle(&excelize.Style{Alignment: &excelize.Alignment{WrapText: true, Vertical: "top"}})
 
-	f.SetCellValue(sheet, "A1", "ЛЕГЕНДА ОТЧЁТА")
-	f.SetCellStyle(sheet, "A1", "A1", titleStyle)
+	_ = f.SetCellValue(sheet, "A1", "ЛЕГЕНДА ОТЧЁТА")
+	_ = f.SetCellStyle(sheet, "A1", "A1", titleStyle)
 
 	row := 3
-	f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ДНИ БЕЗ ЗАКАЗОВ (ПИСЬМО ГЕНДИРА: ОЦЕНКА НА 5-Й, ЭСКАЛАЦИЯ НА 7-Й)")
-	f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), blockStyle)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ДНИ БЕЗ ЗАКАЗОВ (ПИСЬМО ГЕНДИРА: ОЦЕНКА НА 5-Й, ЭСКАЛАЦИЯ НА 7-Й)")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), blockStyle)
 	row++
 	for _, h := range []struct {
 		style int
@@ -494,16 +501,16 @@ func addLegendSheet(f *excelize.File, st *reportStyles) {
 		{st.days7, "7+ дней", "эскалация руководителю ОЭК (п.5); лист «7+ дней»"},
 	} {
 		cell := fmt.Sprintf("A%d", row)
-		f.SetCellValue(sheet, cell, h.label)
-		f.SetCellStyle(sheet, cell, cell, h.style)
-		f.SetCellValue(sheet, fmt.Sprintf("B%d", row), h.text)
-		f.SetCellStyle(sheet, fmt.Sprintf("B%d", row), fmt.Sprintf("B%d", row), wrapStyle)
+		_ = f.SetCellValue(sheet, cell, h.label)
+		_ = f.SetCellStyle(sheet, cell, cell, h.style)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", row), h.text)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("B%d", row), fmt.Sprintf("B%d", row), wrapStyle)
 		row++
 	}
 	row++
 
-	f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ТРИГГЕРЫ ФАКТОРОВ")
-	f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), blockStyle)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ТРИГГЕРЫ ФАКТОРОВ")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), blockStyle)
 	row++
 	for _, h := range []struct {
 		style int
@@ -521,23 +528,23 @@ func addLegendSheet(f *excelize.File, st *reportStyles) {
 		{st.muted, "серая строка", "pre_sales: одобрено в 1С, карточка есть, но остатка не было — вне процесса 3/5/7."},
 	} {
 		cell := fmt.Sprintf("A%d", row)
-		f.SetCellValue(sheet, cell, h.label)
-		f.SetCellStyle(sheet, cell, cell, h.style)
-		f.SetCellValue(sheet, fmt.Sprintf("B%d", row), h.text)
-		f.SetCellStyle(sheet, fmt.Sprintf("B%d", row), fmt.Sprintf("B%d", row), wrapStyle)
-		f.SetRowHeight(sheet, row, 26)
+		_ = f.SetCellValue(sheet, cell, h.label)
+		_ = f.SetCellStyle(sheet, cell, cell, h.style)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", row), h.text)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("B%d", row), fmt.Sprintf("B%d", row), wrapStyle)
+		_ = f.SetRowHeight(sheet, row, 26)
 		row++
 	}
 	row++
 
 	// Пояснения колонок живут отдельным листом «Глоссарий» (полный словарь:
 	// смысл + сырьё + нюансы); здесь — только подсветка.
-	f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "Расшифровка всех колонок — лист «Глоссарий»")
-	f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), wrapStyle)
-	f.SetRowHeight(sheet, row, 26)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "Расшифровка всех колонок — лист «Глоссарий»")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), wrapStyle)
+	_ = f.SetRowHeight(sheet, row, 26)
 
-	f.SetColWidth(sheet, "A", "A", 22)
-	f.SetColWidth(sheet, "B", "B", 96)
+	_ = f.SetColWidth(sheet, "A", "A", 22)
+	_ = f.SetColWidth(sheet, "B", "B", 96)
 }
 
 // colIndexByHeader — 1-based индекс колонки по заголовку.
@@ -567,5 +574,5 @@ func sortRows(rows []Row) {
 // xSet — хелпер установки значения ячейки.
 func xSet(f *excelize.File, sheet string, row, col int, value interface{}) {
 	cell, _ := excelize.CoordinatesToCellName(col, row)
-	f.SetCellValue(sheet, cell, value)
+	_ = f.SetCellValue(sheet, cell, value)
 }

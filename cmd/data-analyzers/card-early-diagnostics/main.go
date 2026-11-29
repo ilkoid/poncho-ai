@@ -135,7 +135,7 @@ func main() {
 	}
 	fmt.Printf("  1С склады: %s\n", strings.Join(cfg.CascadeStorages(), " → "))
 	fmt.Printf("  Срез:      %s\n", today)
-	fmt.Printf("  Ревизия:   %s\n", codeRevision())
+	fmt.Printf("  Ревизия:   %s\n", codeRevision(ctx))
 	fmt.Println(sep)
 
 	start := time.Now()
@@ -145,7 +145,7 @@ func main() {
 		fmt.Println("\n  Режим --mock: генерация демо-xlsx без обращения к БД.")
 		rows := mockRows(cfg, today)
 		sortRows(rows)
-		if err := exportXLSX(rows, cfg.XLSX, cfg, nil, false, today, codeRevision()); err != nil {
+		if err := exportXLSX(rows, cfg.XLSX, cfg, nil, false, today, codeRevision(ctx)); err != nil {
 			log.Fatalf("  Ошибка экспорта: %v", err)
 		}
 		fmt.Printf("  → %s  (%d строк, %s)\n", cfg.XLSX, len(rows), time.Since(start).Round(time.Millisecond))
@@ -254,7 +254,7 @@ func main() {
 
 	// ── Экспорт ──
 	fmt.Printf("  Экспорт XLSX: %s...", cfg.XLSX)
-	if err := exportXLSX(rows, cfg.XLSX, cfg, photoBytes, embed, today, codeRevision()); err != nil {
+	if err := exportXLSX(rows, cfg.XLSX, cfg, photoBytes, embed, today, codeRevision(ctx)); err != nil {
 		log.Fatalf("  Экспорт: %v", err)
 	}
 	fmt.Println(" ok")
@@ -283,13 +283,13 @@ func main() {
 // утилиты: файл отчёта с одной датой может быть собран разной логикой
 // («мы эволюционируем»), ревизия делает сборку отличимой. При недоступном
 // git (не репо / не установлен) — «неизвестно», прогон не ломается.
-func codeRevision() string {
-	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+func codeRevision(ctx context.Context) string {
+	out, err := exec.CommandContext(ctx, "git", "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
 		return "неизвестно"
 	}
 	rev := strings.TrimSpace(string(out))
-	st, err := exec.Command("git", "status", "--porcelain",
+	st, err := exec.CommandContext(ctx, "git", "status", "--porcelain",
 		"cmd/data-analyzers/card-early-diagnostics").Output()
 	if err == nil && strings.TrimSpace(string(st)) != "" {
 		return rev + "+правки"
@@ -328,7 +328,7 @@ func printSummary(rows []Row) {
 
 // maybeMail отправляет готовый xlsx, когда email включён (config ИЛИ --mail).
 func maybeMail(ctx context.Context, cfg *Config, mailFlag bool, watchTotal, escalated int) {
-	if !(cfg.Email.Enabled || mailFlag) {
+	if !cfg.Email.Enabled && !mailFlag {
 		return
 	}
 	to := cfg.Email.Recipients.To
