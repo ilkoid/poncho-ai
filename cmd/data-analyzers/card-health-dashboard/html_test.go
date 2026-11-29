@@ -21,6 +21,12 @@ func testPayload() *payload {
 	rows[0].LastSupplyStatus = &st
 	sd := "2026-11-20"
 	rows[0].LastSupplyDate = &sd
+	pw := 5817.57
+	rows[0].PriceWB = &pw
+	disc := 44
+	rows[0].DiscountPct = &disc
+	pchg := true
+	rows[0].PriceChanged14d = &pchg
 	rows[1].Priority = "P3"
 	rows[2].TitleWB = "Кроссовки </script> инъекция"
 	return buildPayload(rows, "2026-11-29", "wb_data_test", testCfg())
@@ -94,6 +100,12 @@ func TestExportHTML(t *testing.T) {
 	for _, want := range []string{"Отменённых", "Размеров всего", "Доступно разм. %", "Посл. поставка", "Статус поставки", "Позиция в поиске"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("новая колонка v2.0 %q отсутствует в slow-only дашборде", want)
+		}
+	}
+	// v2.1: ценовой контекст — все 5 колонок не вырождены, остаются в slow-only.
+	for _, want := range []string{"Цена WB", "Цена Клуб WB", "Скидка %", "Цена ОЭК", "Переоценка 14д"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("ценовая колонка v2.1 %q отсутствует в slow-only дашборде", want)
 		}
 	}
 }

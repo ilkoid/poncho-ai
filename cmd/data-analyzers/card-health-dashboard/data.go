@@ -66,6 +66,14 @@ type SnapshotRow struct {
 	LastSupplyStatus *int     // statusID последней поставки (1-6, официальный enum WB)
 	SearchAvgPosDB   *float64 // средняя позиция в органике из СРЕЗА (колонка v2.0); nil = нет строки
 
+	// Ценовой контекст (v2.1 источника): сырьевые цены, БЕЗ производных —
+	// спред и прочие расчёты пользователь отверг.
+	PriceWB         *float64 // розничная цена WB (сайтовая, COALESCE(discounted_price, price))
+	PriceClubWB     *float64 // цена WB Клуба (club_discounted_price)
+	DiscountPct     *int     // скидка продавца, % — готовое поле WB (discount)
+	PriceOEK        *float64 // «Розничная цена ОЭК» — прямой тип цены 1С (onec_prices)
+	PriceChanged14d *bool    // цена WB менялась за 14д; nil = нет среза −14д (молодая цена)
+
 	TopHypothesis string
 
 	// Рендер-поля (из card_photos/campaign_stats/search_positions, в БД среза не живут).
@@ -223,6 +231,13 @@ type DashRow struct {
 	SupplyDate     *string  `json:"supply_d"` // последняя поставка; nil = н/д
 	SupplyStatus   string   `json:"supply_s"` // по-русски (официальный enum WB); "" = н/д
 	SearchAvgPosDB *float64 `json:"apos"`     // средняя позиция из среза; nil = н/д
+
+	// Ценовой контекст (v2.1): сырьевые цены без производных (спред отвергнут).
+	PriceWB         *float64 `json:"pwb"`   // цена WB (витринная); nil = н/д
+	PriceClubWB     *float64 `json:"pclub"` // цена WB Клуба; nil = н/д
+	DiscountPct     *int     `json:"disc"`  // скидка продавца, % (готовое поле WB)
+	PriceOEK        *float64 `json:"poek"`  // розничная цена ОЭК (1С); nil = н/д
+	PriceChanged14d *bool    `json:"pchg"`  // переоценка за 14д; nil = н/д (молодая цена)
 
 	// Итог.
 	Hypothesis string `json:"hypo"`
@@ -454,6 +469,12 @@ func toDashRow(r *SnapshotRow, cfg *Config) DashRow {
 		SupplyDate:     r.LastSupplyDate,
 		SupplyStatus:   supplyStatusRu(r.LastSupplyStatus),
 		SearchAvgPosDB: r.SearchAvgPosDB,
+
+		PriceWB:         r.PriceWB,
+		PriceClubWB:     r.PriceClubWB,
+		DiscountPct:     r.DiscountPct,
+		PriceOEK:        r.PriceOEK,
+		PriceChanged14d: r.PriceChanged14d,
 
 		Hypothesis: r.TopHypothesis,
 

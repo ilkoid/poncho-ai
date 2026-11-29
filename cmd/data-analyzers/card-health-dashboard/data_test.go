@@ -270,6 +270,9 @@ func TestDashRowNullSemantics(t *testing.T) {
 	if d.SupplyStatus != "" {
 		t.Fatalf("статус поставки без строки — «», получено %q", d.SupplyStatus)
 	}
+	if d.PriceWB != nil || d.PriceClubWB != nil || d.DiscountPct != nil || d.PriceOEK != nil || d.PriceChanged14d != nil {
+		t.Fatal("ценовой контекст v2.1 без строк цен — nil (н/д ≠ 0)")
+	}
 }
 
 // TestThresholdsJSONKeys — пороги уезжают в payload под yaml-именами

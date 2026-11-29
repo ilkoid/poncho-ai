@@ -26,7 +26,11 @@
 //   - card_photos / card_characteristics — количества;
 //   - campaign_products ⋈ campaigns — живые кампании (статус из конфига);
 //   - product_prices — розничная цена WB последнего среза (discounted_price =
-//     цена сайта; fallback price) — множитель «Держит ₽ WB» (решение 29.11).
+//     цена сайта; fallback price) — множитель «Держит ₽ WB» (решение 29.11)
+//     и сырьё колонок цены v2.1: клубная цена + скидка + факт переоценки 14д
+//     (сравнение с последним срезом ≤ сегодня−14; история с 2026-10-12);
+//   - onec_prices — «Розничная цена ОЭК» (тип цены 1С, последний срез;
+//     джойн goods.guid → good_guid; NULL = типа цены у товара нет).
 package main
 
 import (
@@ -82,6 +86,10 @@ type rawRow struct {
 	PortalQty        *int64   // stock_products, последний срез (invalidData → NULL) — только диагностика
 	StockValue       *int64   // stock_products.stock_sum — оценка ВСЕГО товара в розничных ценах WB; nil = н/д
 	PriceWB          *float64 // product_prices, последний срез: розничная цена WB (сайтовая)
+	PriceClubWB      *float64 // club_discounted_price того же среза; nil = нет строки/клубной цены
+	DiscountPct      *int     // discount того же среза (готовое поле WB); nil = нет строки
+	PricePrev        *float64 // product_prices, последний срез ≤ сегодня−14 (для факта переоценки)
+	PriceOEK         *float64 // 1С onec_prices, тип «Розничная цена ОЭК», последний срез; nil = типа нет
 	PortalAvail      string
 	LastSupplyDate   *string  // последняя поставка с nm (MAX create_date); NULL = нет в истории
 	LastSupplyStatus *int     // statusID той поставки (1-6, официальный enum WB)
@@ -111,7 +119,7 @@ pop AS (
            COALESCE(length(c.description), 0) AS description_len, -- length(text)=символы, не байты
            (NULLIF(c.video, '') IS NOT NULL) AS has_video,
            COALESCE(NULLIF(o.category_level2_name, ''), NULLIF(o.category_level1_name, ''), o.category) AS category_1c,
-           o.season AS season_1c, o.name_im
+           o.season AS season_1c, o.name_im, o.guid AS good_guid
     FROM public.cards c
     JOIN goods o ON o.article = c.vendor_code
     WHERE o.model_status = ANY($1::text[])
@@ -143,8 +151,30 @@ portal AS (
     FROM public.stock_products ORDER BY nm_id, snapshot_date DESC
 ),
 prices AS (
-    SELECT DISTINCT ON (nm_id) nm_id, COALESCE(discounted_price, price) AS p
+    -- Сырьё цен WB последнего среза (v2.1): сайтовая (fallback базовой — как в
+    -- множителе «Держит ₽ WB»), клубная и скидка — готовые поля, не расчёт.
+    SELECT DISTINCT ON (nm_id) nm_id,
+           COALESCE(discounted_price, price) AS p,
+           club_discounted_price AS club, discount AS disc
     FROM public.product_prices ORDER BY nm_id, snapshot_date DESC
+),
+prices_prev AS (
+    -- Последний срез ≤ сегодня−14 ($6 = today): точка сравнения для факта
+    -- переоценки. История срезов с 2026-10-12; нет строки = н/д, не «нет».
+    SELECT DISTINCT ON (nm_id) nm_id, COALESCE(discounted_price, price) AS p
+    FROM public.product_prices
+    WHERE snapshot_date <= to_char(to_date($6, 'YYYY-MM-DD') - INTERVAL '14 days', 'YYYY-MM-DD')
+    ORDER BY nm_id, snapshot_date DESC
+),
+oek AS (
+    -- «Розничная цена ОЭК» — ПРЯМОЙ тип цены 1С (onec_prices, найден 29.11),
+    -- последний срез по типу. Джойн по good_guid (guid справочника goods).
+    SELECT DISTINCT ON (good_guid) good_guid, price
+    FROM public.onec_prices
+    WHERE type_name = 'Розничная цена ОЭК'
+      AND snapshot_date = (SELECT MAX(snapshot_date) FROM public.onec_prices
+                           WHERE type_name = 'Розничная цена ОЭК')
+    ORDER BY good_guid
 ),
 supply_last AS (
     -- Последняя поставка, в которой ехал этот nm: джойн ПО ОБОИМ ключам
@@ -221,9 +251,9 @@ SELECT p.nm_id, p.article, p.title, p.subject_name, p.category_1c, p.season_1c,
        sl.qty, sl.sizes, st.total,
        po.stock_count, po.stock_sum, COALESCE(po.availability, ''),
        sup.d, sup.status_id, sp.avg_position,
+       pr.p, pr.club, pr.disc, prp.p, ok.price,
        COALESCE(cm.cnt, 0),
-       COALESCE(fb.cnt, 0), COALESCE(qs.cnt, 0),
-       pr.p
+       COALESCE(fb.cnt, 0), COALESCE(qs.cnt, 0)
 FROM pop p
 LEFT JOIN stocks_first sf ON sf.nm_id = p.nm_id
 LEFT JOIN funnel_first  ff ON ff.nm_id = p.nm_id
@@ -237,11 +267,13 @@ LEFT JOIN stocks_last   sl ON sl.nm_id = p.nm_id
 LEFT JOIN sizes_total   st ON st.nm_id = p.nm_id
 LEFT JOIN portal        po ON po.nm_id = p.nm_id
 LEFT JOIN supply_last   sup ON sup.nm_id = p.nm_id
-LEFT JOIN search_pos    sp ON sp.nm_id = p.nm_id
-LEFT JOIN camp          cm ON cm.nm_id = p.nm_id
-LEFT JOIN fb            fb ON fb.nm_id = p.nm_id
-LEFT JOIN qs            qs ON qs.nm_id = p.nm_id
-LEFT JOIN prices        pr ON pr.nm_id = p.nm_id
+	LEFT JOIN search_pos    sp ON sp.nm_id = p.nm_id
+	LEFT JOIN prices        pr ON pr.nm_id = p.nm_id
+	LEFT JOIN prices_prev   prp ON prp.nm_id = p.nm_id
+	LEFT JOIN oek           ok ON ok.good_guid = p.good_guid
+	LEFT JOIN camp          cm ON cm.nm_id = p.nm_id
+	LEFT JOIN fb            fb ON fb.nm_id = p.nm_id
+	LEFT JOIN qs            qs ON qs.nm_id = p.nm_id
 `
 
 // loadRaw — выполняет сырую выборку и сканирует строки. buyoutFrom/today задают
@@ -277,9 +309,9 @@ func loadRaw(ctx context.Context, db *pgxpool.Pool, cfg *Config, funnelFrom, buy
 			&r.StockQty, &r.StockSizes, &r.SizesTotal,
 			&r.PortalQty, &r.StockValue, &r.PortalAvail,
 			&r.LastSupplyDate, &r.LastSupplyStatus, &r.SearchAvgPos,
+			&r.PriceWB, &r.PriceClubWB, &r.DiscountPct, &r.PricePrev, &r.PriceOEK,
 			&r.Campaigns,
 			&r.Feedbacks, &r.Questions,
-			&r.PriceWB,
 		); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
@@ -352,6 +384,14 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 		stockValueWB = &v
 	}
 
+	// Ценовой контекст v2.1 (kb/27): колонки только сырьевые, без производных.
+	// Переоценка 14д — факт сравнения двух срезов; нет любого из них = н/д.
+	var priceChanged *bool
+	if r.PriceWB != nil && r.PricePrev != nil {
+		v := *r.PriceWB != *r.PricePrev
+		priceChanged = &v
+	}
+
 	// «Значимый остаток» — по главному показателю («Держит ₽ WB»): оценка
 	// товарного отчёта слепа на invalidData-строках и не видит половину денег.
 	var p1Significant *bool
@@ -412,6 +452,12 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 		LastSupplyDate:   r.LastSupplyDate,
 		LastSupplyStatus: r.LastSupplyStatus,
 		SearchAvgPos:     r.SearchAvgPos,
+
+		PriceWB:         r.PriceWB,
+		PriceClubWB:     r.PriceClubWB,
+		DiscountPct:     r.DiscountPct,
+		PriceOEK:        r.PriceOEK,
+		PriceChanged14d: priceChanged,
 	}
 
 	// Пороговые флаги конверсий считаются только при достаточной достоверности
@@ -474,6 +520,7 @@ func saveSnapshot(ctx context.Context, db *pgxpool.Pool, rows []Row) (int, error
 				r.HasVideo, r.CharCount,
 				r.WBStockTotal, r.SizesWB, r.SizesTotal, r.SizesAvailPct,
 				r.LastSupplyDate, r.LastSupplyStatus, r.SearchAvgPos,
+				r.PriceWB, r.PriceClubWB, r.DiscountPct, r.PriceOEK, r.PriceChanged14d,
 				r.StockAvail, r.Campaigns,
 				r.TopHypothesis,
 				r.Feedbacks, r.Questions,
@@ -546,6 +593,7 @@ type coverage struct {
 	SuppliesGoods int64  // строк supply_goods (история поставок)
 	SuppliesDate  string // самая поздняя create_date поставок
 	CardSizes     int64  // строк card_sizes (знаменатель целостности ряда)
+	ProductPrices int64  // строк product_prices (сырьё цен + множитель денег)
 	Cards         int64
 }
 
@@ -563,8 +611,9 @@ func loadCoverage(ctx context.Context, db *pgxpool.Pool) (coverage, error) {
 		  (SELECT COUNT(*) FROM public.supply_goods),
 		  (SELECT COALESCE(MAX(substring(create_date FROM 1 FOR 10)), '') FROM public.supplies),
 		  (SELECT COUNT(*) FROM public.card_sizes),
+		  (SELECT COUNT(*) FROM public.product_prices),
 		  (SELECT COUNT(*) FROM public.cards)`).
-		Scan(&c.StocksDate, &c.StocksQtyRows, &c.SuppliesGoods, &c.SuppliesDate, &c.CardSizes, &c.Cards)
+		Scan(&c.StocksDate, &c.StocksQtyRows, &c.SuppliesGoods, &c.SuppliesDate, &c.CardSizes, &c.ProductPrices, &c.Cards)
 	if err != nil {
 		return c, fmt.Errorf("coverage: %w", err)
 	}
@@ -578,6 +627,9 @@ func loadCoverage(ctx context.Context, db *pgxpool.Pool) (coverage, error) {
 	}
 	if c.CardSizes == 0 {
 		return c, fmt.Errorf("размерные ряды карточек пусты (card_sizes): критерий входа ≥51%% ряда деградирует — прогон остановлен")
+	}
+	if c.ProductPrices == 0 {
+		return c, fmt.Errorf("цены WB пусты (product_prices): загрузчик цен не отработал — колонки цен и «Держит ₽ WB» будут н/д")
 	}
 	return c, nil
 }

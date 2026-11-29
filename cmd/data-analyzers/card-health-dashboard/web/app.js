@@ -40,6 +40,7 @@ function sortVal(key, r) {
     case 'num': return 0;
     case 'photo': return 0;
     case 'fastrisk_txt': return r.fastrisk === null ? null : (r.fastrisk ? 1 : 0);
+    case 'pchg14': return r.pchg === null ? null : (r.pchg ? 1 : 0);
     case 'shadow_txt': return r.shadow === null ? null : (r.shadow ? 1 : 0);
     case 'supply_s': return r.supply_s === '' ? null : r.supply_s;
     case 'reliab': return r.reliab_raw === null ? null : (r.reliab_raw === 'ok' ? 1 : 0);
@@ -93,6 +94,8 @@ function rowsInView() {
 function pct1(v) { return v === null ? ND : v.toFixed(1); }
 function triTxt(v) { return v === null ? ND : (v ? 'да' : ''); }
 function intNd(v) { return v === null ? ND : fmtN(v); }
+/* цена числом «как отдал WB» (5817.57), без округления и локали — v2.1 */
+function priceNd(v) { return v === null ? ND : String(v); }
 
 function cellHTML(key, r, n) {
   const hl = r.hl;
@@ -150,6 +153,11 @@ function cellHTML(key, r, n) {
     case 'fastrisk_txt': return w(hl.fastrisk ? 'hl-bad' : '', triTxt(r.fastrisk));
     case 'sval_wb': return w(hl.p1 ? 'hl-bad' : '', intNd(r.sval_wb));
     case 'sval': return w('', intNd(r.sval));
+    case 'pwb': return w('', priceNd(r.pwb));
+    case 'pclub': return w('', priceNd(r.pclub));
+    case 'disc': return w('', intNd(r.disc));
+    case 'poek': return w('', priceNd(r.poek));
+    case 'pchg14': return w('', triTxt(r.pchg));
     case 'prio': return w('', `<span class="tag ${hl.p1 ? 'p1' : r.prio === 'P3' ? 'p3' : 'p2'}">${esc(r.prio)}</span>`);
     case 'hypo': return w('tl', esc(r.hypo));
     default: return w('', esc(r[key]));
@@ -455,6 +463,8 @@ function tipSection(title, rows) {
 
 function tipHTML(r) {
   const n = (v) => (v === null || v === undefined) ? null : fmtN(v);
+  // цены — числом как отдал WB (не форматировать)
+  const p = (v) => (v === null || v === undefined) ? null : String(v);
   return `<a class="rt-link" href="${wbCardURL(r.nm)}" target="_blank" rel="noopener">открыть карточку на WB ↗</a>` +
     tipSection('Идентификация', [
       ['Категория 1С', esc(r.cat1 || '—')],
@@ -471,6 +481,13 @@ function tipHTML(r) {
       ['Корзины 7д', n(r.carts)],
       ['Заказов всего', n(r.orders)],
       ['Отменённых заказов', n(r.cancels)],
+    ]) +
+    tipSection('Цены', [
+      ['Цена WB, ₽', p(r.pwb)],
+      ['Цена Клуб WB, ₽', p(r.pclub)],
+      ['Скидка, %', n(r.disc)],
+      ['Цена ОЭК, ₽', p(r.poek)],
+      ['Переоценка 14д', r.pchg === null ? null : (r.pchg ? 'да' : 'нет')],
     ]) +
     tipSection('Промо и поиск', [
       ['Кампаний', n(r.camps)],

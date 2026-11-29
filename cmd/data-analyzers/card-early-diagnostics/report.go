@@ -73,6 +73,11 @@ var reportColumns = []column{
 	{"Риск распродажи", 9, func(r *Row) interface{} { return triCell(r.FastSellRisk) }},
 	{"Держит ₽ WB", 12, func(r *Row) interface{} { return int64Cell(r.StockValueWB) }},
 	{"Остаток ₽ розн.", 11, func(r *Row) interface{} { return int64Cell(r.StockValue) }},
+	{"Цена WB", 10, func(r *Row) interface{} { return priceCell(r.PriceWB) }},
+	{"Цена Клуб WB", 11, func(r *Row) interface{} { return priceCell(r.PriceClubWB) }},
+	{"Скидка %", 8, func(r *Row) interface{} { return intCell(r.DiscountPct) }},
+	{"Цена ОЭК", 10, func(r *Row) interface{} { return priceCell(r.PriceOEK) }},
+	{"Переоценка 14д", 10, func(r *Row) interface{} { return triCell(r.PriceChanged14d) }},
 	{"Приоритет", 8, func(r *Row) interface{} { return r.Priority }},
 	{"Главная гипотеза", 44, func(r *Row) interface{} { return r.TopHypothesis }},
 	{"Ссылка на фото", 10, func(r *Row) interface{} { return "" }}, // hyperlink ставится отдельно
@@ -181,6 +186,14 @@ func pctCell(v *float64) interface{} {
 		return "н/д"
 	}
 	return strconv.FormatFloat(*v, 'f', 1, 64)
+}
+
+// priceCell — цена числом (₽ с дробью как отдал WB); nil = «н/д».
+func priceCell(v *float64) interface{} {
+	if v == nil {
+		return "н/д"
+	}
+	return *v
 }
 
 // triCell — трёхзначный bool: да / пусто / н/д (nil — нет данных, не «нет»).

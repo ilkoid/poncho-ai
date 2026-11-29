@@ -63,6 +63,13 @@ type Row struct {
 	LastSupplyStatus *int     // statusID той поставки (1-6, официальный enum WB)
 	SearchAvgPos     *float64 // средняя позиция в органике, последний срез; nil = нет строки
 
+	// В3. Цена (v2.1): только сырьё, совпавшее в сверках; производных нет.
+	PriceWB         *float64 // розничная цена WB (сайтовая, со скидкой продавца); nil = нет строки цены
+	PriceClubWB     *float64 // цена WB Клуба (club_discounted_price) — что видит подписчик; nil = нет строки
+	DiscountPct     *int     // скидка продавца, % (готовое поле WB); nil = нет строки
+	PriceOEK        *float64 // «Розничная цена ОЭК» (1С, onec_prices); nil = типа цены нет
+	PriceChanged14d *bool    // цена WB менялась за 14д (история срезов); nil = н/д (нет среза −14д)
+
 	// Г. Итог
 	TopHypothesis string
 	HypoCode      string // только для сводки xlsx, в БД не пишется

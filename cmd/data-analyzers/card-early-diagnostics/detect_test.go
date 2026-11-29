@@ -448,3 +448,74 @@ func TestEnrichRowFBOOnly(t *testing.T) {
 		t.Errorf("остаток = %v, want 45 (склады WB)", r.WBStockTotal)
 	}
 }
+
+// TestEnrichRowPriceBlock — ценовой контекст v2.1 (kb/27): колонки только
+// сырьевые; переоценка 14д = факт сравнения срезов, «нет точки −14д» = н/д
+// (не «нет»); отсутствие цены ОЭК не влияет на вход в срез.
+func TestEnrichRowPriceBlock(t *testing.T) {
+	cfg := defaultConfig()
+	const today = "2026-11-29"
+	start := "2026-11-18"
+	base := rawRow{
+		NmID: 749626137, Article: "12614032", Title: "Набор для новорожденных", Subject: "Комплекты",
+		FirstStock: &start, OrdersTotal: 0,
+		StockQty: int64Ptr(580), StockSizes: intPtr(2), SizesTotal: intPtr(2),
+		// Живой curl-пример 29.11 (сверка ручки «Цены и скидки» с витриной):
+		PriceWB: floatPtr(5817.57), PriceClubWB: floatPtr(5643.04),
+		DiscountPct: intPtr(39), PriceOEK: floatPtr(5817),
+		PricePrev: floatPtr(5817.57),
+	}
+	r := EnrichRow(base, cfg, today)
+	if r == nil {
+		t.Fatal("карточка обязана попасть в срез")
+	}
+	if r.PriceWB == nil || *r.PriceWB != 5817.57 {
+		t.Errorf("Цена WB = %v, want 5817.57", r.PriceWB)
+	}
+	if r.PriceClubWB == nil || *r.PriceClubWB != 5643.04 {
+		t.Errorf("Цена Клуб WB = %v, want 5643.04", r.PriceClubWB)
+	}
+	if r.DiscountPct == nil || *r.DiscountPct != 39 {
+		t.Errorf("Скидка %% = %v, want 39", r.DiscountPct)
+	}
+	if r.PriceOEK == nil || *r.PriceOEK != 5817 {
+		t.Errorf("Цена ОЭК = %v, want 5817", r.PriceOEK)
+	}
+	if r.PriceChanged14d == nil || *r.PriceChanged14d {
+		t.Errorf("Переоценка 14д = %v, want false (цена не менялась)", r.PriceChanged14d)
+	}
+
+	// Переоценка была: срез −14д отличается.
+	reraised := base
+	reraised.PricePrev = floatPtr(6200)
+	if r := EnrichRow(reraised, cfg, today); r.PriceChanged14d == nil || !*r.PriceChanged14d {
+		t.Errorf("Переоценка 14д = %v, want true (цена менялась)", r.PriceChanged14d)
+	}
+
+	// Нет точки −14д (молодая цена) — н/д, а не «нет».
+	noPrev := base
+	noPrev.PricePrev = nil
+	if r := EnrichRow(noPrev, cfg, today); r.PriceChanged14d != nil {
+		t.Errorf("Переоценка 14д = %v, want nil (н/д)", r.PriceChanged14d)
+	}
+
+	// Нет цены ОЭК — колонка н/д, карточка в срезе.
+	noOek := base
+	noOek.PriceOEK = nil
+	r = EnrichRow(noOek, cfg, today)
+	if r == nil || r.PriceOEK != nil {
+		t.Errorf("нет типа ОЭК: карточка в срезе, Цена ОЭК = н/д; got %+v", r)
+	}
+
+	// «Держит ₽ WB» по-прежнему от той же цены: 580 × 5817.57 = 3 374 190.
+	if r.StockValueWB == nil || *r.StockValueWB != 3374191 {
+		t.Errorf("Держит ₽ WB = %v, want 3374191 (580×5817,57 → Round)", derefI64(r.StockValueWB))
+	}
+}
+
+func derefI64(v *int64) int64 {
+	if v == nil {
+		return -1
+	}
+	return *v
+}
