@@ -292,7 +292,9 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 	}
 
 	signal := ClassifySignal(salesStart, fullDays, stock, r.OrdersTotal, &cfg.Watch)
-	if signal == "" {
+	// Режим популяции (семаудит kb/24, С4): фильтр до любых расчётов — срез дня
+	// не содержит «призраков», идемпотентность DELETE+INSERT не затронута.
+	if signal == "" || !cfg.Watch.SignalAllowed(signal) {
 		return nil
 	}
 

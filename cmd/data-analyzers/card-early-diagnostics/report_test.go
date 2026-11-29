@@ -74,6 +74,88 @@ func TestEscalationSheetColumnAlignment(t *testing.T) {
 	}
 }
 
+// TestReportColumnsSlowStartMode — набор колонок по режиму (семаудит kb/24):
+// slow-start-only убирает ровно вырожденные колонки, сохраняя порядок мастера;
+// дефолт = мастер бит-в-бит (совместимость); глоссарий покрывает активный набор.
+func TestReportColumnsSlowStartMode(t *testing.T) {
+	full := activeReportColumns(defaultConfig())
+	if len(full) != len(reportColumns) {
+		t.Fatalf("дефолт: activeReportColumns = %d колонок, want %d (мастер)", len(full), len(reportColumns))
+	}
+
+	slow := defaultConfig()
+	slow.Watch.Signals = []string{SignalSlowStart}
+	cols := activeReportColumns(slow)
+
+	excluded := map[string]bool{
+		"Сигнал": true, "Выкуп %": true, "Заказов 14д": true,
+		"Темп зак/д": true, "Запас дней": true, "Риск распродажи": true, "Вопросов": true,
+	}
+	if want := len(reportColumns) - len(excluded); len(cols) != want {
+		t.Errorf("slow-only: %d колонок, want %d", len(cols), want)
+	}
+	for _, c := range cols {
+		if excluded[c.header] {
+			t.Errorf("колонка %q должна быть исключена в slow-start-only", c.header)
+		}
+		if _, ok := glossary[c.header]; !ok {
+			t.Errorf("колонка %q: нет записи в glossary.go", c.header)
+		}
+	}
+	// Ядро ОЭК-диагностики на месте; отзывы остаются групповыми (вердикт С3).
+	for _, h := range []string{
+		"Дней без заказов", "Откр→Корз %", "Корз→Зак %", "Достоверн.",
+		"Рейтинг 0-10", "Отзывов (группа)", "Ряд WB/1С",
+		"Остаток ₽ розн.", "Приоритет", "Главная гипотеза",
+	} {
+		found := false
+		for _, c := range cols {
+			if c.header == h {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("slow-only: колонка %q обязана остаться", h)
+		}
+	}
+	// Порядок сохранён: активный набор — подпоследовательность мастера.
+	idx := 0
+	for _, c := range reportColumns {
+		if idx < len(cols) && c.header == cols[idx].header {
+			idx++
+		}
+	}
+	if idx != len(cols) {
+		t.Errorf("slow-only: порядок колонок расходится с мастером (%d/%d)", idx, len(cols))
+	}
+
+	// Сквозной рендер: шапка «Вотчлиста» идёт по активному набору (проводка cols
+	// через exportXLSX), а не по мастеру.
+	const today = "2026-11-09"
+	rows := mockRows(slow, today)
+	sortRows(rows)
+	path := filepath.Join(t.TempDir(), "slow-start.xlsx")
+	if err := exportXLSX(rows, path, slow, nil, false, today, "testrev"); err != nil {
+		t.Fatalf("exportXLSX (slow-only): %v", err)
+	}
+	f, err := excelize.OpenFile(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer f.Close()
+	for i, c := range cols {
+		got, _ := f.GetCellValue("Вотчлист", cellName(i+1, 1))
+		if got != c.header {
+			t.Errorf("Вотчлист col %d: заголовок = %q, want %q", i+1, got, c.header)
+		}
+	}
+	got, _ := f.GetCellValue("Вотчлист", cellName(len(cols)+1, 1))
+	if got != "" {
+		t.Errorf("Вотчлист col %d: лишняя колонка %q после активного набора", len(cols)+1, got)
+	}
+}
+
 // TestGlossaryCoversAllColumns — семантическое ядро: каждая колонка отчёта
 // обязана иметь глоссарий (смысл + сырьё). Новая колонка без описания роняет
 // тест раньше, чем уедет в рассылку.

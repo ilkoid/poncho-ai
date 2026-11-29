@@ -54,7 +54,7 @@ var reportColumns = []column{
 	{"Заказов 14д", 8, func(r *Row) interface{} { return int64Cell(r.BuyoutOrders) }},
 	{"Скрыта", 8, func(r *Row) interface{} { return shadowCell(r) }},
 	{"Рейтинг 0-10", 9, func(r *Row) interface{} { return ratingCell(r) }},
-	{"Отзывов", 8, func(r *Row) interface{} { return r.Feedbacks }},
+	{"Отзывов (группа)", 9, func(r *Row) interface{} { return r.Feedbacks }},
 	{"Вопросов", 8, func(r *Row) interface{} { return r.Questions }},
 	{"Длина назв.", 8, func(r *Row) interface{} { return r.TitleLen }},
 	{"Длина опис.", 8, func(r *Row) interface{} { return r.DescLen }},
@@ -77,6 +77,38 @@ var reportColumns = []column{
 	{"Приоритет", 8, func(r *Row) interface{} { return r.Priority }},
 	{"Главная гипотеза", 44, func(r *Row) interface{} { return r.TopHypothesis }},
 	{"Ссылка на фото", 10, func(r *Row) interface{} { return "" }}, // hyperlink ставится отдельно
+}
+
+// slowStartExcludedHeaders — колонки, вырожденные для популяции slow start
+// (семаудит kb/24, вердикт С1-С3, живой срез 29.11): «Сигнал» — константа режима;
+// выкуп недостижим (гард ≥50 заказов за 14д при ≤2 за жизнь; max buyout_orders
+// в срезе = 7); темп/запас/риск-распродажи при темпе ≈0 решений не несут
+// (fast_sell у 0,6% — артефакты микро-остатка); вопросы пограничны (1,9% строк).
+// «Отзывов (группа)» остаётся: 43% строк с историей работающих сестёр imt-группы.
+var slowStartExcludedHeaders = map[string]bool{
+	"Сигнал":          true,
+	"Выкуп %":         true,
+	"Заказов 14д":     true,
+	"Темп зак/д":      true,
+	"Запас дней":      true,
+	"Риск распродажи": true,
+	"Вопросов":        true,
+}
+
+// activeReportColumns — набор колонок по режиму: полный = мастер-список,
+// slow-start-only = без вырожденных. Таблица среза при этом остаётся
+// 46-колоночной (исключение — только слой xlsx).
+func activeReportColumns(cfg *Config) []column {
+	if !cfg.Watch.SlowStartOnly() {
+		return reportColumns
+	}
+	out := make([]column, 0, len(reportColumns))
+	for _, c := range reportColumns {
+		if !slowStartExcludedHeaders[c.header] {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func shadowCell(r *Row) string {
@@ -245,10 +277,12 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 	_ = f.SetSheetName("Sheet1", sheet)
 
 	st := newReportStyles(f)
-	ncol := len(reportColumns)
+	cols := activeReportColumns(cfg)
+	ncol := len(cols)
+	slowOnly := cfg.Watch.SlowStartOnly()
 
 	// ── Шапка и ширины ──
-	for i, c := range reportColumns {
+	for i, c := range cols {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
 		_ = f.SetCellValue(sheet, cell, c.header)
 		_ = f.SetCellStyle(sheet, cell, cell, st.header)
@@ -260,7 +294,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 	for i := range rows {
 		r := &rows[i]
 		row := i + 2
-		for ci, c := range reportColumns {
+		for ci, c := range cols {
 			val := c.value(r)
 			if c.header == "№" {
 				val = i + 1
@@ -276,7 +310,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 		// изображение не следует за Sort (ограничение Excel/excelize, см. readiness).
 		if embed {
 			if photoBytes, ok := photos[r.NmID]; ok && len(photoBytes) > 0 {
-				photoCell, _ := excelize.CoordinatesToCellName(colIndexByHeader("Фото"), row)
+				photoCell, _ := excelize.CoordinatesToCellName(colIndexByHeader(cols, "Фото"), row)
 				if err := f.AddPictureFromBytes(sheet, photoCell, &excelize.Picture{
 					Extension: ".jpg",
 					File:      photoBytes,
@@ -295,7 +329,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 
 		// Ссылка на полноразмерное фото.
 		if r.PhotoBig != "" {
-			linkCell, _ := excelize.CoordinatesToCellName(colIndexByHeader("Ссылка на фото"), row)
+			linkCell, _ := excelize.CoordinatesToCellName(colIndexByHeader(cols, "Ссылка на фото"), row)
 			_ = f.SetCellValue(sheet, linkCell, "фото")
 			if err := f.SetCellHyperLink(sheet, linkCell, r.PhotoBig, "External"); err != nil {
 				fmt.Printf("WARN: hyperlink nm_id=%d: %v\n", r.NmID, err)
@@ -312,7 +346,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 
 		// Подсветка: дни без заказов (3-4 / 5-6 / 7+).
 		if r.FullDays >= 3 {
-			dCell, _ := excelize.CoordinatesToCellName(colIndexByHeader("Дней без заказов"), row)
+			dCell, _ := excelize.CoordinatesToCellName(colIndexByHeader(cols, "Дней без заказов"), row)
 			style := st.days3
 			if r.FullDays >= 7 {
 				style = st.days7
@@ -323,44 +357,48 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 		}
 
 		// Триггеры факторов.
-		highlightCell(f, sheet, row, "Наименование WB", TitleBad(r.TitleWB, r.SubjectWB, &cfg.Thresholds),
+		highlightCell(f, sheet, cols, row, "Наименование WB", TitleBad(r.TitleWB, r.SubjectWB, &cfg.Thresholds),
 			TitleShort(r.TitleWB, &cfg.Thresholds), st)
-		highlightCell(f, sheet, row, "Фото шт.", false, r.PhotoCount < cfg.Thresholds.PhotoMin, st)
+		highlightCell(f, sheet, cols, row, "Фото шт.", false, r.PhotoCount < cfg.Thresholds.PhotoMin, st)
 		if r.SizesRatio != nil && *r.SizesRatio < cfg.Thresholds.SizesRatioMin {
-			highlightCell(f, sheet, row, "Ряд WB/1С", false, true, st)
+			highlightCell(f, sheet, cols, row, "Ряд WB/1С", false, true, st)
 		}
 		if r.IsShadowed != nil && *r.IsShadowed {
-			highlightCell(f, sheet, row, "Скрыта", true, false, st)
+			highlightCell(f, sheet, cols, row, "Скрыта", true, false, st)
 		}
 		if r.StockAvail == "nonLiquid" {
-			highlightCell(f, sheet, row, "Доступность", false, true, st)
+			highlightCell(f, sheet, cols, row, "Доступность", false, true, st)
 		}
 		if r.Opens7d == 0 && r.Campaigns == 0 && r.Signal != SignalPreSales {
-			highlightCell(f, sheet, row, "Кампаний", false, true, st)
+			highlightCell(f, sheet, cols, row, "Кампаний", false, true, st)
 		}
 
 		// Триггеры v1.1: конверсии ниже нормы — только при достоверности «ок»
 		// (на «низкой» вердиктов не даём, П5 семаудита); выкуп ниже нормы — при
-		// исполненном гарде заказов; риск распродажи; приоритет P1.
+		// исполненном гарде заказов; риск распродажи; приоритет P1. Выкуп и риск —
+		// только в полном режиме: колонок нет, а fast_sell в slow start — артефакт
+		// микро-остатка (семаудит kb/24, С2).
 		if r.ConvReliability != nil && *r.ConvReliability == ReliabilityOK {
 			if r.ConvOpenCart != nil && *r.ConvOpenCart < cfg.Thresholds.ConvOpenCartPct {
-				highlightCell(f, sheet, row, "Откр→Корз %", false, true, st)
+				highlightCell(f, sheet, cols, row, "Откр→Корз %", false, true, st)
 			}
 			if r.ConvCartOrder != nil && *r.ConvCartOrder < cfg.Thresholds.ConvCartOrderPct {
-				highlightCell(f, sheet, row, "Корз→Зак %", false, true, st)
+				highlightCell(f, sheet, cols, row, "Корз→Зак %", false, true, st)
 			}
 		}
-		if r.BuyoutPct != nil && *r.BuyoutPct < cfg.Thresholds.BuyoutMinPct {
-			highlightCell(f, sheet, row, "Выкуп %", false, true, st)
-		}
-		if r.FastSellRisk != nil && *r.FastSellRisk {
-			highlightCell(f, sheet, row, "Риск распродажи", true, false, st)
+		if !slowOnly {
+			if r.BuyoutPct != nil && *r.BuyoutPct < cfg.Thresholds.BuyoutMinPct {
+				highlightCell(f, sheet, cols, row, "Выкуп %", false, true, st)
+			}
+			if r.FastSellRisk != nil && *r.FastSellRisk {
+				highlightCell(f, sheet, cols, row, "Риск распродажи", true, false, st)
+			}
 		}
 		switch r.Priority {
 		case "P1":
-			highlightCell(f, sheet, row, "Приоритет", true, false, st)
+			highlightCell(f, sheet, cols, row, "Приоритет", true, false, st)
 		case "P3":
-			pCell, _ := excelize.CoordinatesToCellName(colIndexByHeader("Приоритет"), row)
+			pCell, _ := excelize.CoordinatesToCellName(colIndexByHeader(cols, "Приоритет"), row)
 			_ = f.SetCellStyle(sheet, pCell, pCell, st.gray)
 		}
 	}
@@ -384,20 +422,20 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 	// NB: ревизию НЕ пишем в docProps (SetDocProps) — панели Spreadsheets
 	// не переваривает сгенерированный excelize пустой узел lastModifiedBy;
 	// штамп живёт на листе «Сводка» (A3) и в консоли.
-	addEscalationSheet(f, rows, st, snapshotDate)
-	addSummarySheet(f, rows, snapshotDate, revision)
+	addEscalationSheet(f, cols, rows, st, snapshotDate)
+	addSummarySheet(f, rows, cfg, snapshotDate, revision)
 	addLegendSheet(f, st, cfg)
-	addGlossarySheet(f)
+	addGlossarySheet(f, cols)
 	addAvailabilitySheet(f)
 	return f.SaveAs(path)
 }
 
 // highlightCell — точечная подсветка ячейки колонки: красная (bad) или янтарная (warn).
-func highlightCell(f *excelize.File, sheet string, row int, header string, bad, warn bool, st *reportStyles) {
+func highlightCell(f *excelize.File, sheet string, cols []column, row int, header string, bad, warn bool, st *reportStyles) {
 	if !bad && !warn {
 		return
 	}
-	cell, _ := excelize.CoordinatesToCellName(colIndexByHeader(header), row)
+	cell, _ := excelize.CoordinatesToCellName(colIndexByHeader(cols, header), row)
 	if bad {
 		_ = f.SetCellStyle(sheet, cell, cell, st.bad)
 		return
@@ -407,7 +445,7 @@ func highlightCell(f *excelize.File, sheet string, row int, header string, bad, 
 
 // addEscalationSheet — лист «7+ дней»: кандидаты на эскалацию руководителю ОЭК
 // (письмо гендира, п.5). Вычисляется на лету из счётчика дней — состояния нет.
-func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshotDate string) {
+func addEscalationSheet(f *excelize.File, cols []column, rows []Row, st *reportStyles, snapshotDate string) {
 	sheet := "7+ дней"
 	_, _ = f.NewSheet(sheet)
 
@@ -429,7 +467,7 @@ func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshot
 	// (Фото) НЕ оставляют дыр — иначе значения уезжают от своих заголовков
 	// (находка аудита 09.11, P1).
 	ci := 0
-	for _, c := range reportColumns {
+	for _, c := range cols {
 		if c.header == "Фото" || c.header == "Ссылка на фото" {
 			continue
 		}
@@ -444,7 +482,7 @@ func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshot
 		r := &esc[i]
 		row := i + 5
 		cj := 0
-		for _, c := range reportColumns {
+		for _, c := range cols {
 			if c.header == "Фото" || c.header == "Ссылка на фото" {
 				continue
 			}
@@ -459,12 +497,13 @@ func addEscalationSheet(f *excelize.File, rows []Row, st *reportStyles, snapshot
 }
 
 // addSummarySheet — лист «Сводка»: raw counts без скора.
-func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string) {
+func addSummarySheet(f *excelize.File, rows []Row, cfg *Config, snapshotDate, revision string) {
 	sheet := "Сводка"
 	_, _ = f.NewSheet(sheet)
 
 	titleStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 14}})
 	labelStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
+	slowOnly := cfg.Watch.SlowStartOnly()
 
 	var slow, stall, pre, d34, d56, d7, shadowed, noVis, p1, p2, p3, fastSell int
 	hypo := map[string]int{}
@@ -511,17 +550,22 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 
 	_ = f.SetCellValue(sheet, "A1", "РАННЯЯ ДИАГНОСТИКА: КАРТОЧКИ БЕЗ ЗАКАЗОВ")
 	_ = f.SetCellStyle(sheet, "A1", "A1", titleStyle)
-	_ = f.SetCellValue(sheet, "A2", "Срез "+snapshotDate+" — только карточки по критериям гендира (нет заказов N полных дней с начала продаж)")
+	subtitle := "Срез " + snapshotDate + " — только карточки по критериям гендира (нет заказов N полных дней с начала продаж)"
+	if slowOnly {
+		// Семаудит kb/24, С4(ii): режим виден на листе — пустые stall-счётчики
+		// не читаются как «stall нет», а как «не собирается».
+		subtitle += " — режим slow-start-only (stall не собирается)"
+	}
+	_ = f.SetCellValue(sheet, "A2", subtitle)
 	_ = f.SetCellValue(sheet, "A3", "Собрано утилитой card-early-diagnostics, ревизия кода: "+revision)
 
-	stats := []struct {
+	type statRow struct {
 		label string
 		value int
-	}{
+	}
+	stats := []statRow{
 		{"Всего в вотчлисте", len(rows)},
 		{"Медленный старт: не разогналась, заказов ≤2 за жизнь", slow},
-		{"Остановка продаж: разгонялась, тишина ≥3 дней (stall)", stall},
-		{"Продажи не начались (pre_sales, info)", pre},
 		{"Дней без заказов 3–4", d34},
 		{"Дней без заказов 5–6 (повторная оценка)", d56},
 		{"Дней без заказов 7+ (эскалация)", d7},
@@ -530,7 +574,14 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 		{"Приоритет P1 (значимый остаток / критическая ошибка)", p1},
 		{"Приоритет P2 (стандартная диагностика)", p2},
 		{"Приоритет P3 (данных воронки нет — наблюдение)", p3},
-		{"Риск ранней распродажи (запас меньше горизонта)", fastSell},
+	}
+	if !slowOnly {
+		// Счётчики полного режима: в slow-start-only вырождены (семаудит kb/24, С4ii).
+		stats = append(stats,
+			statRow{"Остановка продаж: разгонялась, тишина ≥3 дней (stall)", stall},
+			statRow{"Продажи не начались (pre_sales, info)", pre},
+			statRow{"Риск ранней распродажи (запас меньше горизонта)", fastSell},
+		)
 	}
 	row := 4
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "Показатель")
@@ -636,11 +687,12 @@ func addLegendSheet(f *excelize.File, st *reportStyles, cfg *Config) {
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ТРИГГЕРЫ ФАКТОРОВ")
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), blockStyle)
 	row++
-	for _, h := range []struct {
+	type legendRow struct {
 		style int
 		label string
 		text  string
-	}{
+	}
+	triggers := []legendRow{
 		{st.bad, "красный", "«Скрыта»: WB скрыл карточку из каталога (isShadowed) — показов не будет."},
 		{st.bad, "красный", "«Наименование WB»: совсем короткое (<20 симв), однословное или совпадает с предметом (кейс «Ботинки»)."},
 		{st.warn, "янтарный", "«Наименование WB»: коротковатое (<25 симв)."},
@@ -650,12 +702,18 @@ func addLegendSheet(f *excelize.File, st *reportStyles, cfg *Config) {
 		{st.warn, "янтарный", "«Кампаний»: нет кампаний и нет открытий — карточку не находят."},
 		{st.warn, "янтарный", fmt.Sprintf("«Откр→Корз %%»: конверсия ниже %.0f%% при достоверности «ок» (открытий ≥150 за 7д).", cfg.Thresholds.ConvOpenCartPct)},
 		{st.warn, "янтарный", fmt.Sprintf("«Корз→Зак %%»: конверсия ниже %.0f%% при достоверности «ок».", cfg.Thresholds.ConvCartOrderPct)},
-		{st.warn, "янтарный", fmt.Sprintf("«Выкуп %%»: ниже %.0f%% (порог ОЗ26; считается только при ≥%d заказах за 14д).", cfg.Thresholds.BuyoutMinPct, cfg.Thresholds.BuyoutMinOrders)},
-		{st.bad, "красный", "«Риск распродажи»: запас в днях меньше горизонта — товар может распродаться до конца сезона; вопрос цены (решение ДУА), не сигнал «нет продаж»."},
 		{st.bad, "красный", "«Приоритет P1»: значимый остаток (стоимость ≥ порога) ИЛИ критическая ошибка карточки — ускоренная эскалация (презентация ОЭК)."},
 		{st.gray, "н/д", "серым: данных нет (воронка/оценки не покрыли карточку) — не вердикт; «н/д ≠ 0» — ноль всегда фактический."},
-		{st.muted, "серая строка", "pre_sales: одобрено в 1С, карточка есть, но остатка не было — вне процесса 3/5/7."},
-	} {
+	}
+	if !cfg.Watch.SlowStartOnly() {
+		// Колонки полного режима: в slow-start-only их в отчёте нет (семаудит kb/24).
+		triggers = append(triggers,
+			legendRow{st.warn, "янтарный", fmt.Sprintf("«Выкуп %%»: ниже %.0f%% (порог ОЗ26; считается только при ≥%d заказах за 14д).", cfg.Thresholds.BuyoutMinPct, cfg.Thresholds.BuyoutMinOrders)},
+			legendRow{st.bad, "красный", "«Риск распродажи»: запас в днях меньше горизонта — товар может распродаться до конца сезона; вопрос цены (решение ДУА), не сигнал «нет продаж»."},
+			legendRow{st.muted, "серая строка", "pre_sales: одобрено в 1С, карточка есть, но остатка не было — вне процесса 3/5/7."},
+		)
+	}
+	for _, h := range triggers {
 		cell := fmt.Sprintf("A%d", row)
 		_ = f.SetCellValue(sheet, cell, h.label)
 		_ = f.SetCellStyle(sheet, cell, cell, h.style)
@@ -676,9 +734,10 @@ func addLegendSheet(f *excelize.File, st *reportStyles, cfg *Config) {
 	_ = f.SetColWidth(sheet, "B", "B", 96)
 }
 
-// colIndexByHeader — 1-based индекс колонки по заголовку.
-func colIndexByHeader(header string) int {
-	for i, c := range reportColumns {
+// colIndexByHeader — 1-based индекс колонки по заголовку в АКТИВНОМ наборе
+// (режим slow-start-only исключает колонки — индекс мастера не совпадает).
+func colIndexByHeader(cols []column, header string) int {
+	for i, c := range cols {
 		if c.header == header {
 			return i + 1
 		}

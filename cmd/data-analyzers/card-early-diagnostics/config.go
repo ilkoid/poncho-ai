@@ -2,6 +2,8 @@
 package main
 
 import (
+	"fmt"
+
 	"github.com/ilkoid/poncho-ai/pkg/config"
 	"github.com/ilkoid/poncho-ai/pkg/email"
 )
@@ -81,6 +83,31 @@ type WatchConfig struct {
 	// IncludePreSales — включать info-строки pre_sales (одобрено, карточка есть,
 	// но продажы не начались — остатка никогда не было). В процесс 3/5/7 не входят.
 	IncludePreSales bool `yaml:"include_pre_sales"`
+
+	// Signals — режим популяции: какие сигналы собираются в срез. Пусто = все
+	// (полный режим, обратная совместимость). Пилот ОЭК на VPS2: [slow_start] —
+	// stall не собирается, из xlsx уходят колонки, вырожденные для slow start
+	// (семаудит kb/24). Допустимые значения: slow_start | stall | pre_sales.
+	Signals []string `yaml:"signals"`
+}
+
+// SignalAllowed — входит ли сигнал в разрешённые (пустой Signals = все разрешены).
+func (w *WatchConfig) SignalAllowed(signal string) bool {
+	if len(w.Signals) == 0 {
+		return true
+	}
+	for _, s := range w.Signals {
+		if s == signal {
+			return true
+		}
+	}
+	return false
+}
+
+// SlowStartOnly — режим slow-start-only: популяция сужена до slow_start
+// (управляет и набором колонок xlsx — семаудит kb/24).
+func (w *WatchConfig) SlowStartOnly() bool {
+	return len(w.Signals) == 1 && w.Signals[0] == SignalSlowStart
 }
 
 // ThresholdsConfig — пороги триггеров факторов (подсветка + гипотезы).
@@ -157,7 +184,23 @@ func loadConfig(path string) (*Config, error) {
 	if err := config.LoadYAML(path, cfg); err != nil {
 		return nil, err
 	}
+	if err := validateSignals(cfg.Watch.Signals); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// validateSignals — fail-fast на неизвестный сигнал: опечатка в yaml/CLI молча
+// сузила бы популяцию до пустой (тот же принцип, что битый конфиг — fatal).
+func validateSignals(signals []string) error {
+	for _, s := range signals {
+		switch s {
+		case SignalSlowStart, SignalStall, SignalPreSales:
+		default:
+			return fmt.Errorf("watch.signals: неизвестный сигнал %q (допустимо slow_start|stall|pre_sales)", s)
+		}
+	}
+	return nil
 }
 
 // defaultConfig возвращает конфигурацию по умолчанию.

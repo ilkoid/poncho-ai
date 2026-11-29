@@ -326,6 +326,44 @@ func TestEnrichRowMinSizesRatioGate(t *testing.T) {
 	}
 }
 
+// TestEnrichRowSignalFilter — режим популяции (семаудит kb/24, С4): signals=[slow_start]
+// отсекает stall/pre_sales до любых расчётов; пустой Signals = все (совместимость).
+func TestEnrichRowSignalFilter(t *testing.T) {
+	cfg := defaultConfig()
+	const today = "2026-11-09"
+	start := "2026-11-05"
+	mk := func(ordersTotal int64) *Row {
+		return EnrichRow(rawRow{
+			NmID: 7, Article: "32600007", Title: "Ботинки зимние для мальчика", Subject: "Ботинки",
+			FirstStock: &start, StockQty: int64Ptr(30), OrdersTotal: ordersTotal,
+			Sizes1C: intPtr(6), StockSizes: intPtr(4), FboStorage: "Внуково",
+		}, cfg, today)
+	}
+
+	// Дефолт (Signals пуст) — оба сигнала проходят: регресс совместимости.
+	if r := mk(0); r == nil || r.Signal != SignalSlowStart {
+		t.Errorf("дефолт: slow_start должен проходить, got %v", r)
+	}
+	if r := mk(12); r == nil || r.Signal != SignalStall {
+		t.Errorf("дефолт: stall должен проходить, got %v", r)
+	}
+
+	// slow-start-only: stall отсекается до расчётов.
+	cfg.Watch.Signals = []string{SignalSlowStart}
+	if r := mk(0); r == nil || r.Signal != SignalSlowStart {
+		t.Errorf("slow-only: slow_start должен проходить, got %v", r)
+	}
+	if r := mk(12); r != nil {
+		t.Errorf("slow-only: stall не должен попадать в срез, got %+v", r.NmID)
+	}
+
+	// pre_sales тоже фильтруется: якоря нет, IncludePreSales включён.
+	cfg.Watch.IncludePreSales = true
+	if r := EnrichRow(rawRow{NmID: 8, Article: "32600008"}, cfg, today); r != nil {
+		t.Errorf("slow-only: pre_sales не должен попадать в срез, got %+v", r.NmID)
+	}
+}
+
 func TestEnrichRowFBSPortalStock(t *testing.T) {
 	// FBS-нюанс каскада: строки stocks есть, но FBO=0, а в портале остаток живой —
 	// товар доступен к покупке, остаток берём из портала (не теряем карточку).

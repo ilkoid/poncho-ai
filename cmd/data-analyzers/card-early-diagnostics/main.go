@@ -9,6 +9,9 @@
 // v1.1 — факторы ОЭК (семаудит kb/business-logic/22): конверсии воронки, выкуп
 // среди завершённых заказов, темп/дни запаса, приоритет P1/P2/P3, стоимость
 // остатков в розничных ценах, отзывы/вопросы, рейтинг карточки из item_ratings.
+// Режим slow-start-only (семаудит kb/24): watch.signals/--signals [slow_start] —
+// популяция без stall, xlsx без вырожденных для slow start колонок; срез
+// остаётся 46-колоночным.
 //
 // Основа — collection-readiness (донор стилевой машины xlsx, фото, почты); тут другой
 // двигатель: якорь начала продаж, счётчик полных дней, дерево гипотез.
@@ -50,6 +53,9 @@ Options:
   --xlsx PATH       Выходной xlsx (пусто → card-diagnostics-YYYYMMDD.xlsx)
   --db NAME         БД (overrides storage.pg_database; напр. wb_data_prod)
   --years A,B       Годы коллекции, 2- или 4-значные (26 или 2026; overrides config)
+  --signals LIST    Сигналы популяции: slow_start,stall,pre_sales (overrides config;
+                    пусто = все; [slow_start] — режим пилота ОЭК, xlsx без вырожденных
+                    для slow start колонок, семаудит kb/24)
   --limit N         Ограничить вотчлист (0 = все; для отладки)
   --dry-run         Read-only: без DDL и записи в БД (реализм без side-эффектов)
   --mock            Демо-xlsx без БД (дымовой тест рендера)
@@ -60,8 +66,9 @@ Options:
 Examples:
   %s --db wb_data_test                       # полный цикл в тест-БД
   %s --dry-run --db wb_data_prod             # read-only контрольный прогон по прод-данным
+  %s --db wb_data_prod --signals slow_start  # пилот ОЭК: slow-start-only
   %s --mock
-`, os.Args[0], os.Args[0], os.Args[0], os.Args[0])
+`, os.Args[0], os.Args[0], os.Args[0], os.Args[0], os.Args[0])
 }
 
 func main() {
@@ -70,6 +77,7 @@ func main() {
 	xlsxPath := flag.String("xlsx", "", "Выходной xlsx (overrides config)")
 	dbName := flag.String("db", "", "БД (overrides storage.pg_database)")
 	yearsStr := flag.String("years", "", "Годы коллекции через запятую, 2- или 4-значные (26 или 2026; overrides config)")
+	signalsStr := flag.String("signals", "", "Сигналы популяции: slow_start,stall,pre_sales (overrides config; пусто = все)")
 	limit := flag.Int("limit", 0, "Ограничить вотчлист (0 = все)")
 	dryRun := flag.Bool("dry-run", false, "Read-only: без DDL и записи в БД")
 	mock := flag.Bool("mock", false, "Демо-xlsx без БД")
@@ -107,6 +115,12 @@ func main() {
 	if *yearsStr != "" {
 		cfg.Watch.AllowedYears = parseIntList(*yearsStr)
 	}
+	if *signalsStr != "" {
+		cfg.Watch.Signals = parseSignalList(*signalsStr)
+		if err := validateSignals(cfg.Watch.Signals); err != nil {
+			log.Fatalf("  %v", err)
+		}
+	}
 
 	today := todayMoscow() // один вызов: имя файла и snapshot_date не разъезжаются через полночь
 	if cfg.XLSX == "" {
@@ -131,6 +145,11 @@ func main() {
 	fmt.Printf("  База:      %s%s\n", cfg.Storage.DisplayDB(), map[bool]string{true: " (dry-run: только чтение)", false: ""}[*dryRun])
 	fmt.Printf("  Критерий:  без заказов ≥%d полных дней (stall ≥%d)\n",
 		cfg.Watch.NoOrdersDays, cfg.Watch.StallDays)
+	if cfg.Watch.SlowStartOnly() {
+		fmt.Println("  Режим:     slow-start-only (stall не собирается; xlsx без вырожденных колонок)")
+	} else if len(cfg.Watch.Signals) > 0 {
+		fmt.Printf("  Режим:     сигналы %s\n", strings.Join(cfg.Watch.Signals, ","))
+	}
 	if len(cfg.Watch.AllowedYears) > 0 {
 		fmt.Printf("  Коллекция: годы %s (символы 2-3 артикула)\n", joinYears(cfg.Watch.AllowedYears))
 	} else {
@@ -354,6 +373,18 @@ func maybeMail(ctx context.Context, cfg *Config, mailFlag bool, watchTotal, esca
 		log.Fatalf("  %v", err)
 	}
 	fmt.Println("  ok — письмо отправлено.")
+}
+
+// parseSignalList — "slow_start,stall" → ["slow_start","stall"] (тримминг пробелов).
+func parseSignalList(s string) []string {
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // shiftDate — дата ±N дней в каноническом формате.

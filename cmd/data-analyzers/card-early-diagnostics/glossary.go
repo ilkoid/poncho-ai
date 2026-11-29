@@ -131,10 +131,10 @@ var glossary = map[string]glossaryEntry{
 		source:  "item_ratings.card_rating (ручка /api/analytics/v2/item-rating; 0 → н/д = оценки нет)",
 		notes:   "НЕ покупательский рейтинг: бывает 10 у карточек без единого заказа; покупательские оценки — feedbackRating, для остановки продаж. Покрытие ~99% парка",
 	},
-	"Отзывов": {
-		meaning: "отзывов покупателей за жизнь карточки",
-		source:  "feedbacks: COUNT(*) по product_nm_id",
-		notes:   "0 = правда ноль (таблица полная); для медленного старта почти всегда 0 — колонка на вырост (slow movers)",
+	"Отзывов (группа)": {
+		meaning: "отзывы уровня ОБЪЕДИНЁННОЙ карточки (imt-группа: цвет/размер одной модели); у nm без своих заказов — история работающих сестёр",
+		source:  "feedbacks: COUNT(*) по product_nm_id (WB привязывает отзывы к группе — семаудит kb/24, С3)",
+		notes:   "дизамбигуатор slow start: 0 = новинка без истории; >0 = размер/цвет РАБОТАЮЩЕЙ модели — проблема локальна (этот nm, не карточка в целом); окно выгрузки ~8 недель, не «за жизнь»",
 	},
 	"Вопросов": {
 		meaning: "вопросов покупателей за жизнь карточки",
@@ -242,8 +242,9 @@ var glossary = map[string]glossaryEntry{
 }
 
 // addGlossarySheet — лист «Глоссарий»: по строке на колонку отчёта, в порядке
-// reportColumns. Отсутствующее описание помечается явно (и роняет тест).
-func addGlossarySheet(f *excelize.File) {
+// активного набора (в slow-start-only — без исключённых колонок). Отсутствующее
+// описание помечается явно (и роняет тест).
+func addGlossarySheet(f *excelize.File, cols []column) {
 	sheet := "Глоссарий"
 	_, _ = f.NewSheet(sheet)
 
@@ -264,7 +265,7 @@ func addGlossarySheet(f *excelize.File) {
 			fmt.Sprintf("%s%d", string(rune('A'+i)), row), head)
 	}
 	row++
-	for _, c := range reportColumns {
+	for _, c := range cols {
 		g, ok := glossary[c.header]
 		if !ok {
 			g = glossaryEntry{meaning: "⚠ НЕТ ОПИСАНИЯ — добавьте в glossary.go", source: "—", notes: "—"}
