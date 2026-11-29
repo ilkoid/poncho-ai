@@ -212,3 +212,69 @@ func TestGlossaryRelatedTerms(t *testing.T) {
 		t.Error("термин Slow movers отсутствует в блоке смежных терминов «Глоссария»")
 	}
 }
+
+// TestInsertPlaceholdersMatchColumns — регресс $N-нумерации insertRowSQL
+// (готча v1: добавление колонки сбивает счёт выражений VALUES vs колонок,
+// tx откатывается на первом же прогоне). Колонки INSERT, плейсхолдеры VALUES
+// и updated_at (inline TO_CHAR) обязаны сходиться без дыр в нумерации.
+func TestInsertPlaceholdersMatchColumns(t *testing.T) {
+	const head = "INSERT INTO analytical.card_health_daily ("
+	const valMark = ") VALUES ("
+
+	hi := strings.Index(insertRowSQL, head)
+	vi := strings.Index(insertRowSQL, valMark)
+	if hi < 0 || vi < 0 || vi < hi {
+		t.Fatal("insertRowSQL: не найдены секции колонок/VALUES")
+	}
+	colsPart := insertRowSQL[hi+len(head) : vi]
+	valsPart := insertRowSQL[vi+len(valMark):]
+	// Отрезаем inline-хвост updated_at (TO_CHAR без плейсхолдера).
+	if idx := strings.Index(valsPart, "TO_CHAR"); idx >= 0 {
+		valsPart = valsPart[:idx]
+	}
+
+	var cols []string
+	for _, c := range strings.Split(colsPart, ",") {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			cols = append(cols, c)
+		}
+	}
+	// updated_at — единственная колонка без плейсхолдера (inline TO_CHAR).
+	var placeholders []int
+	seen := map[int]bool{}
+	for _, f := range strings.FieldsFunc(valsPart, func(r rune) bool { return r == '$' || r == ',' || r == ')' || r == '\n' || r == ' ' || r == '\t' }) {
+		if f == "" {
+			continue
+		}
+		n := 0
+		ok := true
+		for _, ch := range f {
+			if ch < '0' || ch > '9' {
+				ok = false
+				break
+			}
+			n = n*10 + int(ch-'0')
+		}
+		if !ok {
+			t.Fatalf("VALUES содержит нечисловой токен после $: %q", f)
+		}
+		if seen[n] {
+			t.Errorf("плейсхолдер $%d повторяется", n)
+		}
+		seen[n] = true
+		placeholders = append(placeholders, n)
+	}
+	if want := len(cols) - 1; len(placeholders) != want {
+		t.Errorf("плейсхолдеров %d, а колонок %d (ожидалось %d): UPDATED_AT-инлайн или счёт сломан",
+			len(placeholders), len(cols), want)
+	}
+	for i := 1; i <= len(placeholders); i++ {
+		if !seen[i] {
+			t.Errorf("дыра в нумерации: $%d отсутствует", i)
+		}
+	}
+	if !strings.Contains(insertRowSQL, "TO_CHAR(NOW()") {
+		t.Error("updated_at должен оставаться inline (TO_CHAR) без плейсхолдера")
+	}
+}

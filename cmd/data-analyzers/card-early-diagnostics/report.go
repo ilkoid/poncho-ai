@@ -46,8 +46,16 @@ var reportColumns = []column{
 	{"Заказов всего", 9, func(r *Row) interface{} { return r.OrdersTotal }},
 	{"Открытия 7д", 9, func(r *Row) interface{} { return r.Opens7d }},
 	{"Корзины 7д", 9, func(r *Row) interface{} { return r.Carts7d }},
+	{"Дней воронки", 8, func(r *Row) interface{} { return intCell(r.FunnelDays) }},
+	{"Откр→Корз %", 9, func(r *Row) interface{} { return pctCell(r.ConvOpenCart) }},
+	{"Корз→Зак %", 9, func(r *Row) interface{} { return pctCell(r.ConvCartOrder) }},
+	{"Достоверн.", 10, func(r *Row) interface{} { return reliabilityRu(r.ConvReliability) }},
+	{"Выкуп %", 8, func(r *Row) interface{} { return pctCell(r.BuyoutPct) }},
+	{"Заказов 14д", 8, func(r *Row) interface{} { return int64Cell(r.BuyoutOrders) }},
 	{"Скрыта", 8, func(r *Row) interface{} { return shadowCell(r) }},
 	{"Рейтинг 0-10", 9, func(r *Row) interface{} { return ratingCell(r) }},
+	{"Отзывов", 8, func(r *Row) interface{} { return r.Feedbacks }},
+	{"Вопросов", 8, func(r *Row) interface{} { return r.Questions }},
 	{"Длина назв.", 8, func(r *Row) interface{} { return r.TitleLen }},
 	{"Длина опис.", 8, func(r *Row) interface{} { return r.DescLen }},
 	{"Наименование 1С", 30, func(r *Row) interface{} { return r.NameIM1C }},
@@ -61,6 +69,12 @@ var reportColumns = []column{
 	{"Ряд WB/1С", 8, func(r *Row) interface{} { return ratioCell(r.SizesRatio) }},
 	{"Доступность", 18, func(r *Row) interface{} { return availabilityRu(r.StockAvail) }},
 	{"Кампаний", 8, func(r *Row) interface{} { return r.Campaigns }},
+	{"Темп зак/д", 8, func(r *Row) interface{} { return pctCell(r.OrdersRate) }},
+	{"Запас дней", 8, func(r *Row) interface{} { return pctCell(r.DaysLeft) }},
+	{"Риск распродажи", 9, func(r *Row) interface{} { return triCell(r.FastSellRisk) }},
+	{"Остаток ₽ розн.", 11, func(r *Row) interface{} { return int64Cell(r.StockValue) }},
+	{"Значимый ост.", 8, func(r *Row) interface{} { return triCell(r.P1Significant) }},
+	{"Приоритет", 8, func(r *Row) interface{} { return r.Priority }},
 	{"Главная гипотеза", 44, func(r *Row) interface{} { return r.TopHypothesis }},
 	{"Ссылка на фото", 10, func(r *Row) interface{} { return "" }}, // hyperlink ставится отдельно
 }
@@ -101,6 +115,40 @@ func ratioCell(v *float64) interface{} {
 		return "н/д"
 	}
 	return strconv.FormatFloat(*v, 'f', 2, 64)
+}
+
+// pctCell — процентная метрика v1.1 с одним знаком; nil = «н/д» (не 0!).
+func pctCell(v *float64) interface{} {
+	if v == nil {
+		return "н/д"
+	}
+	return strconv.FormatFloat(*v, 'f', 1, 64)
+}
+
+// triCell — трёхзначный bool: да / пусто / н/д (nil — нет данных, не «нет»).
+func triCell(v *bool) interface{} {
+	if v == nil {
+		return "н/д"
+	}
+	if *v {
+		return "да"
+	}
+	return ""
+}
+
+// reliabilityRu — достоверность конверсий по-русски.
+func reliabilityRu(v *string) string {
+	if v == nil {
+		return "н/д"
+	}
+	switch *v {
+	case ReliabilityOK:
+		return "ок"
+	case ReliabilityLow:
+		return "низкая"
+	default:
+		return *v
+	}
 }
 
 // videoCell — наличие видео у карточки («—» = нет).
@@ -290,6 +338,31 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 		if r.Opens7d == 0 && r.Campaigns == 0 && r.Signal != SignalPreSales {
 			highlightCell(f, sheet, row, "Кампаний", false, true, st)
 		}
+
+		// Триггеры v1.1: конверсии ниже нормы — только при достоверности «ок»
+		// (на «низкой» вердиктов не даём, П5 семаудита); выкуп ниже нормы — при
+		// исполненном гарде заказов; риск распродажи; приоритет P1.
+		if r.ConvReliability != nil && *r.ConvReliability == ReliabilityOK {
+			if r.ConvOpenCart != nil && *r.ConvOpenCart < cfg.Thresholds.ConvOpenCartPct {
+				highlightCell(f, sheet, row, "Откр→Корз %", false, true, st)
+			}
+			if r.ConvCartOrder != nil && *r.ConvCartOrder < cfg.Thresholds.ConvCartOrderPct {
+				highlightCell(f, sheet, row, "Корз→Зак %", false, true, st)
+			}
+		}
+		if r.BuyoutPct != nil && *r.BuyoutPct < cfg.Thresholds.BuyoutMinPct {
+			highlightCell(f, sheet, row, "Выкуп %", false, true, st)
+		}
+		if r.FastSellRisk != nil && *r.FastSellRisk {
+			highlightCell(f, sheet, row, "Риск распродажи", true, false, st)
+		}
+		switch r.Priority {
+		case "P1":
+			highlightCell(f, sheet, row, "Приоритет", true, false, st)
+		case "P3":
+			pCell, _ := excelize.CoordinatesToCellName(colIndexByHeader("Приоритет"), row)
+			_ = f.SetCellStyle(sheet, pCell, pCell, st.gray)
+		}
 	}
 
 	// Закрепить шапку (строка 1) и колонку «Фото» (A).
@@ -313,7 +386,7 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 	// штамп живёт на листе «Сводка» (A3) и в консоли.
 	addEscalationSheet(f, rows, st, snapshotDate)
 	addSummarySheet(f, rows, snapshotDate, revision)
-	addLegendSheet(f, st)
+	addLegendSheet(f, st, cfg)
 	addGlossarySheet(f)
 	addAvailabilitySheet(f)
 	return f.SaveAs(path)
@@ -393,8 +466,9 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 	titleStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Size: 14}})
 	labelStyle, _ := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
 
-	var slow, stall, pre, d34, d56, d7, shadowed, noVis int
+	var slow, stall, pre, d34, d56, d7, shadowed, noVis, p1, p2, p3, fastSell int
 	hypo := map[string]int{}
+	stockValues := make([]float64, 0, len(rows))
 	for _, r := range rows {
 		switch r.Signal {
 		case SignalSlowStart:
@@ -418,6 +492,20 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 		if r.Opens7d == 0 {
 			noVis++
 		}
+		switch r.Priority {
+		case "P1":
+			p1++
+		case "P2":
+			p2++
+		case "P3":
+			p3++
+		}
+		if r.FastSellRisk != nil && *r.FastSellRisk {
+			fastSell++
+		}
+		if r.StockValue != nil {
+			stockValues = append(stockValues, float64(*r.StockValue))
+		}
 		hypo[r.HypoCode]++
 	}
 
@@ -439,6 +527,10 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 		{"Дней без заказов 7+ (эскалация)", d7},
 		{"Скрыты из каталога WB (isShadowed)", shadowed},
 		{"Без открытий за 7 дней (не видны)", noVis},
+		{"Приоритет P1 (значимый остаток / критическая ошибка)", p1},
+		{"Приоритет P2 (стандартная диагностика)", p2},
+		{"Приоритет P3 (данных воронки нет — наблюдение)", p3},
+		{"Риск ранней распродажи (запас меньше горизонта)", fastSell},
 	}
 	row := 4
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "Показатель")
@@ -471,12 +563,44 @@ func addSummarySheet(f *excelize.File, rows []Row, snapshotDate, revision string
 		row++
 	}
 
+	// Оценка остатков вотчлиста в розничных ценах (для калибровки порога P1
+	// «значимый остаток» — утверждают ОЭК+ДУА, вердикт С4/П4 семаудита).
+	row++
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "ОЦЕНКА ОСТАТКОВ В РОЗНИЧНЫХ ЦЕНАХ (НЕ СЕБЕСТОИМОСТЬ)")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("A%d", row), labelStyle)
+	row++
+	sort.Float64s(stockValues)
+	writeVal := func(label string, v float64) {
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), label)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("B%d", row), int64(v))
+		row++
+	}
+	if len(stockValues) > 0 {
+		writeVal("Медиана (P50), ₽", stockValues[len(stockValues)/2])
+		writeVal("P75, ₽", stockValues[len(stockValues)*3/4])
+		writeVal("P90, ₽", stockValues[len(stockValues)*9/10])
+		writeVal("Максимум, ₽", stockValues[len(stockValues)-1])
+	} else {
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "стоимости остатков нет (н/д)")
+		row++
+	}
+	writeVal("Сумма вотчлиста, ₽", sumFloat64(stockValues))
+
 	_ = f.SetColWidth(sheet, "A", "A", 48)
-	_ = f.SetColWidth(sheet, "B", "B", 12)
+	_ = f.SetColWidth(sheet, "B", "B", 14)
+}
+
+// sumFloat64 — сумма слайса (для свода стоимости остатков).
+func sumFloat64(v []float64) float64 {
+	var s float64
+	for _, x := range v {
+		s += x
+	}
+	return s
 }
 
 // addLegendSheet — лист «Легенда»: свотчи теми же ID стилей, что и подсветка.
-func addLegendSheet(f *excelize.File, st *reportStyles) {
+func addLegendSheet(f *excelize.File, st *reportStyles, cfg *Config) {
 	sheet := "Легенда"
 	_, _ = f.NewSheet(sheet)
 
@@ -521,10 +645,15 @@ func addLegendSheet(f *excelize.File, st *reportStyles) {
 		{st.bad, "красный", "«Наименование WB»: совсем короткое (<20 симв), однословное или совпадает с предметом (кейс «Ботинки»)."},
 		{st.warn, "янтарный", "«Наименование WB»: коротковатое (<25 симв)."},
 		{st.warn, "янтарный", "«Фото шт.»: меньше 4 фото."},
-		{st.warn, "янтарный", "«Ряд WB/1С»: на WB представлено меньше половины размеров 1С-склада."},
+		{st.warn, "янтарный", fmt.Sprintf("«Ряд WB/1С»: отношение ниже %.0f%% (выборочного порога ряда).", cfg.Thresholds.SizesRatioMin*100)},
 		{st.warn, "янтарный", "«Доступность»: nonLiquid — WB сам пометил неликвидом."},
 		{st.warn, "янтарный", "«Кампаний»: нет кампаний и нет открытий — карточку не находят."},
-		{st.gray, "н/д", "серым: данных нет (item_ratings/остатки не покрыли карточку) — не вердикт."},
+		{st.warn, "янтарный", fmt.Sprintf("«Откр→Корз %%»: конверсия ниже %.0f%% при достоверности «ок» (открытий ≥150 за 7д).", cfg.Thresholds.ConvOpenCartPct)},
+		{st.warn, "янтарный", fmt.Sprintf("«Корз→Зак %%»: конверсия ниже %.0f%% при достоверности «ок».", cfg.Thresholds.ConvCartOrderPct)},
+		{st.warn, "янтарный", fmt.Sprintf("«Выкуп %%»: ниже %.0f%% (порог ОЗ26; считается только при ≥%d заказах за 14д).", cfg.Thresholds.BuyoutMinPct, cfg.Thresholds.BuyoutMinOrders)},
+		{st.bad, "красный", "«Риск распродажи»: запас в днях меньше горизонта — товар может распродаться до конца сезона; вопрос цены (решение ДУА), не сигнал «нет продаж»."},
+		{st.bad, "красный", "«Приоритет P1»: значимый остаток (стоимость ≥ порога) ИЛИ критическая ошибка карточки — ускоренная эскалация (презентация ОЭК)."},
+		{st.gray, "н/д", "серым: данных нет (воронка/оценки не покрыли карточку) — не вердикт; «н/д ≠ 0» — ноль всегда фактический."},
 		{st.muted, "серая строка", "pre_sales: одобрено в 1С, карточка есть, но остатка не было — вне процесса 3/5/7."},
 	} {
 		cell := fmt.Sprintf("A%d", row)

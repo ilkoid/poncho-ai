@@ -194,6 +194,8 @@ func TestTopHypothesis(t *testing.T) {
 		{"кампания без показов", Hypothesis{Signal: SignalStall, Opens7d: 0, Campaigns: 2}, HypoPromoBroken},
 		{"наименование", Hypothesis{Signal: SignalSlowStart, Opens7d: 98, Carts7d: 0, TitleBad: true}, HypoNaming},
 		{"контент", Hypothesis{Signal: SignalSlowStart, Opens7d: 50, Carts7d: 0, TitleBad: false}, HypoContent},
+		{"конверсия корзина→заказ ниже нормы", Hypothesis{Signal: SignalStall, Opens7d: 300, Carts7d: 40, ConvCartOrderLow: true}, HypoConvCartOrder},
+		{"конверсия открытие→корзина ниже нормы", Hypothesis{Signal: SignalStall, Opens7d: 300, Carts7d: 20, ConvOpenCartLow: true}, HypoConvOpenCart},
 		{"размерный ряд", Hypothesis{Signal: SignalStall, Opens7d: 30, Carts7d: 4, SizesRatioLow: true}, HypoSizes},
 		{"конверсия", Hypothesis{Signal: SignalStall, Opens7d: 30, Carts7d: 4}, HypoConversion},
 	}
@@ -221,7 +223,8 @@ func TestEnrichRowGeneralDirectorCase(t *testing.T) {
 		Category1C: "Обувь", Season1C: "Осень-Зима", NameIM: "Ботинки зимние детские",
 		CardCreated: "2026-09-07T14:26:05Z",
 		FirstPortal: &start, Opens7d: 98, Carts7d: 0, PhotoCount: 8, CharCount: 10,
-		PortalQty: int64Ptr(61), PortalAvail: "nonLiquid",
+		Orders7d: int64Ptr(0), FunnelDays: intPtr(7),
+		PortalQty: int64Ptr(61), StockValue: int64Ptr(300000), PortalAvail: "nonLiquid",
 		Sizes1C: intPtr(6), FboStorage: "Внуково", Campaigns: 0,
 	}
 	r := EnrichRow(raw, cfg, today)
@@ -246,16 +249,33 @@ func TestEnrichRowGeneralDirectorCase(t *testing.T) {
 	if r.HypoCode != HypoNaming {
 		t.Errorf("гипотеза = %q (%s), want naming — цена не первая!", r.HypoCode, r.TopHypothesis)
 	}
+	// v1.1: воронка есть (98 открытий — «низкая достоверность»), корзин 0 →
+	// конверсия 0% показывается, но вердиктом не становится; выкуп — н/д (гард 50);
+	// критичное наименование → приоритет P1.
+	if r.ConvOpenCart == nil || *r.ConvOpenCart != 0 {
+		t.Errorf("конверсия откр→корз должна быть 0.0 (не н/д), got %v", r.ConvOpenCart)
+	}
+	if r.ConvReliability == nil || *r.ConvReliability != ReliabilityLow {
+		t.Errorf("98 открытий = низкая достоверность, got %v", r.ConvReliability)
+	}
+	if r.BuyoutPct != nil {
+		t.Errorf("выкуп при 0 заказов окна — н/д, got %v", r.BuyoutPct)
+	}
+	if r.Priority != "P1" {
+		t.Errorf("критичная ошибка наименования → P1, got %q", r.Priority)
+	}
 }
 
 func TestEnrichRowStockCascade(t *testing.T) {
 	cfg := defaultConfig()
 	const today = "2026-11-09"
 	start := "2026-11-05" // стартовый день 05 → тишина 06,07,08 = ровно 3 полных дня
-	// 12 заказов за жизнь (разгон была) → stall, не slow_start.
+	// 12 заказов за жизнь (разгон была) → stall, не slow_start. Ряд 4/6 (0.67 ≥ 0.51
+	// — проходит критерий входа v1.1).
 	raw := rawRow{
 		NmID: 1, Article: "32600001", Title: "Кроссовки детские PLAYToday", Subject: "Кроссовки",
-		FirstStock: &start, StockQty: int64Ptr(120), StockSizes: intPtr(3), OrdersTotal: 12,
+		FirstStock: &start, StockQty: int64Ptr(120), StockSizes: intPtr(4), OrdersTotal: 12,
+		FunnelDays: intPtr(7), Orders7d: int64Ptr(0),
 		Sizes1C: intPtr(6), FboStorage: "РВБ ФБО",
 	}
 	r := EnrichRow(raw, cfg, today)
@@ -271,11 +291,38 @@ func TestEnrichRowStockCascade(t *testing.T) {
 	if r.FullDays != 3 {
 		t.Errorf("fullDays = %d, want 3", r.FullDays)
 	}
-	if r.SizesRatio == nil || *r.SizesRatio < 0.49 || *r.SizesRatio > 0.51 {
-		t.Errorf("ratio = %v, want 0.5", r.SizesRatio)
+	if r.SizesRatio == nil || *r.SizesRatio < 0.66 || *r.SizesRatio > 0.67 {
+		t.Errorf("ratio = %v, want 0.67", r.SizesRatio)
 	}
 	if r.HypoCode != HypoNoVisibility {
 		t.Errorf("opens=0 и кампаний нет → no_visibility, got %q", r.HypoCode)
+	}
+	if r.Priority != "P2" {
+		t.Errorf("стандартная диагностика без ошибок → P2, got %q", r.Priority)
+	}
+}
+
+// TestEnrichRowMinSizesRatioGate — критерий входа презентации ОЭК (≥51% ряда):
+// выбитый ряд не мониторим как «нет заказов»; н/д-ряд входа не блокирует.
+func TestEnrichRowMinSizesRatioGate(t *testing.T) {
+	cfg := defaultConfig()
+	const today = "2026-11-09"
+	start := "2026-11-05"
+	mk := func(sizesWB *int) *Row {
+		return EnrichRow(rawRow{
+			NmID: 9, Article: "32600009", Title: "Ботинки зимние для мальчика", Subject: "Ботинки",
+			FirstStock: &start, StockQty: int64Ptr(30), StockSizes: sizesWB,
+			Sizes1C: intPtr(6), FboStorage: "Внуково",
+		}, cfg, today)
+	}
+	if r := mk(intPtr(3)); r != nil { // 3/6 = 0.5 < 0.51
+		t.Errorf("ряд 3/6 ниже критерия входа 0.51 — не должен попасть в срез, got %+v", r.NmID)
+	}
+	if r := mk(intPtr(4)); r == nil { // 4/6 = 0.67 ≥ 0.51
+		t.Error("ряд 4/6 проходит критерий входа")
+	}
+	if r := mk(nil); r == nil { // н/д-ряд — не вина товара
+		t.Error("н/д-ряд не должен блокировать вход")
 	}
 }
 

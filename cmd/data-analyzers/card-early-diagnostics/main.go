@@ -5,7 +5,10 @@
 // по критериям гендира — то, что продаётся, фильтровать не нужно. Диагностика
 // (видимость, наименование, контент-количество, размерный ряд WB vs 1С, продвижение)
 // без рекомендаций и статусов: единственная сущность — ежедневный срез
-// analytical.card_health_daily (32 колонки), отчёт рендерится из него же.
+// analytical.card_health_daily (46 колонок), отчёт рендерится из него же.
+// v1.1 — факторы ОЭК (семаудит kb/business-logic/22): конверсии воронки, выкуп
+// среди завершённых заказов, темп/дни запаса, приоритет P1/P2/P3, стоимость
+// остатков в розничных ценах, отзывы/вопросы, рейтинг карточки из item_ratings.
 //
 // Основа — collection-readiness (донор стилевой машины xlsx, фото, почты); тут другой
 // двигатель: якорь начала продаж, счётчик полных дней, дерево гипотез.
@@ -178,8 +181,10 @@ func main() {
 
 	// ── Выборка и обогащение ──
 	funnelFrom := shiftDate(today, -cfg.Watch.FunnelWindowDays+1)
+	// Окно выкупа 14д «вчера без сегодня»: [today-14 .. today) — последний полный день «вчера».
+	buyoutFrom := shiftDate(today, -14)
 	fmt.Print("  Выборка популяции...")
-	raw, err := loadRaw(ctx, pool.DB(), cfg, funnelFrom)
+	raw, err := loadRaw(ctx, pool.DB(), cfg, funnelFrom, buyoutFrom, today)
 	if err != nil {
 		log.Fatalf("  %v", err)
 	}
@@ -299,7 +304,7 @@ func codeRevision(ctx context.Context) string {
 
 // printSummary — консольная сводка прогона.
 func printSummary(rows []Row) {
-	var slow, stall, pre, d7 int
+	var slow, stall, pre, d7, p1, p2, p3 int
 	hypo := map[string]int{}
 	for _, r := range rows {
 		switch r.Signal {
@@ -313,6 +318,14 @@ func printSummary(rows []Row) {
 		if r.FullDays >= 7 {
 			d7++
 		}
+		switch r.Priority {
+		case "P1":
+			p1++
+		case "P2":
+			p2++
+		case "P3":
+			p3++
+		}
 		hypo[r.HypoCode]++
 	}
 	top := make([]string, 0, len(hypo))
@@ -321,6 +334,7 @@ func printSummary(rows []Row) {
 	}
 	fmt.Printf("\n  Всего: %d | медленный старт: %d | остановка продаж: %d | pre_sales: %d | 7+ дней: %d\n",
 		len(rows), slow, stall, pre, d7)
+	fmt.Printf("  Приоритет: P1=%d P2=%d P3=%d\n", p1, p2, p3)
 	if len(top) > 0 {
 		fmt.Printf("  Гипотезы: %s\n", strings.Join(top, ", "))
 	}
@@ -389,7 +403,9 @@ func mockRows(cfg *Config, today string) []Row {
 			Season1C: "Осень-Зима", NameIM: "Ботинки зимние детские", CardCreated: "2026-09-07T14:26:05Z",
 			DescriptionLen: 850, HasVideo: true,
 			FirstPortal: &start, Opens7d: 98, Carts7d: 0, PhotoCount: 8, CharCount: 10,
-			PortalQty: int64Ptr(61), PortalAvail: "nonLiquid", Sizes1C: intPtr(6), FboStorage: "Внуково",
+			Orders7d: int64Ptr(0), FunnelDays: intPtr(7),
+			PortalQty: int64Ptr(61), StockValue: int64Ptr(1500000), PortalAvail: "nonLiquid",
+			Sizes1C: intPtr(6), FboStorage: "Внуково", Feedbacks: 0, Questions: 0,
 			Campaigns: 0},
 		// Стоп-кейс: разгонялась (12 заказов за жизнь), тишина 4 дня → stall.
 		{NmID: nmB, Article: "32588011", Title: "Кроссовки детские PLAYToday для школы", Subject: "Кроссовки",
@@ -397,13 +413,17 @@ func mockRows(cfg *Config, today string) []Row {
 			DescriptionLen: 1200, HasVideo: false,
 			FirstStock: &start, LastOrder: strPtr(shiftDate(today, -5)), OrdersTotal: 12, Opens7d: 12, Carts7d: 2,
 			PhotoCount: 9, CharCount: 15, StockQty: int64Ptr(140), StockSizes: intPtr(4),
+			Orders7d: int64Ptr(12), FunnelDays: intPtr(7),
+			Orders14: int64Ptr(64), Buyouts14: int64Ptr(20), Cancels14: int64Ptr(28),
+			StockValue: int64Ptr(320000), Feedbacks: 7, Questions: 2,
 			WhrQty: nil, Sizes1C: intPtr(6), FboStorage: "РВБ ФБО", Campaigns: 1},
 		// Скрытая из каталога (0 заказов → slow_start); описания нет.
 		{NmID: nmC, Article: "32599045", Title: "Сапоги демисезонные для девочки", Subject: "Сапоги",
 			Category1C: "Обувь", Season1C: "Осень", NameIM: "Сапожки", CardCreated: "2026-09-20T08:00:00Z",
 			DescriptionLen: 0, HasVideo: false,
 			FirstPortal: &start, Opens7d: 0, Carts7d: 0, PhotoCount: 6, CharCount: 12,
-			PortalQty: int64Ptr(3), PortalAvail: "invalidData", Sizes1C: intPtr(5), FboStorage: "Внуково",
+			PortalQty: int64Ptr(3), StockValue: int64Ptr(9000), PortalAvail: "invalidData",
+			Sizes1C: intPtr(5), FboStorage: "Внуково", Feedbacks: 0, Questions: 1,
 			IsShadowed: boolPtr(true), Campaigns: 0},
 		// Мало фото + неполный ряд; продалось чуть-чуть (2 заказа) → slow_start.
 		{NmID: nmD, Article: "32601122", Title: "Сандалии детские лёгкие", Subject: "Сандалии",
@@ -412,6 +432,7 @@ func mockRows(cfg *Config, today string) []Row {
 			FirstPortal: &start, OrdersTotal: 2, LastOrder: strPtr(shiftDate(today, -6)), Opens7d: 40, Carts7d: 3,
 			PhotoCount: 2, CharCount: 9,
 			StockQty: int64Ptr(20), StockSizes: intPtr(2), Sizes1C: intPtr(6), FboStorage: "Внуково",
+			StockValue: int64Ptr(40000), Feedbacks: 1, Questions: 0,
 			PortalAvail: "balanced", Campaigns: 0},
 	}
 	rows := make([]Row, 0, len(raws))

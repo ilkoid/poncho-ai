@@ -72,6 +72,12 @@ type WatchConfig struct {
 	// FunnelWindowDays — окно воронки (opens/carts), дней.
 	FunnelWindowDays int `yaml:"funnel_window_days"`
 
+	// MinSizesRatio — критерий ВХОДА в отбор из презентации ОЭК: доступно не менее
+	// 51% размерного ряда. Ниже — карточка не мониторится (товар фактически
+	// распродан/выбит, это не «нет заказов при полном ряде»). 0 = критерий выключен.
+	// NULL-ratio (нет размерных данных) не отсекается.
+	MinSizesRatio float64 `yaml:"min_sizes_ratio"`
+
 	// IncludePreSales — включать info-строки pre_sales (одобрено, карточка есть,
 	// но продажы не начались — остатка никогда не было). В процесс 3/5/7 не входят.
 	IncludePreSales bool `yaml:"include_pre_sales"`
@@ -95,6 +101,35 @@ type ThresholdsConfig struct {
 	// CampaignActiveStatuses — статусы кампаний, считающиеся «живыми»
 	// (pkg/wb/promotion_types.go: 9 = Активна, 11 = На паузе).
 	CampaignActiveStatuses []int `yaml:"campaign_active_statuses"`
+
+	// — v1.1: пороги факторов ОЭК (семаудит kb/business-logic/22) —
+
+	// ConvMinOpens — минимальные открытия 7д для конверсий: ниже — н/д (не 0!).
+	ConvMinOpens int `yaml:"conv_min_opens"`
+
+	// ConvLowReliabilityOpens — ниже этого открытий конверсия «низкая достоверность»
+	// (50–150: 95%ДИ ±8 п.п. — вердиктов не даём, но значение показываем).
+	ConvLowReliabilityOpens int `yaml:"conv_low_reliability_opens"`
+
+	// ConvOpenCartPct — норма конверсии открытие→корзина, % (презентация: 9).
+	ConvOpenCartPct float64 `yaml:"conv_open_cart_pct"`
+
+	// ConvCartOrderPct — норма конверсии корзина→заказ, % (презентация: 25).
+	ConvCartOrderPct float64 `yaml:"conv_cart_order_pct"`
+
+	// BuyoutMinOrders — гард выкупа: заказов за окно 14д меньше — н/д (презентация: 50).
+	BuyoutMinOrders int `yaml:"buyout_min_orders"`
+
+	// BuyoutMinPct — норма выкупа, % (ОЗ26: 35); ниже — триггер (только slow movers
+	// со стажем; у slow start почти всегда н/д — нет завершённых заказов).
+	BuyoutMinPct float64 `yaml:"buyout_min_pct"`
+
+	// FastSellHorizonDays — горизонт «ранней распродажи», дней: запас меньше — сигнал.
+	FastSellHorizonDays int `yaml:"fast_sell_horizon_days"`
+
+	// P1StockValueRub — «значимый остаток», ₽ оценки в розничных ценах. ВРЕМЕННЫЙ
+	// дефолт до утверждения порога ОЭК+ДУА (перцентили — на листе «Сводка»).
+	P1StockValueRub int64 `yaml:"p1_stock_value_rub"`
 }
 
 // OnecConfig — каскад 1С-складов для размерного ряда.
@@ -139,13 +174,22 @@ func defaultConfig() *Config {
 			StallDays:            3,
 			ModelStatusWhitelist: []string{"Утверждена к отгрузке"},
 			FunnelWindowDays:     7,
+			MinSizesRatio:        0.51,
 		},
 		Thresholds: ThresholdsConfig{
-			TitleLenCritical:       20,
-			TitleLenWarning:        25,
-			PhotoMin:               4,
-			SizesRatioMin:          0.5,
-			CampaignActiveStatuses: []int{9},
+			TitleLenCritical:        20,
+			TitleLenWarning:         25,
+			PhotoMin:                4,
+			SizesRatioMin:           0.5,
+			CampaignActiveStatuses:  []int{9},
+			ConvMinOpens:            50,
+			ConvLowReliabilityOpens: 150,
+			ConvOpenCartPct:         9.0,
+			ConvCartOrderPct:        25.0,
+			BuyoutMinOrders:         50,
+			BuyoutMinPct:            35.0,
+			FastSellHorizonDays:     14,
+			P1StockValueRub:         1000000,
 		},
 		Onec: OnecConfig{
 			FboStorages: []string{"РВБ ФБО"},
@@ -189,6 +233,10 @@ func (c *Config) applyDefaults() {
 	if c.Watch.FunnelWindowDays <= 0 {
 		c.Watch.FunnelWindowDays = d.Watch.FunnelWindowDays
 	}
+	// MinSizesRatio — только защита от отрицательных (0 = выключен осознанно).
+	if c.Watch.MinSizesRatio < 0 {
+		c.Watch.MinSizesRatio = d.Watch.MinSizesRatio
+	}
 	if c.Thresholds.TitleLenCritical <= 0 {
 		c.Thresholds.TitleLenCritical = d.Thresholds.TitleLenCritical
 	}
@@ -203,6 +251,31 @@ func (c *Config) applyDefaults() {
 	}
 	if len(c.Thresholds.CampaignActiveStatuses) == 0 {
 		c.Thresholds.CampaignActiveStatuses = d.Thresholds.CampaignActiveStatuses
+	}
+	// v1.1
+	if c.Thresholds.ConvMinOpens <= 0 {
+		c.Thresholds.ConvMinOpens = d.Thresholds.ConvMinOpens
+	}
+	if c.Thresholds.ConvLowReliabilityOpens < c.Thresholds.ConvMinOpens {
+		c.Thresholds.ConvLowReliabilityOpens = d.Thresholds.ConvLowReliabilityOpens
+	}
+	if c.Thresholds.ConvOpenCartPct <= 0 {
+		c.Thresholds.ConvOpenCartPct = d.Thresholds.ConvOpenCartPct
+	}
+	if c.Thresholds.ConvCartOrderPct <= 0 {
+		c.Thresholds.ConvCartOrderPct = d.Thresholds.ConvCartOrderPct
+	}
+	if c.Thresholds.BuyoutMinOrders <= 0 {
+		c.Thresholds.BuyoutMinOrders = d.Thresholds.BuyoutMinOrders
+	}
+	if c.Thresholds.BuyoutMinPct <= 0 {
+		c.Thresholds.BuyoutMinPct = d.Thresholds.BuyoutMinPct
+	}
+	if c.Thresholds.FastSellHorizonDays <= 0 {
+		c.Thresholds.FastSellHorizonDays = d.Thresholds.FastSellHorizonDays
+	}
+	if c.Thresholds.P1StockValueRub <= 0 {
+		c.Thresholds.P1StockValueRub = d.Thresholds.P1StockValueRub
 	}
 	if len(c.Onec.FboStorages) == 0 {
 		c.Onec.FboStorages = d.Onec.FboStorages

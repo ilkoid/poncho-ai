@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
 
     -- В. Влияют на продажи
     is_shadowed BOOLEAN,                 -- WB скрыл из каталога; NULL = нет данных item_ratings
-    card_rating DOUBLE PRECISION,        -- рейтинг карточки WB 0-10 (products); NULL = нет строки
+    card_rating DOUBLE PRECISION,        -- рейтинг карточки WB 0-10 (item_ratings; 0→NULL = нет оценки)
     title_len INTEGER NOT NULL DEFAULT 0,
     description_len INTEGER NOT NULL DEFAULT 0, -- длина описания, символы (0 = описания нет)
     name_im_1c TEXT NOT NULL DEFAULT '', -- наименование 1С — образец для исправления
@@ -53,6 +53,24 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
     sizes_ratio DOUBLE PRECISION,        -- sizes_wb_in_stock / sizes_1c_fbo; NULL = не посчитать
     stock_availability TEXT NOT NULL DEFAULT '', -- nonLiquid | balanced | invalidData | ''
     campaigns_active INTEGER NOT NULL DEFAULT 0,
+    feedbacks_count INTEGER,            -- отзывов за жизнь; NULL = нет данных
+    questions_count INTEGER,            -- вопросов покупателей за жизнь; NULL = нет данных
+
+    -- Б/В. Воронка и выкуп (v1.1, вердикт семаудита kb/22: н/д ≠ ноль — все NULLable без DEFAULT)
+    funnel_days_7d INTEGER,             -- дней окна со строками воронки; NULL = воронка карточку не покрывает
+    conv_open_cart_7d DOUBLE PRECISION, -- конверсия открытие→корзина, % (окно 7д); NULL = нет данных воронки
+    conv_cart_order_7d DOUBLE PRECISION, -- конверсия корзина→заказ, %; NULL = нет данных/нет корзин
+    conv_reliability TEXT,              -- ok | low («низкая достоверность» при min≤opens<high); NULL = нет данных
+    buyout_pct_14d DOUBLE PRECISION,    -- выкуп среди ЗАВЕРШЁННЫХ заказов (buyout/(buyout+cancel)), %, окно 14д
+    buyout_orders_14d INTEGER,          -- заказы воронки за окно выкупа (прозрачность гарда ≥50)
+
+    -- В. Высокий спрос и приоритет (v1.1)
+    orders_rate_7d DOUBLE PRECISION,    -- заказов/день за 7д (воронка = спрос, вкл. отменённые)
+    stock_days_left DOUBLE PRECISION,   -- запас в днях = остаток/темп; NULL при темпе 0 (не 0 и не ∞)
+    fast_sell_risk BOOLEAN,             -- риск ранней распродажи: days_left < горизонта (решение о цене — ДУА)
+    stock_value_rub BIGINT,             -- оценка остатков в РОЗНИЧНЫХ ценах (stock_products.stock_sum), не себестоимость
+    p1_significant_stock BOOLEAN,       -- «значимый остаток»: stock_value_rub ≥ порога p1_stock_value_rub
+    priority TEXT,                      -- P1 (значимый остаток ИЛИ критическая ошибка) | P2 (стандарт) | P3 (мало данных)
 
     -- Г. Итог
     top_hypothesis TEXT NOT NULL DEFAULT '',
@@ -81,6 +99,24 @@ const migrateDescriptionLen = `ALTER TABLE analytical.card_health_daily
 const migrateHasVideo = `ALTER TABLE analytical.card_health_daily
     ADD COLUMN IF NOT EXISTS has_video BOOLEAN NOT NULL DEFAULT false`
 
+// migrateV11 — эволюция схемы v1.1 (факторы ОЭК, семаудит kb/business-logic/22):
+// все колонки NULLable без DEFAULT («н/д ≠ ноль»); один оператор ALTER — одно Exec.
+const migrateV11 = `ALTER TABLE analytical.card_health_daily
+    ADD COLUMN IF NOT EXISTS feedbacks_count INTEGER,
+    ADD COLUMN IF NOT EXISTS questions_count INTEGER,
+    ADD COLUMN IF NOT EXISTS funnel_days_7d INTEGER,
+    ADD COLUMN IF NOT EXISTS conv_open_cart_7d DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS conv_cart_order_7d DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS conv_reliability TEXT,
+    ADD COLUMN IF NOT EXISTS buyout_pct_14d DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS buyout_orders_14d INTEGER,
+    ADD COLUMN IF NOT EXISTS orders_rate_7d DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS stock_days_left DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS fast_sell_risk BOOLEAN,
+    ADD COLUMN IF NOT EXISTS stock_value_rub BIGINT,
+    ADD COLUMN IF NOT EXISTS p1_significant_stock BOOLEAN,
+    ADD COLUMN IF NOT EXISTS priority TEXT`
+
 // ensureSchema создаёт схему и таблицу, если их нет.
 func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 	stmts := []struct {
@@ -94,6 +130,7 @@ func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 		{"migrate_orders_total", migrateOrdersTotal},
 		{"migrate_description_len", migrateDescriptionLen},
 		{"migrate_has_video", migrateHasVideo},
+		{"migrate_v11", migrateV11},
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(ctx, s.sql); err != nil {
@@ -118,7 +155,13 @@ INSERT INTO analytical.card_health_daily (
     photo_count, has_video, char_count,
     wb_stock_total, sizes_wb_in_stock, sizes_1c_fbo, fbo_storage_used, sizes_ratio,
     stock_availability, campaigns_active,
-    top_hypothesis, updated_at
+    top_hypothesis,
+    feedbacks_count, questions_count,
+    funnel_days_7d, conv_open_cart_7d, conv_cart_order_7d, conv_reliability,
+    buyout_pct_14d, buyout_orders_14d,
+    orders_rate_7d, stock_days_left, fast_sell_risk,
+    stock_value_rub, p1_significant_stock, priority,
+    updated_at
 ) VALUES (
     $1,$2,
     $3,$4,$5,$6,$7,
@@ -128,7 +171,13 @@ INSERT INTO analytical.card_health_daily (
     $21,$22,$23,
     $24,$25,$26,$27,$28,
     $29,$30,
-    $31, TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    $31,
+    $32,$33,
+    $34,$35,$36,$37,
+    $38,$39,
+    $40,$41,$42,
+    $43,$44,$45,
+    TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 )
 ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
     category_1c = EXCLUDED.category_1c, subject_wb = EXCLUDED.subject_wb,
@@ -149,6 +198,15 @@ ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
     sizes_ratio = EXCLUDED.sizes_ratio, stock_availability = EXCLUDED.stock_availability,
     campaigns_active = EXCLUDED.campaigns_active,
     top_hypothesis = EXCLUDED.top_hypothesis,
+    feedbacks_count = EXCLUDED.feedbacks_count, questions_count = EXCLUDED.questions_count,
+    funnel_days_7d = EXCLUDED.funnel_days_7d,
+    conv_open_cart_7d = EXCLUDED.conv_open_cart_7d, conv_cart_order_7d = EXCLUDED.conv_cart_order_7d,
+    conv_reliability = EXCLUDED.conv_reliability,
+    buyout_pct_14d = EXCLUDED.buyout_pct_14d, buyout_orders_14d = EXCLUDED.buyout_orders_14d,
+    orders_rate_7d = EXCLUDED.orders_rate_7d, stock_days_left = EXCLUDED.stock_days_left,
+    fast_sell_risk = EXCLUDED.fast_sell_risk,
+    stock_value_rub = EXCLUDED.stock_value_rub, p1_significant_stock = EXCLUDED.p1_significant_stock,
+    priority = EXCLUDED.priority,
     updated_at = EXCLUDED.updated_at`
 
 // trimRetentionSQL — срезы старше N дней (0 = не чистить).

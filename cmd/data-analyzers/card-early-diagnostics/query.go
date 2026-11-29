@@ -9,10 +9,13 @@
 //   - stock_products — портальный агрегат: первый срез stock_count>0 (якорь-fallback
 //     для карточек-«невидимок») и последний срез (количество + availability);
 //   - warehouse_remains — fallback размерных остатков (tech_size);
-//   - funnel_metrics_daily — первый open (якорь-fallback) + окно opens/carts;
+//   - funnel_metrics_daily — первый open (якорь-fallback) + окно 7д
+//     (opens/carts/orders + дни со строками — признак «есть данные» для н/д≠0)
+//     и окно 14д выкупа (orders/buyouts/cancels, «вчера без сегодня»);
 //   - orders — последний заказ (is_cancel=false; строка = единица заказа);
-//   - item_ratings — is_shadowed последнего периода (кандидат в NULL);
-//   - products — рейтинг карточки 0-10;
+//   - item_ratings — is_shadowed последнего периода + card_rating 0-10
+//     (контентная оценка WB; 0 → NULL = оценки нет);
+//   - feedbacks / questions — счётчики за жизнь;
 //   - card_photos / card_characteristics — количества;
 //   - campaign_products ⋈ campaigns — живые кампании (статус из конфига);
 //   - onec_rests ⋈ onec_goods_sku-каскад — размеры 1С на складе каскада
@@ -55,19 +58,28 @@ type rawRow struct {
 	OrdersTotal    int64 // заказов за жизнь (is_cancel=false) — критерий разреза slow_start/stall
 	Opens7d        int64
 	Carts7d        int64
-	IsShadowed     *bool
-	CardRating     *float64
-	PhotoCount     int
-	CharCount      int
-	StockQty       *int64 // stocks, последний срез
-	StockSizes     *int   // stocks, последний срез
-	WhrQty         *int64 // warehouse_remains, последний срез
-	WhrSizes       *int   // warehouse_remains, последний срез
-	PortalQty      *int64 // stock_products, последний срез
-	PortalAvail    string
-	Sizes1C        *int
-	FboStorage     string
-	Campaigns      int
+	// v1.1: NULL-поля воронки = «строк в окне нет» (н/д ≠ ноль, П1 семаудита)
+	Orders7d    *int64 // SUM(order_count) за окно 7д (знаменатель воронки — все заказанные)
+	FunnelDays  *int   // дней окна 7д со строками воронки; NULL = карточку не покрывает
+	Orders14    *int64 // SUM(order_count) за окно 14д выкупа
+	Buyouts14   *int64 // SUM(buyout_count), то же окно
+	Cancels14   *int64 // SUM(cancel_count) — «отменили И вернули» (в спеке слиты)
+	IsShadowed  *bool
+	CardRating  *float64 // item_ratings.card_rating; 0 уже погашен в NULLIF (нет оценки)
+	PhotoCount  int
+	CharCount   int
+	StockQty    *int64 // stocks, последний срез
+	StockSizes  *int   // stocks, последний срез
+	WhrQty      *int64 // warehouse_remains, последний срез
+	WhrSizes    *int   // warehouse_remains, последний срез
+	PortalQty   *int64 // stock_products, последний срез
+	StockValue  *int64 // stock_products.stock_sum — оценка остатков в розничных ценах
+	PortalAvail string
+	Sizes1C     *int
+	FboStorage  string
+	Campaigns   int
+	Feedbacks   int // отзывов за жизнь (0 = правда ноль: таблица полная, свежая)
+	Questions   int // вопросов покупателей за жизнь
 }
 
 // loadRawSQL — вся сырая выборка популяции одним запросом (CTE по последним срезам).
@@ -116,7 +128,7 @@ whr_last AS (
     GROUP BY nm_id
 ),
 portal AS (
-    SELECT DISTINCT ON (nm_id) nm_id, stock_count, availability
+    SELECT DISTINCT ON (nm_id) nm_id, stock_count, availability, stock_sum
     FROM public.stock_products ORDER BY nm_id, snapshot_date DESC
 ),
 portal_first AS (
@@ -124,8 +136,17 @@ portal_first AS (
     FROM public.stock_products WHERE stock_count > 0 GROUP BY nm_id
 ),
 funnel7 AS (
-    SELECT nm_id, SUM(open_count) AS opens, SUM(cart_count) AS carts
+    SELECT nm_id, SUM(open_count) AS opens, SUM(cart_count) AS carts,
+           SUM(order_count) AS orders, COUNT(DISTINCT metric_date) AS days
     FROM public.funnel_metrics_daily WHERE metric_date >= $2 GROUP BY nm_id
+),
+funnel14 AS (
+    -- Окно выкупа: [вчера−13 .. вчера] — «вчера без сегодня»; заказы и выкупы
+    -- воронки привязаны WB ко дню ЗАКАЗА, т.е. окно сопоставляет одну группу.
+    SELECT nm_id, SUM(order_count) AS orders,
+           SUM(buyout_count) AS buyouts, SUM(cancel_count) AS cancels
+    FROM public.funnel_metrics_daily
+    WHERE metric_date >= $6 AND metric_date < $7 GROUP BY nm_id
 ),
 funnel_first AS (
     SELECT nm_id, MIN(metric_date) AS d
@@ -136,8 +157,14 @@ lastord AS (
     FROM public.orders WHERE is_cancel = false GROUP BY nm_id
 ),
 shadow AS (
-    SELECT DISTINCT ON (nm_id) nm_id, is_shadowed
+    SELECT DISTINCT ON (nm_id) nm_id, is_shadowed, NULLIF(card_rating, 0) AS card_rating
     FROM public.item_ratings ORDER BY nm_id, period_start DESC, period_end DESC
+),
+fb AS (
+    SELECT product_nm_id AS nm_id, COUNT(*) AS cnt FROM public.feedbacks GROUP BY product_nm_id
+),
+qs AS (
+    SELECT product_nm_id AS nm_id, COUNT(*) AS cnt FROM public.questions GROUP BY product_nm_id
 ),
 photos AS (
     SELECT nm_id, COUNT(*) AS cnt FROM public.card_photos GROUP BY nm_id
@@ -173,19 +200,21 @@ SELECT p.nm_id, p.article, p.title, p.subject_name, p.category_1c, p.season_1c,
        p.name_im, p.created_at, p.description_len, p.has_video,
        sf.d, pf.d, ff.d, lo.d, COALESCE(lo.cnt, 0),
        COALESCE(f7.opens, 0), COALESCE(f7.carts, 0),
-       sh.is_shadowed, pr.product_rating,
+       f7.orders, f7.days, fo.orders, fo.buyouts, fo.cancels,
+       sh.is_shadowed, sh.card_rating,
        COALESCE(ph.cnt, 0), COALESCE(ch.cnt, 0),
-       sl.qty, sl.sizes, wl.qty, wl.sizes, po.stock_count, COALESCE(po.availability, ''),
+       sl.qty, sl.sizes, wl.qty, wl.sizes, po.stock_count, po.stock_sum, COALESCE(po.availability, ''),
        fp.sizes, COALESCE(fp.storage_name, ''),
-       COALESCE(cm.cnt, 0)
+       COALESCE(cm.cnt, 0),
+       COALESCE(fb.cnt, 0), COALESCE(qs.cnt, 0)
 FROM pop p
 LEFT JOIN stocks_first sf ON sf.nm_id = p.nm_id
 LEFT JOIN portal_first  pf ON pf.nm_id = p.nm_id
 LEFT JOIN funnel_first  ff ON ff.nm_id = p.nm_id
 LEFT JOIN lastord       lo ON lo.nm_id = p.nm_id
 LEFT JOIN funnel7       f7 ON f7.nm_id = p.nm_id
+LEFT JOIN funnel14      fo ON fo.nm_id = p.nm_id
 LEFT JOIN shadow        sh ON sh.nm_id = p.nm_id
-LEFT JOIN public.products pr ON pr.nm_id = p.nm_id
 LEFT JOIN photos        ph ON ph.nm_id = p.nm_id
 LEFT JOIN chars         ch ON ch.nm_id = p.nm_id
 LEFT JOIN stocks_last   sl ON sl.nm_id = p.nm_id
@@ -193,10 +222,13 @@ LEFT JOIN whr_last      wl ON wl.nm_id = p.nm_id
 LEFT JOIN portal        po ON po.nm_id = p.nm_id
 LEFT JOIN fbo_pick      fp ON fp.article = p.article
 LEFT JOIN camp          cm ON cm.nm_id = p.nm_id
+LEFT JOIN fb            fb ON fb.nm_id = p.nm_id
+LEFT JOIN qs            qs ON qs.nm_id = p.nm_id
 `
 
-// loadRaw — выполняет сырую выборку и сканирует строки.
-func loadRaw(ctx context.Context, db *pgxpool.Pool, cfg *Config, funnelFrom string) ([]rawRow, error) {
+// loadRaw — выполняет сырую выборку и сканирует строки. buyoutFrom/today задают
+// окно выкупа 14д «вчера без сегодня» ($6/$7 запроса).
+func loadRaw(ctx context.Context, db *pgxpool.Pool, cfg *Config, funnelFrom, buyoutFrom, today string) ([]rawRow, error) {
 	storages := cfg.CascadeStorages()
 	// Годы коллекции → 2-значные строки; пустой список → NULL (фильтр выключен).
 	var yearFilter []string
@@ -207,7 +239,8 @@ func loadRaw(ctx context.Context, db *pgxpool.Pool, cfg *Config, funnelFrom stri
 		yearFilter = nil
 	}
 	rows, err := db.Query(ctx, loadRawSQL,
-		cfg.Watch.ModelStatusWhitelist, funnelFrom, storages, cfg.Thresholds.CampaignActiveStatuses, yearFilter)
+		cfg.Watch.ModelStatusWhitelist, funnelFrom, storages, cfg.Thresholds.CampaignActiveStatuses, yearFilter,
+		buyoutFrom, today)
 	if err != nil {
 		return nil, fmt.Errorf("сырая выборка: %w", err)
 	}
@@ -221,11 +254,13 @@ func loadRaw(ctx context.Context, db *pgxpool.Pool, cfg *Config, funnelFrom stri
 			&r.NameIM, &r.CardCreated, &r.DescriptionLen, &r.HasVideo,
 			&r.FirstStock, &r.FirstPortal, &r.FirstOpen, &r.LastOrder, &r.OrdersTotal,
 			&r.Opens7d, &r.Carts7d,
+			&r.Orders7d, &r.FunnelDays, &r.Orders14, &r.Buyouts14, &r.Cancels14,
 			&r.IsShadowed, &r.CardRating,
 			&r.PhotoCount, &r.CharCount,
-			&r.StockQty, &r.StockSizes, &r.WhrQty, &r.WhrSizes, &r.PortalQty, &r.PortalAvail,
+			&r.StockQty, &r.StockSizes, &r.WhrQty, &r.WhrSizes, &r.PortalQty, &r.StockValue, &r.PortalAvail,
 			&r.Sizes1C, &r.FboStorage,
 			&r.Campaigns,
+			&r.Feedbacks, &r.Questions,
 		); err != nil {
 			return nil, fmt.Errorf("scan: %w", err)
 		}
@@ -272,49 +307,102 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 		ratio = &v
 	}
 
-	row := &Row{
-		SnapshotDate: today,
-		NmID:         r.NmID,
-		Category1C:   r.Category1C,
-		SubjectWB:    r.Subject,
-		Article1C:    r.Article,
-		TitleWB:      r.Title,
-		Season1C:     r.Season1C,
-		SalesStart:   salesStart,
-		AnchorSource: anchorSrc,
-		FullDays:     fullDays,
-		Signal:       signal,
-		LastOrder:    lastOrder,
-		OrdersTotal:  r.OrdersTotal,
-		Opens7d:      r.Opens7d,
-		Carts7d:      r.Carts7d,
-		IsShadowed:   r.IsShadowed,
-		CardRating:   r.CardRating,
-		TitleLen:     len([]rune(r.Title)),
-		DescLen:      r.DescriptionLen,
-		NameIM1C:     r.NameIM,
-		PhotoCount:   r.PhotoCount,
-		HasVideo:     r.HasVideo,
-		CharCount:    r.CharCount,
-		WBStockTotal: wbStock,
-		SizesWB:      sizesWB,
-		Sizes1C:      r.Sizes1C,
-		FboStorage:   r.FboStorage,
-		SizesRatio:   ratio,
-		StockAvail:   r.PortalAvail,
-		Campaigns:    r.Campaigns,
+	// Критерий входа из презентации ОЭК: доступно ≥51% размерного ряда.
+	// NULL-ratio (нет размерных данных) не отсекает — «нет данных» ≠ вина товара.
+	if min := cfg.Watch.MinSizesRatio; min > 0 && ratio != nil && *ratio < min {
+		return nil
 	}
 
+	// Метрики v1.1 (чистые функции — см. metrics.go; все «нет данных» = NULL, не 0).
+	var orders7 int64 // nil-заказы окна воронки → 0: при funnelDays==nil конверсии всё равно nil
+	if r.Orders7d != nil {
+		orders7 = *r.Orders7d
+	}
+	convOC, convCO, convRel := Conversions(r.Opens7d, r.Carts7d, orders7, r.FunnelDays, &cfg.Thresholds)
+	buyoutPct := Buyout(r.Orders14, r.Buyouts14, r.Cancels14, cfg.Thresholds.BuyoutMinOrders)
+	rate := OrdersRate(r.Orders7d, r.FunnelDays, cfg.Watch.FunnelWindowDays)
+	daysLeft := StockDaysLeft(wbStock, rate)
+	var fastSell *bool
+	if daysLeft != nil {
+		v := *daysLeft < float64(cfg.Thresholds.FastSellHorizonDays)
+		fastSell = &v
+	}
+	var p1Significant *bool
+	if r.StockValue != nil {
+		v := *r.StockValue >= cfg.Thresholds.P1StockValueRub
+		p1Significant = &v
+	}
+	titleBad := TitleBad(r.Title, r.Subject, &cfg.Thresholds)
+	criticalCardErr := (r.IsShadowed != nil && *r.IsShadowed) || titleBad
+	priority := Priority(p1Significant, criticalCardErr, r.FunnelDays)
+
+	row := &Row{
+		SnapshotDate:    today,
+		NmID:            r.NmID,
+		Category1C:      r.Category1C,
+		SubjectWB:       r.Subject,
+		Article1C:       r.Article,
+		TitleWB:         r.Title,
+		Season1C:        r.Season1C,
+		SalesStart:      salesStart,
+		AnchorSource:    anchorSrc,
+		FullDays:        fullDays,
+		Signal:          signal,
+		LastOrder:       lastOrder,
+		OrdersTotal:     r.OrdersTotal,
+		Opens7d:         r.Opens7d,
+		Carts7d:         r.Carts7d,
+		FunnelDays:      r.FunnelDays,
+		ConvOpenCart:    convOC,
+		ConvCartOrder:   convCO,
+		ConvReliability: convRel,
+		BuyoutPct:       buyoutPct,
+		BuyoutOrders:    r.Orders14,
+		OrdersRate:      rate,
+		DaysLeft:        daysLeft,
+		FastSellRisk:    fastSell,
+		StockValue:      r.StockValue,
+		P1Significant:   p1Significant,
+		Priority:        priority,
+		IsShadowed:      r.IsShadowed,
+		CardRating:      r.CardRating,
+		TitleLen:        len([]rune(r.Title)),
+		DescLen:         r.DescriptionLen,
+		NameIM1C:        r.NameIM,
+		PhotoCount:      r.PhotoCount,
+		HasVideo:        r.HasVideo,
+		CharCount:       r.CharCount,
+		WBStockTotal:    wbStock,
+		SizesWB:         sizesWB,
+		Sizes1C:         r.Sizes1C,
+		FboStorage:      r.FboStorage,
+		SizesRatio:      ratio,
+		StockAvail:      r.PortalAvail,
+		Campaigns:       r.Campaigns,
+		Feedbacks:       r.Feedbacks,
+		Questions:       r.Questions,
+	}
+
+	// Пороговые флаги конверсий считаются только при достаточной достоверности
+	// (reliability = ok): «низкая достоверность» не источник вердикта (П5 семаудита).
+	convCOLow := convCO != nil && convRel != nil && *convRel == ReliabilityOK &&
+		*convCO < cfg.Thresholds.ConvCartOrderPct
+	convOCLow := convOC != nil && convRel != nil && *convRel == ReliabilityOK &&
+		r.Opens7d >= int64(cfg.Thresholds.ConvMinOpens) &&
+		*convOC < cfg.Thresholds.ConvOpenCartPct
+
 	h := Hypothesis{
-		Signal:        signal,
-		IsShadowed:    r.IsShadowed,
-		Opens7d:       r.Opens7d,
-		Carts7d:       r.Carts7d,
-		TitleBad:      TitleBad(r.Title, r.Subject, &cfg.Thresholds),
-		PhotoLow:      r.PhotoCount < cfg.Thresholds.PhotoMin,
-		SizesRatioLow: ratio != nil && *ratio < cfg.Thresholds.SizesRatioMin,
-		StockTotal:    wbStock,
-		Campaigns:     r.Campaigns,
+		Signal:           signal,
+		IsShadowed:       r.IsShadowed,
+		Opens7d:          r.Opens7d,
+		Carts7d:          r.Carts7d,
+		TitleBad:         titleBad,
+		PhotoLow:         r.PhotoCount < cfg.Thresholds.PhotoMin,
+		SizesRatioLow:    ratio != nil && *ratio < cfg.Thresholds.SizesRatioMin,
+		StockTotal:       wbStock,
+		Campaigns:        r.Campaigns,
+		ConvCartOrderLow: convCOLow,
+		ConvOpenCartLow:  convOCLow,
 	}
 	row.HypoCode, row.TopHypothesis = TopHypothesis(h)
 	return row
@@ -355,7 +443,12 @@ func saveSnapshot(ctx context.Context, db *pgxpool.Pool, rows []Row) (int, error
 				r.HasVideo, r.CharCount,
 				r.WBStockTotal, r.SizesWB, r.Sizes1C, r.FboStorage, r.SizesRatio,
 				r.StockAvail, r.Campaigns,
-				r.TopHypothesis)
+				r.TopHypothesis,
+				r.Feedbacks, r.Questions,
+				r.FunnelDays, r.ConvOpenCart, r.ConvCartOrder, r.ConvReliability,
+				r.BuyoutPct, r.BuyoutOrders,
+				r.OrdersRate, r.DaysLeft, r.FastSellRisk,
+				r.StockValue, r.P1Significant, r.Priority)
 		}
 		if err = tx.SendBatch(ctx, b).Close(); err != nil {
 			return 0, fmt.Errorf("insert chunk %d: %w", start, err)

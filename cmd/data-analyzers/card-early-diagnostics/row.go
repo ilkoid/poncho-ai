@@ -24,6 +24,20 @@ type Row struct {
 	Opens7d      int64
 	Carts7d      int64
 
+	// Б/В. Воронка, выкуп и приоритет (v1.1; nil = нет данных, никогда «ноль»)
+	FunnelDays      *int     // дней окна 7д со строками воронки
+	ConvOpenCart    *float64 // открытие→корзина, %; nil = нет данных/нет открытий
+	ConvCartOrder   *float64 // корзина→заказ, %; nil = нет данных/нет корзин
+	ConvReliability *string  // ok | low; nil = открытий меньше минимума
+	BuyoutPct       *float64 // выкуп среди завершённых заказов, %, окно 14д
+	BuyoutOrders    *int64   // заказы воронки за окно выкупа (гард ≥50)
+	OrdersRate      *float64 // заказов/день за 7д (воронка)
+	DaysLeft        *float64 // запас в днях; nil при темпе 0
+	FastSellRisk    *bool    // дней запаса меньше горизонта
+	StockValue      *int64   // оценка остатков в розничных ценах, ₽
+	P1Significant   *bool    // «значимый остаток»; nil = стоимости нет
+	Priority        string   // P1 | P2 | P3 ('' не бывает для строк среза)
+
 	// В. Факторы
 	IsShadowed   *bool
 	CardRating   *float64
@@ -40,6 +54,8 @@ type Row struct {
 	SizesRatio   *float64
 	StockAvail   string
 	Campaigns    int
+	Feedbacks    int // отзывов за жизнь
+	Questions    int // вопросов покупателей за жизнь
 
 	// Г. Итог
 	TopHypothesis string
