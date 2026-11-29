@@ -26,40 +26,31 @@ func TestParseDate(t *testing.T) {
 }
 
 func TestSalesStartCascade(t *testing.T) {
-	// Из двух дат остатка берём САМУЮ РАННЮЮ (кейс 09.11: FBO позже портала —
-	// приоритет источника не должен отодвигать начало продаж).
-	got, src := SalesStartCascade("2026-10-20", "2026-10-15", "2026-10-10", "2026-09-01")
-	if got != "2026-10-15" || src != "stock_products" {
-		t.Errorf("портал раньше stocks — берём раннюю: %q/%q", got, src)
-	}
-	got, src = SalesStartCascade("2026-10-12", "2026-10-15", "2026-10-10", "2026-09-01")
+	// Остаток WB (FBO) — первый и единственный остаточный источник (v2.0:
+	// товарный отчёт вырезан — считает весь товар вкл. склад продавца, правило FBO).
+	got, src := SalesStartCascade("2026-10-12", "2026-10-15", "2026-09-01")
 	if got != "2026-10-12" || src != "stocks" {
-		t.Errorf("stocks раньше портала — берём раннюю: %q/%q", got, src)
+		t.Errorf("stocks первый: %q/%q", got, src)
 	}
-	// Единственный источник остатка.
-	got, src = SalesStartCascade("", "2026-10-15", "2026-10-10", "2026-09-01")
-	if got != "2026-10-15" || src != "stock_products" {
-		t.Errorf("portal один: %q/%q", got, src)
-	}
-	got, src = SalesStartCascade("2026-10-15", "", "2026-10-10", "2026-09-01")
+	got, src = SalesStartCascade("2026-10-15", "", "2026-09-01")
 	if got != "2026-10-15" || src != "stocks" {
 		t.Errorf("stocks один: %q/%q", got, src)
 	}
 	// Остатков нет → деградация к первому показу, затем созданию.
-	got, src = SalesStartCascade("0001-01-01", "", "2026-10-10", "2026-09-01")
+	got, src = SalesStartCascade("0001-01-01", "2026-10-10", "2026-09-01")
 	if got != "2026-10-10" || src != "funnel_open" {
 		t.Errorf("фантом stocks должен быть пропущен: %q/%q", got, src)
 	}
 	// Показ раньше остатков НЕ перетягивает якорь (открытие ≠ доступность).
-	got, src = SalesStartCascade("2026-10-20", "2026-10-15", "2026-10-01", "2026-09-01")
-	if got != "2026-10-15" || src != "stock_products" {
-		t.Errorf("funnel раньше остатков не участвует в выборе: %q/%q", got, src)
+	got, src = SalesStartCascade("", "2026-10-01", "2026-09-07T14:26:05Z")
+	if got != "2026-10-01" || src != "funnel_open" {
+		t.Errorf("funnel без остатков — якорь: %q/%q", got, src)
 	}
-	got, src = SalesStartCascade("", "", "", "2026-09-07T14:26:05Z")
+	got, src = SalesStartCascade("", "", "2026-09-07T14:26:05Z")
 	if got != "2026-09-07" || src != "cards_created" {
 		t.Errorf("created_at не последний: %q/%q", got, src)
 	}
-	if got, _ := SalesStartCascade("", "", "", ""); got != "" {
+	if got, _ := SalesStartCascade("", "", ""); got != "" {
 		t.Errorf("пустой каскад должен давать пустой якорь, got %q", got)
 	}
 }
@@ -196,7 +187,7 @@ func TestTopHypothesis(t *testing.T) {
 		{"контент", Hypothesis{Signal: SignalSlowStart, Opens7d: 50, Carts7d: 0, TitleBad: false}, HypoContent},
 		{"конверсия корзина→заказ ниже нормы", Hypothesis{Signal: SignalStall, Opens7d: 300, Carts7d: 40, ConvCartOrderLow: true}, HypoConvCartOrder},
 		{"конверсия открытие→корзина ниже нормы", Hypothesis{Signal: SignalStall, Opens7d: 300, Carts7d: 20, ConvOpenCartLow: true}, HypoConvOpenCart},
-		{"размерный ряд", Hypothesis{Signal: SignalStall, Opens7d: 30, Carts7d: 4, SizesRatioLow: true}, HypoSizes},
+		{"размерный ряд", Hypothesis{Signal: SignalStall, Opens7d: 30, Carts7d: 4, SizesAvailLow: true}, HypoSizes},
 		{"конверсия", Hypothesis{Signal: SignalStall, Opens7d: 30, Carts7d: 4}, HypoConversion},
 	}
 	for _, c := range cases {
@@ -214,18 +205,24 @@ func TestTopHypothesis(t *testing.T) {
 
 func TestEnrichRowGeneralDirectorCase(t *testing.T) {
 	// Контрольный кейс гендира: карточка 1536932431 «Ботинки», показы с 28.10
-	// (98 открытий), 0 корзин, 61 шт только в портале, 6 размеров на Внуково.
+	// (98 открытий), 0 корзин, 61 шт на складах WB (FBO), ряд 5/6.
 	cfg := defaultConfig()
 	const today = "2026-11-09"
 	start := "2026-10-28"
+	supply := "2026-10-23"
+	statusAccepted := 5
 	raw := rawRow{
 		NmID: 1536932431, Article: "32616702", Title: "Ботинки", Subject: "Ботинки",
 		Category1C: "Обувь", Season1C: "Осень-Зима", NameIM: "Ботинки зимние детские",
 		CardCreated: "2026-09-07T14:26:05Z",
-		FirstPortal: &start, Opens7d: 98, Carts7d: 0, PhotoCount: 8, CharCount: 10,
-		Orders7d: int64Ptr(0), FunnelDays: intPtr(7),
-		PortalQty: int64Ptr(61), StockValue: int64Ptr(300000), PortalAvail: "nonLiquid",
-		Sizes1C: intPtr(6), FboStorage: "Внуково", Campaigns: 0,
+		FirstStock:  &start, Opens7d: 98, Carts7d: 0, PhotoCount: 8, CharCount: 10,
+		Orders7d: int64Ptr(0), FunnelDays: intPtr(7), CancelsTotal: 3,
+		StockQty: int64Ptr(61), StockSizes: intPtr(5), SizesTotal: intPtr(6),
+		// Товарный отчёт живее и шире (90 шт) — с v2.0 НЕ влияет на остаток
+		// (периметр продавца, диагностика только).
+		PortalQty: int64Ptr(90), StockValue: int64Ptr(300000), PortalAvail: "nonLiquid",
+		LastSupplyDate: &supply, LastSupplyStatus: &statusAccepted,
+		Campaigns: 0,
 	}
 	r := EnrichRow(raw, cfg, today)
 	if r == nil {
@@ -234,17 +231,20 @@ func TestEnrichRowGeneralDirectorCase(t *testing.T) {
 	if r.Signal != SignalSlowStart {
 		t.Errorf("signal = %q, want slow_start", r.Signal)
 	}
-	if r.SalesStart != "2026-10-28" || r.AnchorSource != "stock_products" {
-		t.Errorf("якорь = %q/%q, want 2026-10-28/stock_products", r.SalesStart, r.AnchorSource)
+	if r.SalesStart != "2026-10-28" || r.AnchorSource != "stocks" {
+		t.Errorf("якорь = %q/%q, want 2026-10-28/stocks", r.SalesStart, r.AnchorSource)
 	}
 	if r.WBStockTotal == nil || *r.WBStockTotal != 61 {
-		t.Errorf("остаток должен прийти из портала (61), got %v", r.WBStockTotal)
+		t.Errorf("остаток = склады WB (61), товарный отчёт (90) игнорируется, got %v", r.WBStockTotal)
 	}
-	if r.SizesWB != nil {
-		t.Errorf("размерных данных WB нет — sizes_wb должен быть NULL, got %d", *r.SizesWB)
+	if r.SizesAvailPct == nil || *r.SizesAvailPct < 83.3 || *r.SizesAvailPct > 83.4 {
+		t.Errorf("доступно размеров = 5/6 ≈ 83.3%%, got %v", r.SizesAvailPct)
 	}
-	if r.SizesRatio != nil {
-		t.Error("ratio не считается без размеров WB")
+	if r.CancelsTotal != 3 {
+		t.Errorf("отменённых = 3, got %d", r.CancelsTotal)
+	}
+	if r.LastSupplyDate == nil || *r.LastSupplyDate != "2026-10-23" || r.LastSupplyStatus == nil || *r.LastSupplyStatus != 5 {
+		t.Errorf("последняя поставка = 2026-10-23/принято(5), got %v/%v", r.LastSupplyDate, r.LastSupplyStatus)
 	}
 	if r.HypoCode != HypoNaming {
 		t.Errorf("гипотеза = %q (%s), want naming — цена не первая!", r.HypoCode, r.TopHypothesis)
@@ -270,13 +270,12 @@ func TestEnrichRowStockCascade(t *testing.T) {
 	cfg := defaultConfig()
 	const today = "2026-11-09"
 	start := "2026-11-05" // стартовый день 05 → тишина 06,07,08 = ровно 3 полных дня
-	// 12 заказов за жизнь (разгон была) → stall, не slow_start. Ряд 4/6 (0.67 ≥ 0.51
-	// — проходит критерий входа v1.1).
+	// 12 заказов за жизнь (разгон была) → stall, не slow_start. Ряд 4/6 (67% ≥ 51%
+	// — проходит критерий входа v2.0 по карточке WB).
 	raw := rawRow{
 		NmID: 1, Article: "32600001", Title: "Кроссовки детские PLAYToday", Subject: "Кроссовки",
-		FirstStock: &start, StockQty: int64Ptr(120), StockSizes: intPtr(4), OrdersTotal: 12,
+		FirstStock: &start, StockQty: int64Ptr(120), StockSizes: intPtr(4), SizesTotal: intPtr(6), OrdersTotal: 12,
 		FunnelDays: intPtr(7), Orders7d: int64Ptr(0),
-		Sizes1C: intPtr(6), FboStorage: "РВБ ФБО",
 	}
 	r := EnrichRow(raw, cfg, today)
 	if r == nil {
@@ -291,8 +290,8 @@ func TestEnrichRowStockCascade(t *testing.T) {
 	if r.FullDays != 3 {
 		t.Errorf("fullDays = %d, want 3", r.FullDays)
 	}
-	if r.SizesRatio == nil || *r.SizesRatio < 0.66 || *r.SizesRatio > 0.67 {
-		t.Errorf("ratio = %v, want 0.67", r.SizesRatio)
+	if r.SizesAvailPct == nil || *r.SizesAvailPct < 66.6 || *r.SizesAvailPct > 66.7 {
+		t.Errorf("доступно размеров = %v, want 66.7", r.SizesAvailPct)
 	}
 	if r.HypoCode != HypoNoVisibility {
 		t.Errorf("opens=0 и кампаний нет → no_visibility, got %q", r.HypoCode)
@@ -350,8 +349,8 @@ func TestEnrichRowStockValueWB(t *testing.T) {
 	}
 }
 
-// TestEnrichRowMinSizesRatioGate — критерий входа презентации ОЭК (≥51% ряда):
-// выбитый ряд не мониторим как «нет заказов»; н/д-ряд входа не блокирует.
+// TestEnrichRowMinSizesRatioGate — критерий входа презентации ОЭК (≥51% размеров
+// карточки WB): выбитый ряд не мониторим как «нет заказов»; н/д-ряд входа не блокирует.
 func TestEnrichRowMinSizesRatioGate(t *testing.T) {
 	cfg := defaultConfig()
 	const today = "2026-11-09"
@@ -360,13 +359,13 @@ func TestEnrichRowMinSizesRatioGate(t *testing.T) {
 		return EnrichRow(rawRow{
 			NmID: 9, Article: "32600009", Title: "Ботинки зимние для мальчика", Subject: "Ботинки",
 			FirstStock: &start, StockQty: int64Ptr(30), StockSizes: sizesWB,
-			Sizes1C: intPtr(6), FboStorage: "Внуково",
+			SizesTotal: intPtr(6),
 		}, cfg, today)
 	}
-	if r := mk(intPtr(3)); r != nil { // 3/6 = 0.5 < 0.51
-		t.Errorf("ряд 3/6 ниже критерия входа 0.51 — не должен попасть в срез, got %+v", r.NmID)
+	if r := mk(intPtr(3)); r != nil { // 3/6 = 50% < 51%
+		t.Errorf("ряд 3/6 ниже критерия входа 51%% — не должен попасть в срез, got %+v", r.NmID)
 	}
-	if r := mk(intPtr(4)); r == nil { // 4/6 = 0.67 ≥ 0.51
+	if r := mk(intPtr(4)); r == nil { // 4/6 = 67% ≥ 51%
 		t.Error("ряд 4/6 проходит критерий входа")
 	}
 	if r := mk(nil); r == nil { // н/д-ряд — не вина товара
@@ -384,7 +383,7 @@ func TestEnrichRowSignalFilter(t *testing.T) {
 		return EnrichRow(rawRow{
 			NmID: 7, Article: "32600007", Title: "Ботинки зимние для мальчика", Subject: "Ботинки",
 			FirstStock: &start, StockQty: int64Ptr(30), OrdersTotal: ordersTotal,
-			Sizes1C: intPtr(6), StockSizes: intPtr(4), FboStorage: "Внуково",
+			StockSizes: intPtr(4), SizesTotal: intPtr(6),
 		}, cfg, today)
 	}
 
@@ -412,25 +411,40 @@ func TestEnrichRowSignalFilter(t *testing.T) {
 	}
 }
 
-func TestEnrichRowFBSPortalStock(t *testing.T) {
-	// FBS-нюанс каскада: строки stocks есть, но FBO=0, а в портале остаток живой —
-	// товар доступен к покупке, остаток берём из портала (не теряем карточку).
+// TestEnrichRowFBOOnly — правило FBO 29.11 22:10 (регресс кейса 739089127):
+// остаток склада продавца не учитывается НИ ПРИ КАКИХ обстоятельствах —
+// карточка с FBO=0 выпадает из мониторинга, даже если товарный отчёт живой
+// (раньше каскад stocks→whr→портал вытягивал такие строки в срез:
+// 290 из 450 карточек среза 29.11 были ФБС-хвостами).
+func TestEnrichRowFBOOnly(t *testing.T) {
 	cfg := defaultConfig()
 	const today = "2026-11-09"
 	start := "2026-11-02"
-	raw := rawRow{
-		NmID: 2, Article: "32600002", Title: "Сандалии детские", Subject: "Сандалии",
-		FirstStock: &start, StockQty: int64Ptr(0), StockSizes: intPtr(0),
-		PortalQty: int64Ptr(45), OrdersTotal: 1,
+	base := rawRow{
+		NmID: 739089127, Article: "32600002", Title: "Сандалии детские", Subject: "Сандалии",
+		FirstStock: &start, OrdersTotal: 1,
+		StockSizes: intPtr(2), SizesTotal: intPtr(3), // 2/3 = 67% ≥ 51% — гард ряда проходит
 	}
-	r := EnrichRow(raw, cfg, today)
+	// FBO=0 при живом товарном отчёте (45 шт, весь товар) — НЕ мониторим.
+	fboZero := base
+	fboZero.StockQty = int64Ptr(0)
+	if r := EnrichRow(fboZero, cfg, today); r != nil {
+		t.Errorf("FBO=0: карточка вне мониторинга (правило FBO), got %+v", r.NmID)
+	}
+	// Строк stocks нет вовсе — тоже вне мониторинга.
+	fboNil := base
+	fboNil.StockQty = nil
+	if r := EnrichRow(fboNil, cfg, today); r != nil {
+		t.Errorf("FBO н/д: карточка вне мониторинга, got %+v", r.NmID)
+	}
+	// Живой FBO — мониторим (контроль направления правила).
+	fboAlive := base
+	fboAlive.StockQty = int64Ptr(45)
+	r := EnrichRow(fboAlive, cfg, today)
 	if r == nil {
-		t.Fatal("портальный остаток 45 при нулевом FBO — карточка доступна, должна флаговаться")
+		t.Fatal("живой FBO при тишине 3+ дней — обязан флаговаться")
 	}
 	if r.WBStockTotal == nil || *r.WBStockTotal != 45 {
-		t.Errorf("остаток = %v, want 45 (из портала)", r.WBStockTotal)
-	}
-	if r.Signal != SignalSlowStart {
-		t.Errorf("signal = %q, want slow_start (1 заказ за жизнь)", r.Signal)
+		t.Errorf("остаток = %v, want 45 (склады WB)", r.WBStockTotal)
 	}
 }

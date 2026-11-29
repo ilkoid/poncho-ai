@@ -1,0 +1,34 @@
+# card-health-dashboard — HTML-дашборд среза card-early-diagnostics.
+#
+# Только чтение analytical.card_health_daily (последний snapshot_date) +
+# public.card_photos (миниатюры CDN WB прямыми ссылками). Выход — один
+# самодостаточный HTML в reports/ (gitignored). xlsx источника — backup-рендер.
+#
+# Приоритет: CLI флаг > config.yaml > defaults.
+# Боевой прогон: --db wb_data_prod.
+
+# ─── Пороги подсветки ──────────────────────────────────────
+# Копия секции thresholds утилиты card-early-diagnostics (cmd/data-analyzers/
+# card-early-diagnostics/config.yaml): дашборд новых расчётов не вводит,
+# пороги нужны только рендеру триггеров ячеек. Изменение там — синхронизировать
+# здесь, иначе подсветка HTML разъедется с xlsx.
+thresholds:
+  title_len_critical: 20     # «совсем короткое» наименование (<N симв) — красный
+  title_len_warning: 25      # «коротковатое» (<N симв) — янтарь
+  sizes_ratio_min: 0.5       # v2.0: норма доли доступных размеров КАРТОЧКИ WB (FBO),
+                             # ниже — янтарь «Доступно разм. %» (было: ряд WB/1С);
+                             # критерий ВХОДА в срез — min_sizes_ratio 0.51 у источника
+  conv_open_cart_pct: 9.0    # норма открытие→корзина, % (при достоверности «ок»)
+  conv_cart_order_pct: 25.0  # норма корзина→заказ, %
+  buyout_min_orders: 50      # гард выкупа: заказов за 14д меньше → н/д
+  buyout_min_pct: 35.0       # норма выкупа, % (ОЗ26)
+  p1_stock_value_rub: 1000000 # «значимый остаток», ₽ (временный дефолт до ОЭК+ДУА)
+
+# ─── Источник данных (только чтение) ───────────────────────
+storage:
+  backend: "postgres"
+  pg_database: "wb_data_test"      # отладка на Маке; прод: --db wb_data_prod
+  pg_password_env: "PG_PWD"
+
+# ─── Экспорт ───────────────────────────────────────────────
+html: "auto"                  # auto → reports/card-health-<дата среза>.html

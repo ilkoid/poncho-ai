@@ -23,9 +23,6 @@ type Config struct {
 	// Thresholds — пороги триггеров диагностики (подсветка xlsx + дерево гипотез).
 	Thresholds ThresholdsConfig `yaml:"thresholds"`
 
-	// Onec — параметры 1С-источников (каскад FBO-складов).
-	Onec OnecConfig `yaml:"onec"`
-
 	// XLSX — путь к выходному файлу. Пусто → card-diagnostics-YYYYMMDD.xlsx в cwd.
 	XLSX string `yaml:"xlsx"`
 
@@ -75,9 +72,11 @@ type WatchConfig struct {
 	FunnelWindowDays int `yaml:"funnel_window_days"`
 
 	// MinSizesRatio — критерий ВХОДА в отбор из презентации ОЭК: доступно не менее
-	// 51% размерного ряда. Ниже — карточка не мониторится (товар фактически
-	// распродан/выбит, это не «нет заказов при полном ряде»). 0 = критерий выключен.
-	// NULL-ratio (нет размерных данных) не отсекается.
+	// 51% размеров КАРТОЧКИ WB (с остатком на складах WB / все размеры card_sizes).
+	// Ниже — карточка не мониторится (ряд выбит — недопоставка, это не «нет заказов
+	// при полном ряде»). 0 = критерий выключен. NULL (нет размерных данных)
+	// не отсекается. v2.0: раньше доля считалась WB/1С — периметр продавца вырезан
+	// правилом FBO 29.11.
 	MinSizesRatio float64 `yaml:"min_sizes_ratio"`
 
 	// IncludePreSales — включать info-строки pre_sales (одобрено, карточка есть,
@@ -122,7 +121,7 @@ type ThresholdsConfig struct {
 	// PhotoMin — норма фото: меньше — триггер (в парке 21% карточек с <4).
 	PhotoMin int `yaml:"photo_min"`
 
-	// SizesRatioMin — норма полноты размерного ряда WB/1С: ниже — триггер.
+	// SizesRatioMin — норма доступности размеров карточки WB (доля): ниже — триггер.
 	SizesRatioMin float64 `yaml:"sizes_ratio_min"`
 
 	// CampaignActiveStatuses — статусы кампаний, считающиеся «живыми»
@@ -157,16 +156,6 @@ type ThresholdsConfig struct {
 	// P1StockValueRub — «значимый остаток», ₽ оценки в розничных ценах. ВРЕМЕННЫЙ
 	// дефолт до утверждения порога ОЭК+ДУА (перцентили — на листе «Сводка»).
 	P1StockValueRub int64 `yaml:"p1_stock_value_rub"`
-}
-
-// OnecConfig — каскад 1С-складов для размерного ряда.
-type OnecConfig struct {
-	// FboStorages — приоритетные склады (у кого есть строки — берём оттуда).
-	FboStorages []string `yaml:"fbo_storages"`
-
-	// FboFallback — fallback, если на приоритетных складах строк нет.
-	// «Склад ОПТ» — зеркало-дубль Внукова, в каскад НЕ включать.
-	FboFallback []string `yaml:"fbo_fallback"`
 }
 
 // EmailConfig — настройки отправки отчёта по почте (как в collection-readiness).
@@ -233,10 +222,6 @@ func defaultConfig() *Config {
 			BuyoutMinPct:            35.0,
 			FastSellHorizonDays:     14,
 			P1StockValueRub:         1000000,
-		},
-		Onec: OnecConfig{
-			FboStorages: []string{"РВБ ФБО"},
-			FboFallback: []string{"Внуково"},
 		},
 		EmbedPhotos:   true,
 		RetentionDays: 90,
@@ -320,24 +305,4 @@ func (c *Config) applyDefaults() {
 	if c.Thresholds.P1StockValueRub <= 0 {
 		c.Thresholds.P1StockValueRub = d.Thresholds.P1StockValueRub
 	}
-	if len(c.Onec.FboStorages) == 0 {
-		c.Onec.FboStorages = d.Onec.FboStorages
-	}
-	if len(c.Onec.FboFallback) == 0 {
-		c.Onec.FboFallback = d.Onec.FboFallback
-	}
-}
-
-// CascadeStorages — полный список складов каскада в порядке приоритета
-// (FboStorages, затем FboFallback; без дублей).
-func (c *Config) CascadeStorages() []string {
-	out := make([]string, 0, len(c.Onec.FboStorages)+len(c.Onec.FboFallback))
-	seen := map[string]bool{}
-	for _, s := range append(append([]string{}, c.Onec.FboStorages...), c.Onec.FboFallback...) {
-		if s != "" && !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	return out
 }

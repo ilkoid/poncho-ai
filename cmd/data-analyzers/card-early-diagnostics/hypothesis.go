@@ -22,7 +22,7 @@ const (
 )
 
 // Hypothesis — вход дерева: вычисленные факторы строки. Пороговые вердикты
-// (короткое наименование, мало фото, неполный ряд) считает вызывающий код по
+// (короткое наименование, мало фото, выбитый ряд) считает вызывающий код по
 // конфигу — утилита хранит в БД только итог, вердикты колонками не хранятся.
 type Hypothesis struct {
 	Signal           string // slow_start | stall | pre_sales
@@ -31,7 +31,7 @@ type Hypothesis struct {
 	Carts7d          int64
 	TitleBad         bool // короче порога / однословное / == предмету
 	PhotoLow         bool // photo_count < порога
-	SizesRatioLow    bool // sizes_ratio ниже порога (нет данных ≠ неполон)
+	SizesAvailLow    bool // доступно размеров карточки WB ниже порога (нет данных ≠ выбит)
 	StockTotal       *int64
 	Campaigns        int
 	ConvCartOrderLow bool // конверсия корзина→заказ < порога при достоверности ok (v1.1)
@@ -59,8 +59,8 @@ func TopHypothesis(h Hypothesis) (code, text string) {
 		return HypoConvCartOrder, "конверсия корзина→заказ ниже нормы — предложение/сроки/восприятие цены"
 	case h.ConvOpenCartLow:
 		return HypoConvOpenCart, "конверсия открытие→корзина ниже нормы — усилить аргументацию карточки"
-	case h.SizesRatioLow:
-		return HypoSizes, "размерный ряд: на WB представлен неполно относительно 1С"
+	case h.SizesAvailLow:
+		return HypoSizes, "размерный ряд выбит: доступно меньше нормы размеров карточки — недопоставка (проверить «Посл. поставку»)"
 	case h.Carts7d > 0:
 		return HypoConversion, "конверсия: корзина есть, заказа нет — проверить остатки размеров и условия"
 	default:

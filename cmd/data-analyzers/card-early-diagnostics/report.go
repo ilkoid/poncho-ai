@@ -29,6 +29,9 @@ type column struct {
 // reportColumns — порядок и содержание колонок: сначала идентификация (фильтры
 // xlsx: категория 1С, предмет WB, артикул, nmID, наименование, сезон), затем
 // параметры продаж, затем влияющие факторы. Порядок — в коде (смена = правка здесь).
+// v2.0 (бэклог kb/26, Б5): из рендера ушли тех-колонки (последний заказ, дни
+// воронки, контент-количества, значимость) — они остаются в таблице среза;
+// ряд и поставка — периметр WB (FBO).
 var reportColumns = []column{
 	{"Фото", 14.3, func(r *Row) interface{} { return "" }}, // миниатюра встраивается отдельно
 	{"№", 5, func(r *Row) interface{} { return 0 }},        // заполняется номером строки
@@ -42,11 +45,10 @@ var reportColumns = []column{
 	{"Якорь", 15, func(r *Row) interface{} { return r.AnchorSourceRu() }},
 	{"Дней без заказов", 10, func(r *Row) interface{} { return r.FullDays }},
 	{"Сигнал", 20, func(r *Row) interface{} { return r.SignalRu() }},
-	{"Последний заказ", 13, func(r *Row) interface{} { return r.LastOrder }},
 	{"Заказов всего", 9, func(r *Row) interface{} { return r.OrdersTotal }},
+	{"Отменённых", 9, func(r *Row) interface{} { return r.CancelsTotal }},
 	{"Открытия 7д", 9, func(r *Row) interface{} { return r.Opens7d }},
 	{"Корзины 7д", 9, func(r *Row) interface{} { return r.Carts7d }},
-	{"Дней воронки", 8, func(r *Row) interface{} { return intCell(r.FunnelDays) }},
 	{"Откр→Корз %", 9, func(r *Row) interface{} { return pctCell(r.ConvOpenCart) }},
 	{"Корз→Зак %", 9, func(r *Row) interface{} { return pctCell(r.ConvCartOrder) }},
 	{"Достоверн.", 10, func(r *Row) interface{} { return reliabilityRu(r.ConvReliability) }},
@@ -56,25 +58,21 @@ var reportColumns = []column{
 	{"Рейтинг 0-10", 9, func(r *Row) interface{} { return ratingCell(r) }},
 	{"Отзывов (группа)", 9, func(r *Row) interface{} { return r.Feedbacks }},
 	{"Вопросов", 8, func(r *Row) interface{} { return r.Questions }},
-	{"Длина назв.", 8, func(r *Row) interface{} { return r.TitleLen }},
-	{"Длина опис.", 8, func(r *Row) interface{} { return r.DescLen }},
 	{"Наименование 1С", 30, func(r *Row) interface{} { return r.NameIM1C }},
-	{"Фото шт.", 7, func(r *Row) interface{} { return r.PhotoCount }},
-	{"Видео", 7, func(r *Row) interface{} { return videoCell(r) }},
-	{"Характ. шт.", 8, func(r *Row) interface{} { return r.CharCount }},
 	{"Остаток WB", 9, func(r *Row) interface{} { return int64Cell(r.WBStockTotal) }},
 	{"Размеров WB", 9, func(r *Row) interface{} { return intCell(r.SizesWB) }},
-	{"Размеров 1С", 9, func(r *Row) interface{} { return intCell(r.Sizes1C) }},
-	{"Склад 1С", 12, func(r *Row) interface{} { return r.FboStorage }},
-	{"Ряд WB/1С", 8, func(r *Row) interface{} { return ratioCell(r.SizesRatio) }},
+	{"Размеров всего", 9, func(r *Row) interface{} { return intCell(r.SizesTotal) }},
+	{"Доступно разм. %", 9, func(r *Row) interface{} { return pctCell(r.SizesAvailPct) }},
+	{"Посл. поставка", 10, func(r *Row) interface{} { return dateCell(r.LastSupplyDate) }},
+	{"Статус поставки", 12, func(r *Row) interface{} { return supplyStatusRu(r.LastSupplyStatus) }},
 	{"Доступность", 18, func(r *Row) interface{} { return availabilityRu(r.StockAvail) }},
 	{"Кампаний", 8, func(r *Row) interface{} { return r.Campaigns }},
+	{"Позиция в поиске", 9, func(r *Row) interface{} { return pctCell(r.SearchAvgPos) }},
 	{"Темп зак/д", 8, func(r *Row) interface{} { return pctCell(r.OrdersRate) }},
 	{"Запас дней", 8, func(r *Row) interface{} { return pctCell(r.DaysLeft) }},
 	{"Риск распродажи", 9, func(r *Row) interface{} { return triCell(r.FastSellRisk) }},
 	{"Держит ₽ WB", 12, func(r *Row) interface{} { return int64Cell(r.StockValueWB) }},
 	{"Остаток ₽ розн.", 11, func(r *Row) interface{} { return int64Cell(r.StockValue) }},
-	{"Значимый ост.", 8, func(r *Row) interface{} { return triCell(r.P1Significant) }},
 	{"Приоритет", 8, func(r *Row) interface{} { return r.Priority }},
 	{"Главная гипотеза", 44, func(r *Row) interface{} { return r.TopHypothesis }},
 	{"Ссылка на фото", 10, func(r *Row) interface{} { return "" }}, // hyperlink ставится отдельно
@@ -143,11 +141,38 @@ func intCell(v *int) interface{} {
 	return *v
 }
 
-func ratioCell(v *float64) interface{} {
+// dateCell — TEXT-дата ('YYYY-MM-DD'); nil = «н/д».
+func dateCell(v *string) interface{} {
 	if v == nil {
 		return "н/д"
 	}
-	return strconv.FormatFloat(*v, 'f', 2, 64)
+	return *v
+}
+
+// supplyStatusRu — официальные названия статусов поставки WB ДОСЛОВНО
+// (07-orders-fbw.yaml:1663, enum HandySupplyStatus; curl-проверено 29.11:
+// в данных встречаются 1/2/3/5). Неизвестный код показывается как есть,
+// не маскируется (та же политика, что availabilityRu).
+func supplyStatusRu(v *int) string {
+	if v == nil {
+		return "н/д"
+	}
+	switch *v {
+	case 1:
+		return "не запланировано"
+	case 2:
+		return "запланировано"
+	case 3:
+		return "отгрузка разрешена"
+	case 4:
+		return "идёт приёмка"
+	case 5:
+		return "принято"
+	case 6:
+		return "отгружено на воротах"
+	default:
+		return strconv.Itoa(*v)
+	}
 }
 
 // pctCell — процентная метрика v1.1 с одним знаком; nil = «н/д» (не 0!).
@@ -182,14 +207,6 @@ func reliabilityRu(v *string) string {
 	default:
 		return *v
 	}
-}
-
-// videoCell — наличие видео у карточки («—» = нет).
-func videoCell(r *Row) string {
-	if r.HasVideo {
-		return "да"
-	}
-	return "—"
 }
 
 // availabilityRu — «Доступность товара» (оценка оборачиваемости WB, товарный отчёт;
@@ -360,9 +377,8 @@ func exportXLSX(rows []Row, path string, cfg *Config, photos map[int64][]byte, e
 		// Триггеры факторов.
 		highlightCell(f, sheet, cols, row, "Наименование WB", TitleBad(r.TitleWB, r.SubjectWB, &cfg.Thresholds),
 			TitleShort(r.TitleWB, &cfg.Thresholds), st)
-		highlightCell(f, sheet, cols, row, "Фото шт.", false, r.PhotoCount < cfg.Thresholds.PhotoMin, st)
-		if r.SizesRatio != nil && *r.SizesRatio < cfg.Thresholds.SizesRatioMin {
-			highlightCell(f, sheet, cols, row, "Ряд WB/1С", false, true, st)
+		if r.SizesAvailPct != nil && *r.SizesAvailPct < cfg.Thresholds.SizesRatioMin*100 {
+			highlightCell(f, sheet, cols, row, "Доступно разм. %", false, true, st)
 		}
 		if r.IsShadowed != nil && *r.IsShadowed {
 			highlightCell(f, sheet, cols, row, "Скрыта", true, false, st)
@@ -697,14 +713,13 @@ func addLegendSheet(f *excelize.File, st *reportStyles, cfg *Config) {
 		{st.bad, "красный", "«Скрыта»: WB скрыл карточку из каталога (isShadowed) — показов не будет."},
 		{st.bad, "красный", "«Наименование WB»: совсем короткое (<20 симв), однословное или совпадает с предметом (кейс «Ботинки»)."},
 		{st.warn, "янтарный", "«Наименование WB»: коротковатое (<25 симв)."},
-		{st.warn, "янтарный", "«Фото шт.»: меньше 4 фото."},
-		{st.warn, "янтарный", fmt.Sprintf("«Ряд WB/1С»: отношение ниже %.0f%% (выборочного порога ряда).", cfg.Thresholds.SizesRatioMin*100)},
+		{st.warn, "янтарный", fmt.Sprintf("«Доступно разм. %%»: ниже %.0f%% — размерный ряд выбит (недопоставка; сверить с «Посл. поставкой»).", cfg.Thresholds.SizesRatioMin*100)},
 		{st.warn, "янтарный", "«Доступность»: nonLiquid — WB сам пометил неликвидом."},
 		{st.warn, "янтарный", "«Кампаний»: нет кампаний и нет открытий — карточку не находят."},
 		{st.warn, "янтарный", fmt.Sprintf("«Откр→Корз %%»: конверсия ниже %.0f%% при достоверности «ок» (открытий ≥150 за 7д).", cfg.Thresholds.ConvOpenCartPct)},
 		{st.warn, "янтарный", fmt.Sprintf("«Корз→Зак %%»: конверсия ниже %.0f%% при достоверности «ок».", cfg.Thresholds.ConvCartOrderPct)},
 		{st.bad, "красный", "«Приоритет P1»: значимый остаток («Держит ₽ WB» ≥ порога) ИЛИ критическая ошибка карточки — ускоренная эскалация (презентация ОЭК)."},
-		{st.gray, "н/д", "серым: данных нет (воронка/оценки не покрыли карточку) — не вердикт; «н/д ≠ 0» — ноль всегда фактический."},
+		{st.gray, "н/д", "серым: данных нет (воронка/оценки/поставки не покрыли карточку) — не вердикт; «н/д ≠ 0» — ноль всегда фактический."},
 	}
 	if !cfg.Watch.SlowStartOnly() {
 		// Колонки полного режима: в slow-start-only их в отчёте нет (семаудит kb/24).

@@ -1,0 +1,218 @@
+/* Ранняя диагностика · карточки без заказов. База — style.css
+   size-availability-report (палитра Play Today: фиолет #7758B3; z-index канон:
+   40 подложка панелей → 45 шапка → 46 панели → 50 поповеры), добавлены
+   ячейки-подсветка (янтарь/оранж/красный — та же ярусность, что в xlsx),
+   фото-колонка CDN, CSS-бары гипотез. */
+:root{
+  --violet:#7758B3; --violet-2:#5B4887; --violet-soft:#E4E0EC; --violet-faint:#F4F2F9;
+  --bg:#F2F3F7; --card:#FFFFFF; --ink:#2B2536; --ink-2:#757575; --line:#E7E7E7;
+  --green:#018849; --green-bg:#E9F5EF; --red:#E41A2A; --red-bg:#FDEEEE; --orange:#FF8000;
+  --grey:#9E9AA8; --grey-bg:#F0EFF3;
+  /* ярусность дней без заказов — те же цвета, что в xlsx источника */
+  --d3-bg:#FFEB9C; --d3-ink:#9C6500; --d5-bg:#FFD966; --d5-ink:#7F6000;
+  --d7-bg:#FFC7CE; --d7-ink:#9C0006;
+  --shadow:0 1px 2px rgba(43,37,54,.05),0 6px 20px rgba(43,37,54,.07);
+  --radius:14px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--ink);
+  font:14px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Inter,Arial,sans-serif;
+  -webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+
+/* ── Шапка ── */
+.top{position:sticky;top:0;z-index:45;background:rgba(242,243,247,.92);
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  padding:14px 22px 10px;display:flex;flex-direction:column;gap:10px;
+  border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:40px;height:40px;border-radius:11px;flex:none;
+  background:linear-gradient(135deg,var(--violet),var(--violet-2));
+  color:#fff;font-weight:800;font-size:15px;letter-spacing:.5px;
+  display:flex;align-items:center;justify-content:center;
+  box-shadow:0 4px 12px rgba(119,88,179,.35)}
+.brand-t h1{font-size:19px;font-weight:700;letter-spacing:-.2px}
+.brand-t .sub{font-size:12px;color:var(--ink-2);margin-top:1px}
+.badge{margin-left:auto;font-size:11.5px;font-weight:600;padding:4px 10px;border-radius:999px;
+  color:var(--ink-2);background:#fff;border:1px solid var(--line);white-space:nowrap}
+.badge.test{color:#9A6700;background:#FFF8E1;border-color:#F0D48A}
+
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.seg{display:flex;background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg button{padding:6px 12px;font-size:12.5px;font-weight:600;color:var(--ink-2);
+  border-right:1px solid var(--line);transition:.15s}
+.seg button:last-child{border-right:0}
+.seg button:hover{color:var(--violet-2)}
+.seg button.active{background:var(--violet);color:#fff}
+.sel,.search{background:#fff;border:1px solid var(--line);border-radius:10px;
+  padding:6px 10px;font:600 12.5px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+  color:var(--ink-2);outline:none;transition:.15s;max-width:230px}
+.sel:hover,.search:hover{color:var(--violet-2)}
+.sel:focus,.search:focus{color:var(--ink);box-shadow:inset 0 0 0 2px var(--violet-soft)}
+.search{width:210px}
+.glossary-btn{padding:6px 14px;font-size:12.5px;font-weight:600;border-radius:10px;
+  border:1px solid #D5CCE8;background:var(--violet-faint);color:var(--violet-2);transition:.15s}
+.glossary-btn:hover{background:var(--violet-soft)}
+
+/* ── Мультиселект (xlsx-стиль: кнопка + дропдаун с чекбоксами) ── */
+.mselect{position:relative}
+.msel-btn{display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap}
+.msel-btn::after{content:'▾';font-size:10px;color:var(--grey)}
+.msel-btn.active{color:var(--violet-2);box-shadow:inset 0 0 0 2px var(--violet-soft)}
+.msel-pop{display:none;position:absolute;top:calc(100% + 6px);left:0;z-index:50;min-width:240px;
+  background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);
+  padding:6px;max-height:320px;overflow-y:auto}
+.mselect.open .msel-pop{display:block}
+.msel-all{display:block;width:100%;padding:7px 10px;border-radius:8px;text-align:left;
+  font-size:12.5px;font-weight:700;color:var(--violet-2)}
+.msel-all:hover{background:var(--violet-faint)}
+.msel-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border-radius:8px;
+  font-size:12.5px;font-weight:600;color:var(--ink);text-align:left;cursor:pointer}
+.msel-item:hover{background:var(--violet-faint)}
+.msel-item input{accent-color:var(--violet);width:14px;height:14px;flex:none}
+.msel-item .cnt{margin-left:auto;font-size:11px;color:var(--ink-2);font-weight:500}
+
+/* ── Чипы активных фильтров ── */
+.chips{display:flex;gap:8px;flex-wrap:wrap;min-height:4px}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;
+  background:#fff;border:1px solid var(--line);font-size:12px;font-weight:600;color:var(--ink-2)}
+.chip b{color:var(--ink);font-weight:700;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip .x{width:16px;height:16px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+  font-size:12px;color:var(--ink-2)}
+.chip .x:hover{background:var(--red-bg);color:var(--red)}
+
+/* ── Глоссарий (выезжающая панель) ── */
+.glossary-back{position:fixed;inset:0;background:rgba(43,37,54,.32);opacity:0;
+  pointer-events:none;transition:opacity .25s;z-index:40}
+.glossary-back.open{opacity:1;pointer-events:auto}
+.glossary{position:fixed;top:0;right:0;bottom:0;width:min(520px,94vw);z-index:46;
+  background:#fff;box-shadow:-12px 0 40px rgba(43,37,54,.18);
+  transform:translateX(102%);transition:transform .25s ease-out;display:flex;flex-direction:column}
+.glossary.open{transform:translateX(0)}
+.g-head{display:flex;align-items:baseline;gap:10px;padding:16px 18px 12px;border-bottom:1px solid var(--line)}
+.g-head b{font-size:16px;color:var(--violet-2)}
+.g-sub{font-size:11px;color:var(--ink-2)}
+.g-close{margin-left:auto;width:30px;height:30px;border-radius:50%;font-size:18px;color:var(--ink-2);
+  display:flex;align-items:center;justify-content:center;transition:.15s}
+.g-close:hover{background:var(--red-bg);color:var(--red)}
+.g-body{overflow-y:auto;padding:14px 18px 24px;flex:1}
+.g-sec{margin-bottom:18px}
+.g-sec h3{font-size:11px;font-weight:700;letter-spacing:.7px;text-transform:uppercase;
+  color:var(--violet);margin-bottom:8px}
+.g-item{padding:8px 12px;border:1px solid #F1F0F6;border-radius:10px;margin-bottom:6px;
+  background:var(--card);box-shadow:0 1px 2px rgba(43,37,54,.04)}
+.g-term{font-size:13px;font-weight:700;color:var(--ink)}
+.g-def{font-size:12.5px;color:var(--ink-2);margin-top:3px;line-height:1.5}
+.sw{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:7px;vertical-align:-1px}
+.sw-d3{background:var(--d3-bg);border:1px solid var(--d3-ink)}
+.sw-d5{background:var(--d5-bg);border:1px solid var(--d5-ink)}
+.sw-d7{background:var(--d7-bg);border:1px solid var(--d7-ink)}
+.sw-bad{background:var(--d7-bg);border:1px solid var(--d7-ink)}
+.sw-warn{background:var(--d3-bg);border:1px solid var(--d3-ink)}
+.sw-gray{background:#F2F2F2;border:1px solid #808080}
+.sw-muted{background:#F2F2F2;border:1px solid #595959}
+
+/* ── Контент ── */
+main{max-width:1500px;margin:0 auto;padding:18px 22px 40px}
+/* KPI-строка — компактная: не съедает вертикаль */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:12px}
+.kpi{background:var(--card);border-radius:10px;box-shadow:var(--shadow);padding:7px 12px 6px}
+.kpi .l{font-size:9.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--ink-2);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .v{font-size:19px;font-weight:750;letter-spacing:-.4px;margin-top:1px;font-variant-numeric:tabular-nums;line-height:1.15}
+.kpi .s{font-size:10px;color:var(--ink-2);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi.hero{background:linear-gradient(135deg,#7758B3,#5B4887);color:#fff}
+.kpi.hero .l{color:#D9CFF0}.kpi.hero .s{color:#C9BCE8}
+.kpi.bad .v{color:var(--red)} .kpi.warn .v{color:var(--d3-ink)} .kpi.dim .v{color:var(--grey)}
+
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:1000px){.grid{grid-template-columns:1fr}}
+.card{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);padding:16px 18px}
+.card h2{font-size:12px;font-weight:700;letter-spacing:.8px;text-transform:uppercase;
+  color:var(--violet-2);margin-bottom:10px}
+.card h2 .hint{display:block;font-size:11px;font-weight:500;letter-spacing:0;text-transform:none;
+  color:var(--ink-2);margin-top:2px}
+.span2{grid-column:1/-1}
+.footnote{font-size:11.5px;color:var(--ink-2);margin-top:10px}
+.disclaimer{font-size:11.5px;color:var(--ink-2);line-height:1.55;margin-bottom:10px;
+  padding:10px 12px;background:var(--violet-faint);border-radius:10px}
+
+/* ── Бары гипотез ── */
+.bars{display:flex;flex-direction:column;gap:6px}
+.hbar{display:grid;grid-template-columns:minmax(280px,460px) 1fr 52px;gap:10px;align-items:center;
+  padding:5px 10px;border-radius:9px;transition:.12s;cursor:pointer}
+.hbar:hover{background:var(--violet-faint)}
+.hbar.active{background:var(--violet-soft)}
+.hbar .t{font-size:12.5px;font-weight:600;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hbar .track{height:14px;border-radius:7px;background:var(--grey-bg);overflow:hidden}
+.hbar .fill{height:100%;border-radius:7px;background:linear-gradient(90deg,var(--violet),#9B82CE);min-width:2px}
+.hbar .n{font-size:12.5px;font-weight:700;font-variant-numeric:tabular-nums;text-align:right}
+
+/* ── Таблица вотчлиста ── */
+/* Скролл-бокс: горизонтальный (таблица тянется по содержимому — смысловые
+   колонки не сплющиваются) + вертикальный с липкой шапкой (overflow-контейнер
+   ломал sticky шапки при прокрутке страницы). */
+.tbl-wrap{overflow:auto;max-height:calc(100vh - 210px)}
+#tbl{width:max-content;min-width:100%;border-collapse:collapse;font-size:12.5px}
+.kv-tbl,.avail-tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+thead th{text-align:right;font-size:10.5px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;
+  color:var(--ink-2);padding:6px 8px;border-bottom:1px solid var(--line);cursor:pointer;user-select:none;
+  white-space:nowrap;position:sticky;top:0;background:#fff;z-index:2;
+  box-shadow:0 1px 0 var(--line)}
+thead th.tl{text-align:left}
+thead th:hover{color:var(--violet)}
+thead th.sorted{color:var(--violet)}
+tbody td{padding:4px 8px;border-bottom:1px solid #F1F1F4;text-align:right;
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+tbody td.tl{text-align:left}
+tbody td.tl .nm{font-weight:650}
+tbody td.tl .sid{font-size:11px;color:var(--ink-2)}
+tbody tr:hover{background:var(--violet-faint)}
+tbody tr.pre{color:#595959;background:#F7F7F9}
+.nd{color:var(--grey);font-style:italic}
+.mono{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:11.5px}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.muted{color:var(--ink-2)}
+
+/* фото-колонка: CDN WB, клик — карточка на WB, наведение — подсказка */
+td.ph{text-align:center;padding:2px 4px}
+td.ph a{display:inline-block;width:46px;height:46px;border-radius:8px;overflow:hidden;
+  background:var(--grey-bg);transition:.12s}
+td.ph a:hover{box-shadow:0 0 0 2px var(--violet)}
+td.ph img{width:100%;height:100%;object-fit:cover;display:block}
+
+/* ── Всплывающая подсказка (полная справка при наведении на фото) ── */
+.rowtip{position:fixed;z-index:52;max-width:360px;background:#fff;border:1px solid var(--line);
+  border-radius:12px;box-shadow:var(--shadow);padding:10px 12px;font-size:12.5px;
+  pointer-events:none;max-height:calc(100vh - 40px);overflow:hidden}
+.rt-link{display:block;margin-bottom:8px;font-weight:700;color:var(--violet-2);text-decoration:none}
+.rt-sec{font-size:10px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--violet);
+  margin:8px 0 3px;padding-bottom:2px;border-bottom:1px solid #F1F0F6}
+.rt-sec:first-of-type{margin-top:0}
+.rt-kv{display:grid;grid-template-columns:150px 1fr;gap:1px 10px;line-height:1.35}
+.rt-k{color:var(--ink-2);font-weight:600}
+.rt-v{color:var(--ink);word-break:break-word}
+
+/* ячейки-подсветка (ярусность xlsx источника) */
+td.hl-d3{background:var(--d3-bg);color:var(--d3-ink);font-weight:700}
+td.hl-d5{background:var(--d5-bg);color:var(--d5-ink);font-weight:700}
+td.hl-d7{background:var(--d7-bg);color:var(--d7-ink);font-weight:700}
+td.hl-bad{background:var(--d7-bg);color:var(--d7-ink)}
+td.hl-warn{background:var(--d3-bg);color:var(--d3-ink)}
+td.hl-gray{background:#F2F2F2;color:#808080;font-style:italic}
+.tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700}
+.tag.p1{background:var(--d7-bg);color:var(--d7-ink)}
+.tag.p2{background:var(--violet-faint);color:var(--violet-2)}
+.tag.p3{background:var(--grey-bg);color:var(--grey)}
+
+/* ── Сводка/остатки: key-value таблицы ── */
+.kv-tbl td{padding:6px 10px;text-align:left;white-space:normal;font-size:12.5px}
+.kv-tbl td.num{text-align:right;font-weight:700;white-space:nowrap}
+.avail-tbl thead th{position:static}
+.avail-tbl td{text-align:left;white-space:normal;font-size:12.5px;line-height:1.45;vertical-align:top}
+.avail-tbl td.wb-official{font-weight:700}
+.avail-tbl td.num{text-align:right;white-space:nowrap}
+
+footer{margin-top:18px;font-size:11.5px;color:var(--ink-2);line-height:1.6;
+  padding:14px 18px;background:#fff;border-radius:var(--radius);box-shadow:var(--shadow)}
+.empty{padding:60px 20px;text-align:center;color:var(--ink-2);font-size:15px}

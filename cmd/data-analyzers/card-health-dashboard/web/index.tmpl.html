@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ранняя диагностика · карточки без заказов · Play Today</title>
+<style>/*__STYLE_CSS__*/</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <div class="logo">PT</div>
+    <div class="brand-t">
+      <h1>Ранняя диагностика · карточки без заказов</h1>
+      <div class="sub" id="subtitle"></div>
+    </div>
+    <span id="db-badge" class="badge" title="База-источник"></span>
+  </div>
+
+  <div class="controls">
+    <select id="f-cat1" class="sel" title="Категория 1С (товарная группа)"></select>
+    <select id="f-subject" class="sel" title="Предмет каталога WB"></select>
+    <div class="mselect" id="m-season" title="Сезон 1С — можно отметить несколько">
+      <button type="button" class="sel msel-btn" id="f-season-btn">Все сезоны</button>
+      <div class="msel-pop" id="f-season-pop"></div>
+    </div>
+    <div class="mselect" id="m-avail" title="Доступность — оценка WB оборачиваемости (официальные категории); можно отметить несколько">
+      <button type="button" class="sel msel-btn" id="f-avail-btn">Вся доступность</button>
+      <div class="msel-pop" id="f-avail-pop"></div>
+    </div>
+    <div class="mselect" id="m-factor" title="Факторы-проблемы (категория проблемы): отбор карточек со ВСЕМИ отмеченными факторами">
+      <button type="button" class="sel msel-btn" id="f-factor-btn">Все факторы</button>
+      <div class="msel-pop" id="f-factor-pop"></div>
+    </div>
+    <select id="f-prio" class="sel" title="Приоритет: P1 — значимый остаток или критическая ошибка; P2 — стандарт; P3 — мало данных"></select>
+    <select id="f-hypo" class="sel" title="Главная гипотеза «почему нет заказов»"></select>
+    <div class="seg" id="seg-days" title="Дней без заказов (письмо гендира: оценка на 5-й, эскалация на 7-й)">
+      <button data-d="" class="active">Все дни</button><button data-d="0">0–2</button><button data-d="3">3–4</button><button data-d="5">5–6</button><button data-d="7">7+</button>
+    </div>
+    <div class="seg" id="seg-funnel" title="Где рвётся воронка: нет открытий (видимость) / нет корзин (контент)">
+      <button data-f="" class="active">Вся воронка</button><button data-f="noopens">0 открытий</button><button data-f="nocarts">0 корзин</button>
+    </div>
+    <select id="f-signal" class="sel" title="Сигнал популяции"></select>
+    <input type="search" id="f-search" class="search" placeholder="Артикул / nmID / название…" title="Поиск: артикул, nmID, наименование WB (подстрока)">
+    <button id="glossary-btn" class="glossary-btn" title="Смысл, сырьё и нюансы всех колонок + легенда подсветки">Глоссарий</button>
+  </div>
+
+  <div id="chips" class="chips"></div>
+</header>
+
+<div id="glossary-back" class="glossary-back"></div>
+<aside id="glossary" class="glossary" title="Глоссарий">
+  <div class="g-head">
+    <b>Глоссарий</b>
+    <span class="g-sub">смысл · сырьё · нюансы (перенесён из card-early-diagnostics)</span>
+    <button id="glossary-close" class="g-close" title="Закрыть (Esc)">×</button>
+  </div>
+  <div class="g-body">__GLOSSARY_HTML__</div>
+</aside>
+
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <section class="grid">
+    <div class="card span2">
+      <h2>Главные гипотезы <span class="hint">живое распределение по текущей выборке · бар — доля карточек · клик — фильтр гипотезы</span></h2>
+      <div id="hypo-bars" class="bars"></div>
+    </div>
+
+    <div class="card span2">
+      <h2 id="tbl-title">Вотчлист <span class="hint">срез последнего дня · клик по заголовку — сортировка · клик по фото — полноразмерное (CDN WB) · строка серым = pre_sales</span></h2>
+      <div class="tbl-wrap"><table id="tbl"><thead></thead><tbody></tbody></table></div>
+      <div id="tbl-empty" class="empty" hidden></div>
+    </div>
+
+    <div class="card">
+      <h2>Сводка среза <span class="hint">весь срез последнего дня (не зависит от фильтров) — эквивалент листа «Сводка» xlsx</span></h2>
+      <table class="kv-tbl"><tbody>__SUMMARY_HTML__</tbody></table>
+    </div>
+
+    <div class="card">
+      <h2>Держит на WB: потенциальная выручка маркетплейса <span class="hint">перцентили «Держит ₽ WB» (остаток WB × цена WB) по всему срезу — данные для утверждения порога «значимый остаток» (решение ОЭК+ДУА)</span></h2>
+      <table class="kv-tbl"><tbody>__STOCKVALUE_HTML__</tbody></table>
+      <div class="footnote">Порог P1 сейчас: <b id="p1-th"></b> (временный дефолт до утверждения ОЭК+ДУА).</div>
+    </div>
+
+    <div class="card span2">
+      <h2>Оценка WB: «Доступность товара» <span class="hint">классификация и названия — официальные, от Wildberries дословно (документация API, аналитика продавца); расшифровки — наши, в отдельной колонке</span></h2>
+      <p class="disclaimer">__DISCLAIMER__</p>
+      <div class="tbl-wrap"><table class="avail-tbl">
+        <thead><tr><th>Код API WB</th><th>Название WB (официальное, дословно)</th><th>Расшифровка (наша, для бизнеса)</th><th>Практическое следствие (наше)</th><th>В срезе</th></tr></thead>
+        <tbody>__AVAILABILITY_HTML__</tbody>
+      </table></div>
+    </div>
+
+    <footer id="method">__METHOD_HTML__</footer>
+  </section>
+</main>
+
+<noscript>Дашборду нужен JavaScript.</noscript>
+<div id="rowtip" class="rowtip" hidden></div>
+<script id="payload" type="application/json">/*__PAYLOAD_JSON__*/</script>
+<script>/*__APP_JS__*/</script>
+</body>
+</html>

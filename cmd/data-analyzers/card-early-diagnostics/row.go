@@ -20,7 +20,8 @@ type Row struct {
 	FullDays     int
 	Signal       string
 	LastOrder    string // '' = заказов не было никогда
-	OrdersTotal  int64  // заказов за жизнь — критерий разреза slow_start/stall
+	OrdersTotal  int64  // заказов за жизнь (is_cancel=false) — критерий разреза slow_start/stall
+	CancelsTotal int64  // отменённых заказов за жизнь (is_cancel=true) — не спрос, диагностика
 	Opens7d      int64
 	Carts7d      int64
 
@@ -40,23 +41,27 @@ type Row struct {
 	Priority        string   // P1 | P2 | P3 ('' не бывает для строк среза)
 
 	// В. Факторы
-	IsShadowed   *bool
-	CardRating   *float64
-	TitleLen     int
-	DescLen      int // длина описания карточки, символы (0 = описания нет)
-	NameIM1C     string
-	PhotoCount   int
-	HasVideo     bool
-	CharCount    int
-	WBStockTotal *int64
-	SizesWB      *int
-	Sizes1C      *int
-	FboStorage   string
-	SizesRatio   *float64
-	StockAvail   string
-	Campaigns    int
-	Feedbacks    int // отзывов за жизнь
-	Questions    int // вопросов покупателей за жизнь
+	IsShadowed    *bool
+	CardRating    *float64
+	TitleLen      int
+	DescLen       int // длина описания карточки, символы (0 = описания нет)
+	NameIM1C      string
+	PhotoCount    int
+	HasVideo      bool
+	CharCount     int
+	WBStockTotal  *int64
+	SizesWB       *int     // размеров с остатком>0 на складах WB (FBO)
+	SizesTotal    *int     // всего размеров в карточке WB (card_sizes); nil = строки нет
+	SizesAvailPct *float64 // доступно размеров, % = SizesWB/SizesTotal×100; nil = н/д
+	StockAvail    string
+	Campaigns     int
+	Feedbacks     int // отзывов за жизнь
+	Questions     int // вопросов покупателей за жизнь
+
+	// В2. Поставка и поиск (v2.0, Б3/Б7)
+	LastSupplyDate   *string  // дата последней поставки с этим nm; nil = нет в истории
+	LastSupplyStatus *int     // statusID той поставки (1-6, официальный enum WB)
+	SearchAvgPos     *float64 // средняя позиция в органике, последний срез; nil = нет строки
 
 	// Г. Итог
 	TopHypothesis string
@@ -72,8 +77,6 @@ func (r *Row) AnchorSourceRu() string {
 	switch r.AnchorSource {
 	case "stocks":
 		return "остаток WB"
-	case "stock_products":
-		return "товарный отчёт"
 	case "funnel_open":
 		return "первый показ"
 	case "cards_created":

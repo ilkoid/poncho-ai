@@ -40,10 +40,11 @@ func daysBetween(from, to string) (int, bool) {
 // SalesStartCascade — якорь «фактического начала продаж» (первый день, когда товар
 // можно было купить) с фиксацией источника:
 //
-//  1. самая РАННЯЯ из дат остатка>0: stocks_daily_warehouses (FBO) или stock_products
-//     (товарный отчёт WB; карточки-«невидимки» — кейс 1536932431). Приоритет источника не должен
-//     отодвигать начало продаж: кейс 09.11 — FBO-остаток появился 11-08 при живом
-//     товарном отчёте с 10-31, и карточка выпадала из мониторинга на неделю;
+//  1. stocks_daily_warehouses — первый день остатка>0 на складах WB (FBO).
+//     Единственный остаточный источник: товарный отчёт вырезан из каскада
+//     (правило FBO 29.11 — он считает весь товар, включая склад продавца,
+//     его «первый остаток» может наступить от ФБС). Якорь может быть только
+//     консервативнее прежнего (позже или тот же), эскалации это безопасно;
 //  2. funnel_metrics_daily — первый день открытой карточки (когда остатков
 //     в окне истории уже нет);
 //  3. cards.created_at — дата создания карточки (самый грубый якорь: карточка
@@ -52,21 +53,11 @@ func daysBetween(from, to string) (int, bool) {
 // Первый показ и создание — только fallback: карточки вне наличия WB всё равно
 // показывает в поиске, открытие ≠ доступность.
 //
-// Для карточек старше 27-дневного окна остатков якорь деградирует вниз по каскаду —
+// Для карточек старше окна истории остатков якорь деградирует вниз по каскаду —
 // источник честно пишется в anchor_source.
-func SalesStartCascade(firstStock, firstPortal, firstOpen, cardCreatedAt string) (string, string) {
-	s, sOK := parseDate(firstStock)
-	p, pOK := parseDate(firstPortal)
-	switch {
-	case sOK && pOK:
-		if s <= p {
-			return s, "stocks"
-		}
-		return p, "stock_products"
-	case sOK:
-		return s, "stocks"
-	case pOK:
-		return p, "stock_products"
+func SalesStartCascade(firstStock, firstOpen, cardCreatedAt string) (string, string) {
+	if d, ok := parseDate(firstStock); ok {
+		return d, "stocks"
 	}
 	if d, ok := parseDate(firstOpen); ok {
 		return d, "funnel_open"

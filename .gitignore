@@ -160,6 +160,7 @@ cmd/data-analyzers/1c_mktpl_mapping/1c_mktpl_mapping
 cmd/data-analyzers/build-ma-snapshots/build-ma-snapshots
 cmd/data-analyzers/build-ma-sku-snapshots/build-ma-sku-snapshots
 cmd/data-analyzers/check-db-freshness/check-db-freshness
+cmd/data-analyzers/card-health-dashboard/card-health-dashboard
 /compare-wb-1c-prices
 /1c_mktpl_mapping
 /build-ma-snapshots

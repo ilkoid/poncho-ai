@@ -1,17 +1,18 @@
 // card-early-diagnostics — ранняя диагностика карточек WB без заказов (процесс гендира, 08.11).
 //
 // Ежедневный мониторинг: карточки, у которых нет заказов N полных дней с момента
-// фактического начала продаж (первый день остатка>0). В xlsx попадают ТОЛЬКО строки
-// по критериям гендира — то, что продаётся, фильтровать не нужно. Диагностика
-// (видимость, наименование, контент-количество, размерный ряд WB vs 1С, продвижение)
-// без рекомендаций и статусов: единственная сущность — ежедневный срез
-// analytical.card_health_daily (46 колонок), отчёт рендерится из него же.
-// v1.1 — факторы ОЭК (семаудит kb/business-logic/22): конверсии воронки, выкуп
-// среди завершённых заказов, темп/дни запаса, приоритет P1/P2/P3, стоимость
-// остатков в розничных ценах, отзывы/вопросы, рейтинг карточки из item_ratings.
+// фактического начала продаж (первый день остатка>0 на складах WB). В xlsx попадают
+// ТОЛЬКО строки по критериям гендира — то, что продаётся, фильтровать не нужно.
+// Диагностика (видимость, наименование, конверсии, целостность размерного ряда
+// карточки WB, поставки, продвижение) без рекомендаций и статусов: единственная
+// сущность — ежедневный срез analytical.card_health_daily, отчёт рендерится из него же.
+// v1.1 — факторы ОЭК (семаудит kb/22); v1.2 — «Держит ₽ WB» (главный денежной
+// показатель); v2.0 — правило FBO (остаток только склады WB, якорь без товарного
+// отчёта), целостность ряда по карточке WB, отменённые заказы, последняя поставка,
+// позиция в поиске (бэклог kb/26; семаудит заменён живыми curl-пробами и прод-SQL —
+// решение пользователя 29.11).
 // Режим slow-start-only (семаудит kb/24): watch.signals/--signals [slow_start] —
-// популяция без stall, xlsx без вырожденных для slow start колонок; срез
-// остаётся 46-колоночным.
+// популяция без stall, xlsx без вырожденных для slow start колонок.
 //
 // Основа — collection-readiness (донор стилевой машины xlsx, фото, почты); тут другой
 // двигатель: якорь начала продаж, счётчик полных дней, дерево гипотез.
@@ -155,7 +156,6 @@ func main() {
 	} else {
 		fmt.Println("  Коллекция: все годы (фильтр allowed_years пуст)")
 	}
-	fmt.Printf("  1С склады: %s\n", strings.Join(cfg.CascadeStorages(), " → "))
 	fmt.Printf("  Срез:      %s\n", today)
 	fmt.Printf("  Ревизия:   %s\n", codeRevision(ctx))
 	fmt.Println(sep)
@@ -190,13 +190,13 @@ func main() {
 	defer pool.Close()
 	fmt.Println(" ok")
 
-	// ── Свежесть источников + fail-fast 1С-склада (до пустого среза) ──
-	cov, err := loadCoverage(ctx, pool.DB(), cfg.CascadeStorages())
+	// ── Свежесть источников + fail-fast (до пустого среза) ──
+	cov, err := loadCoverage(ctx, pool.DB())
 	if err != nil {
 		log.Fatalf("  %v", err)
 	}
-	fmt.Printf("  Источники: onec_rests %s (%d строк складов каскада), stocks %s, cards %d\n",
-		cov.RestsDate, cov.StorageRows, cov.StocksDate, cov.Cards)
+	fmt.Printf("  Источники: stocks %s (%d строк с остатком), supply_goods %d (до %s), card_sizes %d, cards %d\n",
+		cov.StocksDate, cov.StocksQtyRows, cov.SuppliesGoods, cov.SuppliesDate, cov.CardSizes, cov.Cards)
 
 	// ── Выборка и обогащение ──
 	funnelFrom := shiftDate(today, -cfg.Watch.FunnelWindowDays+1)
@@ -424,48 +424,54 @@ func joinYears(y []int) string {
 
 // mockRows — детерминированные демо-строки для --mock: проходят полный конвейер
 // EnrichRow (сырые → якорь → сигнал → гипотеза), поэтому демо-xlsx не может
-// разойтись с боевым рендером.
+// разойтись с боевым рендером. v2.0: остатки только FBO (stocks), ряды —
+// «доступно/всего» по карточке WB, новые поля — отмены/поставка/поиск.
 func mockRows(cfg *Config, today string) []Row {
 	nmA, nmB, nmC, nmD := int64(1536932431), int64(441002233), int64(441002234), int64(441002235)
 	start := shiftDate(today, -11) // 11 дней назад
+	supplyOld := shiftDate(today, -37)
+	supplyNew := shiftDate(today, -5)
+	statusAccepted := 5
 	raws := []rawRow{
 		// Кейс гендира: «Ботинки», показы есть (98), корзин нет, наименование-дубликат.
 		{NmID: nmA, Article: "32616702", Title: "Ботинки", Subject: "Ботинки", Category1C: "Обувь",
 			Season1C: "Осень-Зима", NameIM: "Ботинки зимние детские", CardCreated: "2026-09-07T14:26:05Z",
 			DescriptionLen: 850, HasVideo: true,
-			FirstPortal: &start, Opens7d: 98, Carts7d: 0, PhotoCount: 8, CharCount: 10,
+			FirstStock: &start, Opens7d: 98, Carts7d: 0, PhotoCount: 8, CharCount: 10,
 			Orders7d: int64Ptr(0), FunnelDays: intPtr(7),
-			PortalQty: int64Ptr(61), StockValue: int64Ptr(1500000), PortalAvail: "nonLiquid",
-			PriceWB: floatPtr(25000),
-			Sizes1C: intPtr(6), FboStorage: "Внуково", Feedbacks: 0, Questions: 0,
-			Campaigns: 0},
+			StockQty: int64Ptr(61), StockSizes: intPtr(5), SizesTotal: intPtr(6),
+			PortalQty: int64Ptr(90), StockValue: int64Ptr(1500000), PortalAvail: "nonLiquid",
+			PriceWB: floatPtr(25000), CancelsTotal: 3,
+			LastSupplyDate: &supplyOld, LastSupplyStatus: &statusAccepted,
+			Feedbacks: 0, Questions: 0, Campaigns: 0},
 		// Стоп-кейс: разгонялась (12 заказов за жизнь), тишина 4 дня → stall.
 		{NmID: nmB, Article: "32588011", Title: "Кроссовки детские PLAYToday для школы", Subject: "Кроссовки",
 			Category1C: "Обувь", Season1C: "Школа", NameIM: "Кроссовки", CardCreated: "2026-08-01T10:00:00Z",
 			DescriptionLen: 1200, HasVideo: false,
 			FirstStock: &start, LastOrder: strPtr(shiftDate(today, -5)), OrdersTotal: 12, Opens7d: 12, Carts7d: 2,
-			PhotoCount: 9, CharCount: 15, StockQty: int64Ptr(140), StockSizes: intPtr(4),
+			PhotoCount: 9, CharCount: 15, StockQty: int64Ptr(140), StockSizes: intPtr(4), SizesTotal: intPtr(6),
 			Orders7d: int64Ptr(12), FunnelDays: intPtr(7),
 			Orders14: int64Ptr(64), Buyouts14: int64Ptr(20), Cancels14: int64Ptr(28),
-			StockValue: int64Ptr(320000), PriceWB: floatPtr(2286), Feedbacks: 7, Questions: 2,
-			WhrQty: nil, Sizes1C: intPtr(6), FboStorage: "РВБ ФБО", Campaigns: 1},
-		// Скрытая из каталога (0 заказов → slow_start); описания нет.
+			StockValue: int64Ptr(320000), PriceWB: floatPtr(2286), CancelsTotal: 8,
+			LastSupplyDate: &supplyNew, LastSupplyStatus: &statusAccepted, SearchAvgPos: floatPtr(14.2),
+			Feedbacks: 7, Questions: 2, Campaigns: 1},
+		// Скрытая из каталога (0 заказов → slow_start); описания нет, ряда нет (н/д).
 		{NmID: nmC, Article: "32599045", Title: "Сапоги демисезонные для девочки", Subject: "Сапоги",
 			Category1C: "Обувь", Season1C: "Осень", NameIM: "Сапожки", CardCreated: "2026-09-20T08:00:00Z",
 			DescriptionLen: 0, HasVideo: false,
-			FirstPortal: &start, Opens7d: 0, Carts7d: 0, PhotoCount: 6, CharCount: 12,
-			PortalQty: int64Ptr(3), StockValue: int64Ptr(9000), PortalAvail: "invalidData",
-			Sizes1C: intPtr(5), FboStorage: "Внуково", Feedbacks: 0, Questions: 1,
-			IsShadowed: boolPtr(true), Campaigns: 0},
-		// Мало фото + неполный ряд; продалось чуть-чуть (2 заказа) → slow_start.
+			FirstStock: &start, Opens7d: 0, Carts7d: 0, PhotoCount: 6, CharCount: 12,
+			StockQty: int64Ptr(3), StockSizes: intPtr(2),
+			PortalQty: int64Ptr(7), StockValue: int64Ptr(9000), PortalAvail: "invalidData",
+			Feedbacks: 0, Questions: 1, IsShadowed: boolPtr(true), Campaigns: 0},
+		// Продалось чуть-чуть (2 заказа, 5 отмен) → slow_start; поиск н/д.
 		{NmID: nmD, Article: "32601122", Title: "Сандалии детские лёгкие", Subject: "Сандалии",
 			Category1C: "Обувь", Season1C: "Лето", NameIM: "Сандалии", CardCreated: "2026-09-25T08:00:00Z",
 			DescriptionLen: 300, HasVideo: true,
-			FirstPortal: &start, OrdersTotal: 2, LastOrder: strPtr(shiftDate(today, -6)), Opens7d: 40, Carts7d: 3,
+			FirstStock: &start, OrdersTotal: 2, LastOrder: strPtr(shiftDate(today, -6)), Opens7d: 40, Carts7d: 3,
 			PhotoCount: 2, CharCount: 9,
-			StockQty: int64Ptr(20), StockSizes: intPtr(2), Sizes1C: intPtr(6), FboStorage: "Внуково",
-			StockValue: int64Ptr(40000), PriceWB: floatPtr(2000), Feedbacks: 1, Questions: 0,
-			PortalAvail: "balanced", Campaigns: 0},
+			StockQty: int64Ptr(20), StockSizes: intPtr(2), SizesTotal: intPtr(3),
+			StockValue: int64Ptr(40000), PriceWB: floatPtr(2000), CancelsTotal: 5,
+			PortalAvail: "balanced", Feedbacks: 1, Questions: 0, Campaigns: 0},
 	}
 	rows := make([]Row, 0, len(raws))
 	for _, r := range raws {
@@ -476,8 +482,8 @@ func mockRows(cfg *Config, today string) []Row {
 	return rows
 }
 
-func int64Ptr(v int64) *int64 { return &v }
+func int64Ptr(v int64) *int64     { return &v }
 func floatPtr(v float64) *float64 { return &v }
-func intPtr(v int) *int       { return &v }
-func strPtr(s string) *string { return &s }
-func boolPtr(b bool) *bool    { return &b }
+func intPtr(v int) *int           { return &v }
+func strPtr(s string) *string     { return &s }
+func boolPtr(b bool) *bool        { return &b }

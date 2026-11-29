@@ -28,12 +28,13 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
     season_1c TEXT NOT NULL DEFAULT '',
 
     -- Б. Показывают продажи
-    sales_start_date TEXT,               -- первый день остатка>0 (каскад), NULL = не начались
-    anchor_source TEXT NOT NULL DEFAULT '', -- stocks | stock_products | funnel_open | cards_created
+    sales_start_date TEXT,               -- первый день остатка>0 на складах WB (FBO), NULL = не начались
+    anchor_source TEXT NOT NULL DEFAULT '', -- stocks | funnel_open | cards_created
     full_days_no_orders INTEGER NOT NULL DEFAULT 0, -- полных дней без заказов (сегодня не считается)
     signal TEXT NOT NULL DEFAULT '',     -- slow_start | stall | pre_sales
-    last_order_date TEXT,                -- MAX(orders.order_date), NULL = заказов не было никогда
+    last_order_date TEXT,                -- MAX(orders.order_date) неотменённых, NULL = заказов не было никогда
     orders_total BIGINT NOT NULL DEFAULT 0, -- заказов за жизнь (is_cancel=false) — критерий разреза
+    cancels_total BIGINT NOT NULL DEFAULT 0, -- отменённых заказов за жизнь (is_cancel=true) — не спрос
     opens_7d BIGINT NOT NULL DEFAULT 0,  -- открытия карточки, окно funnel_window_days
     carts_7d BIGINT NOT NULL DEFAULT 0,  -- добавления в корзину, то же окно
 
@@ -46,12 +47,11 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
     photo_count INTEGER NOT NULL DEFAULT 0,
     has_video BOOLEAN NOT NULL DEFAULT false, -- у карточки есть видео (cards.video непуст)
     char_count INTEGER NOT NULL DEFAULT 0,
-    wb_stock_total BIGINT,              -- суммарный остаток по всем размерам (каскад)
-    sizes_wb_in_stock INTEGER,           -- размеров с qty>0 на WB; NULL = нет размерных данных
-    sizes_1c_fbo INTEGER,                -- размеров с free>0 на 1С-складе каскада
-    fbo_storage_used TEXT NOT NULL DEFAULT '',
-    sizes_ratio DOUBLE PRECISION,        -- sizes_wb_in_stock / sizes_1c_fbo; NULL = не посчитать
-    stock_availability TEXT NOT NULL DEFAULT '', -- nonLiquid | balanced | invalidData | ''
+    wb_stock_total BIGINT,              -- остаток на складах WB (FBO) — единственный источник (правило FBO 29.11)
+    sizes_wb_in_stock INTEGER,           -- размеров с qty>0 на складах WB; NULL = нет размерных данных
+    sizes_total INTEGER,                 -- всего размеров в карточке WB (card_sizes); NULL = строки нет
+    sizes_avail_pct DOUBLE PRECISION,    -- доступно размеров, % (с остатком FBO / всего); NULL = н/д
+    stock_availability TEXT NOT NULL DEFAULT '', -- nonLiquid | balanced | invalidData | '' (товарный отчёт — диагностика)
     campaigns_active INTEGER NOT NULL DEFAULT 0,
     feedbacks_count INTEGER,            -- отзывов за жизнь; NULL = нет данных
     questions_count INTEGER,            -- вопросов покупателей за жизнь; NULL = нет данных
@@ -72,6 +72,11 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
     stock_value_wb_rub BIGINT,          -- «держит на WB»: остаток WB × цена WB (product_prices); nil = н/д (решение 29.11)
     p1_significant_stock BOOLEAN,       -- «значимый остаток»: stock_value_wb_rub ≥ порога p1_stock_value_rub
     priority TEXT,                      -- P1 (значимый остаток ИЛИ критическая ошибка) | P2 (стандарт) | P3 (мало данных)
+
+    -- В2. Поставка и поиск (v2.0, бэклог kb/26: Б3/Б7)
+    last_supply_date TEXT,              -- последняя поставка с этим nm (supplies⋈supply_goods, MAX create_date); NULL = нет в истории
+    last_supply_status INTEGER,         -- statusID той поставки (1-6, официальный enum WB)
+    search_avg_pos DOUBLE PRECISION,    -- средняя позиция в органике (search_positions_daily, последний срез); NULL = нет строки
 
     -- Г. Итог
     top_hypothesis TEXT NOT NULL DEFAULT '',
@@ -124,6 +129,22 @@ const migrateV11 = `ALTER TABLE analytical.card_health_daily
 const migrateV12 = `ALTER TABLE analytical.card_health_daily
     ADD COLUMN IF NOT EXISTS stock_value_wb_rub BIGINT`
 
+// migrateV20 — эволюция схемы v2.0 (бэклог kb/26: Б1 FBO-only, Б2/Б3/Б6/Б7):
+// целостность ряда по карточке WB (вместо WB/1С), отменённые заказы, последняя
+// поставка, позиция в поиске; 1С-размерный каскад удалён (правило FBO 29.11).
+// DROP стирает старые значения и из исторических срезов — пилот молодой,
+// значимой истории не накоплено (осознанное решение рефакторинга).
+const migrateV20 = `ALTER TABLE analytical.card_health_daily
+    ADD COLUMN IF NOT EXISTS cancels_total BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS sizes_total INTEGER,
+    ADD COLUMN IF NOT EXISTS sizes_avail_pct DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS last_supply_date TEXT,
+    ADD COLUMN IF NOT EXISTS last_supply_status INTEGER,
+    ADD COLUMN IF NOT EXISTS search_avg_pos DOUBLE PRECISION,
+    DROP COLUMN IF EXISTS sizes_1c_fbo,
+    DROP COLUMN IF EXISTS fbo_storage_used,
+    DROP COLUMN IF EXISTS sizes_ratio`
+
 // ensureSchema создаёт схему и таблицу, если их нет.
 func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 	stmts := []struct {
@@ -139,6 +160,7 @@ func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 		{"migrate_has_video", migrateHasVideo},
 		{"migrate_v11", migrateV11},
 		{"migrate_v12", migrateV12},
+		{"migrate_v20", migrateV20},
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(ctx, s.sql); err != nil {
@@ -158,10 +180,11 @@ INSERT INTO analytical.card_health_daily (
     snapshot_date, nm_id,
     category_1c, subject_wb, article_1c, title_wb, season_1c,
     sales_start_date, anchor_source, full_days_no_orders, signal, last_order_date,
-    orders_total, opens_7d, carts_7d,
+    orders_total, cancels_total, opens_7d, carts_7d,
     is_shadowed, card_rating, title_len, description_len, name_im_1c,
     photo_count, has_video, char_count,
-    wb_stock_total, sizes_wb_in_stock, sizes_1c_fbo, fbo_storage_used, sizes_ratio,
+    wb_stock_total, sizes_wb_in_stock, sizes_total, sizes_avail_pct,
+    last_supply_date, last_supply_status, search_avg_pos,
     stock_availability, campaigns_active,
     top_hypothesis,
     feedbacks_count, questions_count,
@@ -174,17 +197,18 @@ INSERT INTO analytical.card_health_daily (
     $1,$2,
     $3,$4,$5,$6,$7,
     $8,$9,$10,$11,$12,
-    $13,$14,$15,
-    $16,$17,$18,$19,$20,
-    $21,$22,$23,
-    $24,$25,$26,$27,$28,
-    $29,$30,
-    $31,
+    $13,$14,$15,$16,
+    $17,$18,$19,$20,$21,
+    $22,$23,$24,
+    $25,$26,$27,$28,
+    $29,$30,$31,
     $32,$33,
-    $34,$35,$36,$37,
-    $38,$39,
-    $40,$41,$42,
-    $43,$44,$45,$46,
+    $34,
+    $35,$36,
+    $37,$38,$39,$40,
+    $41,$42,
+    $43,$44,$45,
+    $46,$47,$48,$49,
     TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 )
 ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
@@ -194,7 +218,7 @@ ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
     sales_start_date = EXCLUDED.sales_start_date, anchor_source = EXCLUDED.anchor_source,
     full_days_no_orders = EXCLUDED.full_days_no_orders, signal = EXCLUDED.signal,
     last_order_date = EXCLUDED.last_order_date,
-    orders_total = EXCLUDED.orders_total,
+    orders_total = EXCLUDED.orders_total, cancels_total = EXCLUDED.cancels_total,
     opens_7d = EXCLUDED.opens_7d, carts_7d = EXCLUDED.carts_7d,
     is_shadowed = EXCLUDED.is_shadowed, card_rating = EXCLUDED.card_rating,
     title_len = EXCLUDED.title_len, description_len = EXCLUDED.description_len,
@@ -202,8 +226,9 @@ ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
     photo_count = EXCLUDED.photo_count, has_video = EXCLUDED.has_video,
     char_count = EXCLUDED.char_count,
     wb_stock_total = EXCLUDED.wb_stock_total, sizes_wb_in_stock = EXCLUDED.sizes_wb_in_stock,
-    sizes_1c_fbo = EXCLUDED.sizes_1c_fbo, fbo_storage_used = EXCLUDED.fbo_storage_used,
-    sizes_ratio = EXCLUDED.sizes_ratio, stock_availability = EXCLUDED.stock_availability,
+    sizes_total = EXCLUDED.sizes_total, sizes_avail_pct = EXCLUDED.sizes_avail_pct,
+    last_supply_date = EXCLUDED.last_supply_date, last_supply_status = EXCLUDED.last_supply_status,
+    search_avg_pos = EXCLUDED.search_avg_pos, stock_availability = EXCLUDED.stock_availability,
     campaigns_active = EXCLUDED.campaigns_active,
     top_hypothesis = EXCLUDED.top_hypothesis,
     feedbacks_count = EXCLUDED.feedbacks_count, questions_count = EXCLUDED.questions_count,
