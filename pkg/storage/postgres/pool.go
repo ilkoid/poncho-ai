@@ -18,6 +18,20 @@ type Pool struct {
 	pool *pgxpool.Pool
 }
 
+// PoolOption — точечная донастройка пула; применяется ПОСЛЕ стандартных
+// параметров, может их переопределять.
+type PoolOption func(*pgxpool.Config)
+
+// WithStatementTimeout — расширить safety-net тайм-аут запроса (дефолт 5мин
+// из BulkLoadSessionParams, наложен под bulk-загрузчики). Нужен тяжёлым
+// аналитическим выборкам: card-early-diagnostics на прод-БД VPS2 превысил
+// 5мин на популяции и упал SQLSTATE 57014 (инцидент 30.11).
+func WithStatementTimeout(d time.Duration) PoolOption {
+	return func(config *pgxpool.Config) {
+		config.ConnConfig.RuntimeParams["statement_timeout"] = fmt.Sprintf("%d", d.Milliseconds())
+	}
+}
+
 // NewPool creates a connection pool from a DSN.
 //
 // Pool defaults:
@@ -34,7 +48,7 @@ type Pool struct {
 //   - effective_cache_size: 2GB (planner hint, favors index scans)
 //
 // The pool pings the server on creation to verify connectivity.
-func NewPool(ctx context.Context, dsn string) (*Pool, error) {
+func NewPool(ctx context.Context, dsn string, opts ...PoolOption) (*Pool, error) {
 	config, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse DSN: %w", err)
@@ -52,6 +66,11 @@ func NewPool(ctx context.Context, dsn string) (*Pool, error) {
 	// Session-level optimizations via RuntimeParams (sent at connection time)
 	for k, v := range BulkLoadSessionParams() {
 		config.ConnConfig.RuntimeParams[k] = v
+	}
+
+	// Опции вызова — ПОСЛЕ стандартных параметров: переопределяют их.
+	for _, opt := range opts {
+		opt(config)
 	}
 
 	// AfterConnect hook for params that need explicit SET

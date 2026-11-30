@@ -183,7 +183,9 @@ func main() {
 		log.Fatalf("  DSN: %v", err)
 	}
 	fmt.Print("\n  Подключение к PostgreSQL...")
-	pool, err := postgres.NewPool(ctx, dsn)
+	// Тайм-аут запроса 15мин: тяжёлая выборка популяции на прод-БД VPS2 не
+	// влезает в safety-net загрузчиков 5мин (инцидент 30.11, SQLSTATE 57014).
+	pool, err := postgres.NewPool(ctx, dsn, postgres.WithStatementTimeout(15*time.Minute))
 	if err != nil {
 		log.Fatalf("  Пул БД: %v", err)
 	}
