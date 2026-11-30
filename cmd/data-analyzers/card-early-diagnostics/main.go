@@ -51,7 +51,8 @@ func printHelp() {
 
 Options:
   --config PATH     Путь к конфигу (default: config.yaml)
-  --xlsx PATH       Выходной xlsx (пусто → card-diagnostics-YYYYMMDD.xlsx)
+  --xlsx PATH       Выходной xlsx (пусто → card-diagnostics-YYYYMMDD.xlsx;
+                    '-' → без xlsx — конвейер VPS2 на HTML-дашборде, 30.11)
   --db NAME         БД (overrides storage.pg_database; напр. wb_data_prod)
   --years A,B       Годы коллекции, 2- или 4-значные (26 или 2026; overrides config)
   --signals LIST    Сигналы популяции: slow_start,stall,pre_sales (overrides config;
@@ -127,6 +128,13 @@ func main() {
 	if cfg.XLSX == "" {
 		cfg.XLSX = fmt.Sprintf("card-diagnostics-%s.xlsx", today)
 	}
+	// «--xlsx -» — не делать xlsx вовсе (решение пользователя 30.11: артефакт
+	// конвейера — HTML-дашборд соседней утилиты). Миниатюры качаются только
+	// для xlsx — пропуск экономит и их загрузку.
+	skipXLSX := cfg.XLSX == "-"
+	if skipXLSX && *mail {
+		log.Fatalf("  --mail несовместим с --xlsx -: отправлять нечего")
+	}
 
 	// Graceful shutdown.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -167,10 +175,13 @@ func main() {
 		fmt.Println("\n  Режим --mock: генерация демо-xlsx без обращения к БД.")
 		rows := mockRows(cfg, today)
 		sortRows(rows)
-		if err := exportXLSX(rows, cfg.XLSX, cfg, nil, false, today, codeRevision(ctx)); err != nil {
+		if skipXLSX {
+			fmt.Printf("  Экспорт XLSX: пропущен (--xlsx -), строк %d\n", len(rows))
+		} else if err := exportXLSX(rows, cfg.XLSX, cfg, nil, false, today, codeRevision(ctx)); err != nil {
 			log.Fatalf("  Ошибка экспорта: %v", err)
+		} else {
+			fmt.Printf("  → %s  (%d строк, %s)\n", cfg.XLSX, len(rows), time.Since(start).Round(time.Millisecond))
 		}
-		fmt.Printf("  → %s  (%d строк, %s)\n", cfg.XLSX, len(rows), time.Since(start).Round(time.Millisecond))
 		if cfg.Email.Enabled || *mail {
 			fmt.Println("\n  Почта пропущена: --mock — демо-прогон без side-эффектов (аудит 09.11)")
 		}
@@ -250,9 +261,9 @@ func main() {
 		}
 	}
 
-	// ── Фото (после фильтрации — вотчлист мал) ──
+	// ── Фото (после фильтрации — вотчлист мал; без xlsx не нужны) ──
 	var photoBytes map[int64][]byte
-	embed := cfg.EmbedPhotos && !*noPhotos
+	embed := cfg.EmbedPhotos && !*noPhotos && !skipXLSX
 	if embed {
 		nmIDs := make([]int64, 0, len(rows))
 		for i := range rows {
@@ -279,14 +290,22 @@ func main() {
 	}
 
 	// ── Экспорт ──
-	fmt.Printf("  Экспорт XLSX: %s...", cfg.XLSX)
-	if err := exportXLSX(rows, cfg.XLSX, cfg, photoBytes, embed, today, codeRevision(ctx)); err != nil {
-		log.Fatalf("  Экспорт: %v", err)
+	if skipXLSX {
+		fmt.Println("  Экспорт XLSX: пропущен (--xlsx -)")
+	} else {
+		fmt.Printf("  Экспорт XLSX: %s...", cfg.XLSX)
+		if err := exportXLSX(rows, cfg.XLSX, cfg, photoBytes, embed, today, codeRevision(ctx)); err != nil {
+			log.Fatalf("  Экспорт: %v", err)
+		}
+		fmt.Println(" ok")
 	}
-	fmt.Println(" ok")
 
 	printSummary(rows)
-	fmt.Printf("  Готово за %s → %s\n", time.Since(start).Round(time.Millisecond), cfg.XLSX)
+	if skipXLSX {
+		fmt.Printf("  Готово за %s (без xlsx)\n", time.Since(start).Round(time.Millisecond))
+	} else {
+		fmt.Printf("  Готово за %s → %s\n", time.Since(start).Round(time.Millisecond), cfg.XLSX)
+	}
 
 	// Почта — не в dry-run: сухой прогон обещает read-only без side-эффектов
 	// (аудит 09.11, P3) — контрольный прогон по прод-данным не должен рассылать письма.
