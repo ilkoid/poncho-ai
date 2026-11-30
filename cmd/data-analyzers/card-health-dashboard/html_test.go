@@ -27,6 +27,8 @@ func testPayload() *payload {
 	rows[0].DiscountPct = &disc
 	pchg := true
 	rows[0].PriceChanged14d = &pchg
+	oeval := true
+	rows[0].OekReval14d = &oeval
 	rows[1].Priority = "P3"
 	rows[2].TitleWB = "Кроссовки </script> инъекция"
 	return buildPayload(rows, "2026-11-29", "wb_data_test", testCfg())
@@ -102,11 +104,15 @@ func TestExportHTML(t *testing.T) {
 			t.Fatalf("новая колонка v2.0 %q отсутствует в slow-only дашборде", want)
 		}
 	}
-	// v2.1: ценовой контекст — все 5 колонок не вырождены, остаются в slow-only.
-	for _, want := range []string{"Цена WB", "Цена Клуб WB", "Скидка %", "Цена ОЭК", "Переоценка 14д"} {
+	// v2.1+v2.2: ценовой контекст — все колонки не вырождены, остаются в slow-only.
+	for _, want := range []string{"Цена WB", "Цена Клуб WB", "Скидка %", "Цена ОЭК", "Цена WB менялась 14д", "Переоценка ОЭК 14д"} {
 		if !strings.Contains(s, want) {
-			t.Fatalf("ценовая колонка v2.1 %q отсутствует в slow-only дашборде", want)
+			t.Fatalf("ценовая колонка v2.1/v2.2 %q отсутствует в slow-only дашборде", want)
 		}
+	}
+	// v2.2: заголовок v2.1 «Переоценка 14д» переименован (терминология 30.11).
+	if strings.Contains(s, "Переоценка 14д") {
+		t.Fatal("старый заголовок «Переоценка 14д» не должен встречаться после v2.2")
 	}
 }
 

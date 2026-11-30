@@ -449,9 +449,10 @@ func TestEnrichRowFBOOnly(t *testing.T) {
 	}
 }
 
-// TestEnrichRowPriceBlock — ценовой контекст v2.1 (kb/27): колонки только
-// сырьевые; переоценка 14д = факт сравнения срезов, «нет точки −14д» = н/д
-// (не «нет»); отсутствие цены ОЭК не влияет на вход в срез.
+// TestEnrichRowPriceBlock — ценовой контекст v2.1/v2.2 (kb/27 + терминология
+// 30.11): колонки только сырьевые; «Цена WB менялась 14д» и «Переоценка ОЭК
+// 14д» = факты сравнения срезов, «нет точки −14д» = н/д (не «нет»); отсутствие
+// цены ОЭК не влияет на вход в срез.
 func TestEnrichRowPriceBlock(t *testing.T) {
 	cfg := defaultConfig()
 	const today = "2026-11-29"
@@ -463,7 +464,7 @@ func TestEnrichRowPriceBlock(t *testing.T) {
 		// Живой curl-пример 29.11 (сверка ручки «Цены и скидки» с витриной):
 		PriceWB: floatPtr(5817.57), PriceClubWB: floatPtr(5643.04),
 		DiscountPct: intPtr(39), PriceOEK: floatPtr(5817),
-		PricePrev: floatPtr(5817.57),
+		PricePrev: floatPtr(5817.57), PriceOEKPrev: floatPtr(5817),
 	}
 	r := EnrichRow(base, cfg, today)
 	if r == nil {
@@ -482,29 +483,48 @@ func TestEnrichRowPriceBlock(t *testing.T) {
 		t.Errorf("Цена ОЭК = %v, want 5817", r.PriceOEK)
 	}
 	if r.PriceChanged14d == nil || *r.PriceChanged14d {
-		t.Errorf("Переоценка 14д = %v, want false (цена не менялась)", r.PriceChanged14d)
+		t.Errorf("Цена WB менялась 14д = %v, want false (цена не менялась)", r.PriceChanged14d)
+	}
+	if r.OekReval14d == nil || *r.OekReval14d {
+		t.Errorf("Переоценка ОЭК 14д = %v, want false (цена ОЭК не менялась)", r.OekReval14d)
 	}
 
-	// Переоценка была: срез −14д отличается.
+	// Цена WB менялась: срез −14д отличается.
 	reraised := base
 	reraised.PricePrev = floatPtr(6200)
 	if r := EnrichRow(reraised, cfg, today); r.PriceChanged14d == nil || !*r.PriceChanged14d {
-		t.Errorf("Переоценка 14д = %v, want true (цена менялась)", r.PriceChanged14d)
+		t.Errorf("Цена WB менялась 14д = %v, want true (цена менялась)", r.PriceChanged14d)
 	}
 
-	// Нет точки −14д (молодая цена) — н/д, а не «нет».
+	// Переоценка 1С: базовая цена ОЭК в срезе −14д отличается (термин 30.11 —
+	// независимо от витринной цены WB).
+	oekReval := base
+	oekReval.PriceOEKPrev = floatPtr(6200)
+	if r := EnrichRow(oekReval, cfg, today); r.OekReval14d == nil || !*r.OekReval14d {
+		t.Errorf("Переоценка ОЭК 14д = %v, want true (базовая цена менялась)", r.OekReval14d)
+	}
+
+	// Нет точки −14д (молодая цена) — н/д, а не «нет» (обе колонки).
 	noPrev := base
 	noPrev.PricePrev = nil
-	if r := EnrichRow(noPrev, cfg, today); r.PriceChanged14d != nil {
-		t.Errorf("Переоценка 14д = %v, want nil (н/д)", r.PriceChanged14d)
+	noPrev.PriceOEKPrev = nil
+	r = EnrichRow(noPrev, cfg, today)
+	if r.PriceChanged14d != nil {
+		t.Errorf("Цена WB менялась 14д = %v, want nil (н/д)", r.PriceChanged14d)
+	}
+	if r.OekReval14d != nil {
+		t.Errorf("Переоценка ОЭК 14д = %v, want nil (н/д)", r.OekReval14d)
 	}
 
-	// Нет цены ОЭК — колонка н/д, карточка в срезе.
+	// Нет цены ОЭК — обе колонки ОЭК н/д, карточка в срезе.
 	noOek := base
 	noOek.PriceOEK = nil
 	r = EnrichRow(noOek, cfg, today)
 	if r == nil || r.PriceOEK != nil {
 		t.Errorf("нет типа ОЭК: карточка в срезе, Цена ОЭК = н/д; got %+v", r)
+	}
+	if r.OekReval14d != nil {
+		t.Errorf("Переоценка ОЭК 14д = %v, want nil (нет цены ОЭК)", r.OekReval14d)
 	}
 
 	// «Держит ₽ WB» по-прежнему от той же цены: 580 × 5817.57 = 3 374 190.

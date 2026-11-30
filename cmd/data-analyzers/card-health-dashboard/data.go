@@ -67,12 +67,15 @@ type SnapshotRow struct {
 	SearchAvgPosDB   *float64 // средняя позиция в органике из СРЕЗА (колонка v2.0); nil = нет строки
 
 	// Ценовой контекст (v2.1 источника): сырьевые цены, БЕЗ производных —
-	// спред и прочие расчёты пользователь отверг.
+	// спред и прочие расчёты пользователь отверг. v2.2 (терминология 30.11):
+	// «переоценка» = смена БАЗОВОЙ цены в 1С; смена витринной цены WB —
+	// отдельная колонка.
 	PriceWB         *float64 // розничная цена WB (сайтовая, COALESCE(discounted_price, price))
 	PriceClubWB     *float64 // цена WB Клуба (club_discounted_price)
 	DiscountPct     *int     // скидка продавца, % — готовое поле WB (discount)
 	PriceOEK        *float64 // «Розничная цена ОЭК» — прямой тип цены 1С (onec_prices)
-	PriceChanged14d *bool    // цена WB менялась за 14д; nil = нет среза −14д (молодая цена)
+	PriceChanged14d *bool    // витринная цена WB менялась за 14д (срезы product_prices); nil = н/д (нет среза −14д)
+	OekReval14d     *bool    // переоценка 1С: базовая цена («Розничная цена ОЭК») менялась за 14д; nil = н/д (нет цены ОЭК или среза −14д)
 
 	TopHypothesis string
 
@@ -232,12 +235,14 @@ type DashRow struct {
 	SupplyStatus   string   `json:"supply_s"` // по-русски (официальный enum WB); "" = н/д
 	SearchAvgPosDB *float64 `json:"apos"`     // средняя позиция из среза; nil = н/д
 
-	// Ценовой контекст (v2.1): сырьевые цены без производных (спред отвергнут).
+	// Ценовой контекст (v2.1+v2.2): сырьевые цены без производных (спред отвергнут);
+	// терминология 30.11 разводит витринный факт и переоценку 1С.
 	PriceWB         *float64 `json:"pwb"`   // цена WB (витринная); nil = н/д
 	PriceClubWB     *float64 `json:"pclub"` // цена WB Клуба; nil = н/д
 	DiscountPct     *int     `json:"disc"`  // скидка продавца, % (готовое поле WB)
 	PriceOEK        *float64 `json:"poek"`  // розничная цена ОЭК (1С); nil = н/д
-	PriceChanged14d *bool    `json:"pchg"`  // переоценка за 14д; nil = н/д (молодая цена)
+	PriceChanged14d *bool    `json:"pchg"`  // витринная цена WB менялась 14д; nil = н/д (молодая цена)
+	OekReval14d     *bool    `json:"oeval"` // переоценка ОЭК 14д (смена базовой цены 1С); nil = н/д
 
 	// Итог.
 	Hypothesis string `json:"hypo"`
@@ -475,6 +480,7 @@ func toDashRow(r *SnapshotRow, cfg *Config) DashRow {
 		DiscountPct:     r.DiscountPct,
 		PriceOEK:        r.PriceOEK,
 		PriceChanged14d: r.PriceChanged14d,
+		OekReval14d:     r.OekReval14d,
 
 		Hypothesis: r.TopHypothesis,
 

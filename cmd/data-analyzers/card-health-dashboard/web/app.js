@@ -41,6 +41,7 @@ function sortVal(key, r) {
     case 'photo': return 0;
     case 'fastrisk_txt': return r.fastrisk === null ? null : (r.fastrisk ? 1 : 0);
     case 'pchg14': return r.pchg === null ? null : (r.pchg ? 1 : 0);
+    case 'oeval14': return r.oeval === null ? null : (r.oeval ? 1 : 0);
     case 'shadow_txt': return r.shadow === null ? null : (r.shadow ? 1 : 0);
     case 'supply_s': return r.supply_s === '' ? null : r.supply_s;
     case 'reliab': return r.reliab_raw === null ? null : (r.reliab_raw === 'ok' ? 1 : 0);
@@ -158,6 +159,7 @@ function cellHTML(key, r, n) {
     case 'disc': return w('', intNd(r.disc));
     case 'poek': return w('', priceNd(r.poek));
     case 'pchg14': return w('', triTxt(r.pchg));
+    case 'oeval14': return w('', triTxt(r.oeval));
     case 'prio': return w('', `<span class="tag ${hl.p1 ? 'p1' : r.prio === 'P3' ? 'p3' : 'p2'}">${esc(r.prio)}</span>`);
     case 'hypo': return w('tl', esc(r.hypo));
     default: return w('', esc(r[key]));
@@ -487,7 +489,8 @@ function tipHTML(r) {
       ['Цена Клуб WB, ₽', p(r.pclub)],
       ['Скидка, %', n(r.disc)],
       ['Цена ОЭК, ₽', p(r.poek)],
-      ['Переоценка 14д', r.pchg === null ? null : (r.pchg ? 'да' : 'нет')],
+      ['Цена WB менялась 14д', r.pchg === null ? null : (r.pchg ? 'да' : 'нет')],
+      ['Переоценка ОЭК 14д', r.oeval === null ? null : (r.oeval ? 'да' : 'нет')],
     ]) +
     tipSection('Промо и поиск', [
       ['Кампаний', n(r.camps)],

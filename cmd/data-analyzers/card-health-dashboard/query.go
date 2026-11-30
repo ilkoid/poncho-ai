@@ -12,7 +12,8 @@ import (
 )
 
 // snapshotSQL — последний срез целиком (рендер-колонки v2.0 + ценовой контекст
-// v2.1: price_wb/price_club_wb/discount_pct/price_oek/price_changed_14d).
+// v2.1: price_wb/price_club_wb/discount_pct/price_oek/price_changed_14d +
+// v2.2 oek_reval_14d — терминология переоценки 30.11).
 // Тех-поля среза (last_order_date, funnel_days_7d, контент-количества,
 // p1_significant_stock) дашборду не нужны — не читаются; размерный каскад 1С
 // удалён миграцией v2.0. Порядок сортировки — как у xlsx источника (sortRows):
@@ -33,7 +34,7 @@ SELECT
     buyout_pct_14d, buyout_orders_14d,
     orders_rate_7d, stock_days_left, fast_sell_risk,
     stock_value_rub, stock_value_wb_rub, priority,
-    price_wb, price_club_wb, discount_pct, price_oek, price_changed_14d,
+    price_wb, price_club_wb, discount_pct, price_oek, price_changed_14d, oek_reval_14d,
     top_hypothesis
 FROM analytical.card_health_daily
 WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM analytical.card_health_daily)
@@ -78,7 +79,7 @@ func loadSnapshot(ctx context.Context, db *pgxpool.Pool) (string, []SnapshotRow,
 			&r.BuyoutPct, &r.BuyoutOrders,
 			&r.OrdersRate, &r.DaysLeft, &r.FastSellRisk,
 			&r.StockValue, &r.StockValueWB, &r.Priority,
-			&r.PriceWB, &r.PriceClubWB, &r.DiscountPct, &r.PriceOEK, &r.PriceChanged14d,
+			&r.PriceWB, &r.PriceClubWB, &r.DiscountPct, &r.PriceOEK, &r.PriceChanged14d, &r.OekReval14d,
 			&r.TopHypothesis,
 		); err != nil {
 			return "", nil, fmt.Errorf("scan среза: %w", err)

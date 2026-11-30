@@ -445,7 +445,7 @@ func mockRows(cfg *Config, today string) []Row {
 			PortalQty: int64Ptr(90), StockValue: int64Ptr(1500000), PortalAvail: "nonLiquid",
 			PriceWB: floatPtr(25000), CancelsTotal: 3,
 			PriceClubWB: floatPtr(24250), DiscountPct: intPtr(30), PriceOEK: floatPtr(24900),
-			PricePrev:      floatPtr(25000),
+			PricePrev: floatPtr(25000), PriceOEKPrev: floatPtr(24900),
 			LastSupplyDate: &supplyOld, LastSupplyStatus: &statusAccepted,
 			Feedbacks: 0, Questions: 0, Campaigns: 0},
 		// Стоп-кейс: разгонялась (12 заказов за жизнь), тишина 4 дня → stall.
@@ -458,7 +458,7 @@ func mockRows(cfg *Config, today string) []Row {
 			Orders14: int64Ptr(64), Buyouts14: int64Ptr(20), Cancels14: int64Ptr(28),
 			StockValue: int64Ptr(320000), PriceWB: floatPtr(2286), CancelsTotal: 8,
 			PriceClubWB: floatPtr(2217), DiscountPct: intPtr(39), PriceOEK: floatPtr(2590),
-			PricePrev:      floatPtr(2499),
+			PricePrev: floatPtr(2499), PriceOEKPrev: floatPtr(2290),
 			LastSupplyDate: &supplyNew, LastSupplyStatus: &statusAccepted, SearchAvgPos: floatPtr(14.2),
 			Feedbacks: 7, Questions: 2, Campaigns: 1},
 		// Скрытая из каталога (0 заказов → slow_start); описания нет, ряда нет (н/д).
@@ -477,7 +477,7 @@ func mockRows(cfg *Config, today string) []Row {
 			PhotoCount: 2, CharCount: 9,
 			StockQty: int64Ptr(20), StockSizes: intPtr(2), SizesTotal: intPtr(3),
 			StockValue: int64Ptr(40000), PriceWB: floatPtr(2000), CancelsTotal: 5,
-			DiscountPct: intPtr(45), // клуба нет (nil), ОЭК нет (nil), переоценки нет (Prev nil → н/д)
+			DiscountPct: intPtr(45), // клуба нет (nil), ОЭК нет (nil) — обе колонки переоценок н/д
 			PortalAvail: "balanced", Feedbacks: 1, Questions: 0, Campaigns: 0},
 	}
 	rows := make([]Row, 0, len(raws))

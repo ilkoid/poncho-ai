@@ -68,7 +68,8 @@ type Row struct {
 	PriceClubWB     *float64 // цена WB Клуба (club_discounted_price) — что видит подписчик; nil = нет строки
 	DiscountPct     *int     // скидка продавца, % (готовое поле WB); nil = нет строки
 	PriceOEK        *float64 // «Розничная цена ОЭК» (1С, onec_prices); nil = типа цены нет
-	PriceChanged14d *bool    // цена WB менялась за 14д (история срезов); nil = н/д (нет среза −14д)
+	PriceChanged14d *bool    // витринная цена WB менялась за 14д (срезы product_prices); nil = н/д (нет среза −14д)
+	OekReval14d     *bool    // переоценка 1С: базовая цена («Розничная цена ОЭК») менялась за 14д; nil = н/д (нет цены ОЭК или среза −14д)
 
 	// Г. Итог
 	TopHypothesis string

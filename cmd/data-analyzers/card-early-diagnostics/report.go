@@ -77,7 +77,8 @@ var reportColumns = []column{
 	{"Цена Клуб WB", 11, func(r *Row) interface{} { return priceCell(r.PriceClubWB) }},
 	{"Скидка %", 8, func(r *Row) interface{} { return intCell(r.DiscountPct) }},
 	{"Цена ОЭК", 10, func(r *Row) interface{} { return priceCell(r.PriceOEK) }},
-	{"Переоценка 14д", 10, func(r *Row) interface{} { return triCell(r.PriceChanged14d) }},
+	{"Цена WB менялась 14д", 11, func(r *Row) interface{} { return triCell(r.PriceChanged14d) }},
+	{"Переоценка ОЭК 14д", 11, func(r *Row) interface{} { return triCell(r.OekReval14d) }},
 	{"Приоритет", 8, func(r *Row) interface{} { return r.Priority }},
 	{"Главная гипотеза", 44, func(r *Row) interface{} { return r.TopHypothesis }},
 	{"Ссылка на фото", 10, func(r *Row) interface{} { return "" }}, // hyperlink ставится отдельно
@@ -101,7 +102,7 @@ var slowStartExcludedHeaders = map[string]bool{
 
 // activeReportColumns — набор колонок по режиму: полный = мастер-список,
 // slow-start-only = без вырожденных. Таблица среза при этом остаётся
-// 46-колоночной (исключение — только слой xlsx).
+// 47-колоночной (исключение — только слой xlsx).
 func activeReportColumns(cfg *Config) []column {
 	if !cfg.Watch.SlowStartOnly() {
 		return reportColumns

@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
     price_club_wb DOUBLE PRECISION,     -- цена WB Клуба (club_discounted_price); NULL = нет строки
     discount_pct INTEGER,               -- скидка продавца, % (готовое поле WB); NULL = нет строки
     price_oek DOUBLE PRECISION,         -- «Розничная цена ОЭК» (1С onec_prices, джойн article→guid); NULL = типа цены нет
-    price_changed_14d BOOLEAN,          -- цена WB менялась за 14д (история срезов); NULL = нет среза −14д
+    price_changed_14d BOOLEAN,          -- витринная цена WB менялась за 14д (срезы product_prices); NULL = нет среза −14д
+    oek_reval_14d BOOLEAN,              -- переоценка 1С: «Розничная цена ОЭК» менялась за 14д (срезы onec_prices); NULL = нет цены ОЭК или среза −14д
 
     -- Г. Итог
     top_hypothesis TEXT NOT NULL DEFAULT '',
@@ -162,6 +163,12 @@ const migrateV21 = `ALTER TABLE analytical.card_health_daily
     ADD COLUMN IF NOT EXISTS price_oek DOUBLE PRECISION,
     ADD COLUMN IF NOT EXISTS price_changed_14d BOOLEAN`
 
+// migrateV22 — эволюция схемы v2.2 (терминология 30.11): «переоценка» = смена
+// базовой цены 1С («Розничная цена ОЭК», onec_prices — ежедневные срезы с
+// 2026-10-12); витринный факт остаётся в price_changed_14d. Один ALTER — одно Exec.
+const migrateV22 = `ALTER TABLE analytical.card_health_daily
+    ADD COLUMN IF NOT EXISTS oek_reval_14d BOOLEAN`
+
 // ensureSchema создаёт схему и таблицу, если их нет.
 func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 	stmts := []struct {
@@ -179,6 +186,7 @@ func ensureSchema(ctx context.Context, db *pgxpool.Pool) error {
 		{"migrate_v12", migrateV12},
 		{"migrate_v20", migrateV20},
 		{"migrate_v21", migrateV21},
+		{"migrate_v22", migrateV22},
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(ctx, s.sql); err != nil {
@@ -203,7 +211,7 @@ INSERT INTO analytical.card_health_daily (
     photo_count, has_video, char_count,
     wb_stock_total, sizes_wb_in_stock, sizes_total, sizes_avail_pct,
     last_supply_date, last_supply_status, search_avg_pos,
-    price_wb, price_club_wb, discount_pct, price_oek, price_changed_14d,
+    price_wb, price_club_wb, discount_pct, price_oek, price_changed_14d, oek_reval_14d,
     stock_availability, campaigns_active,
     top_hypothesis,
     feedbacks_count, questions_count,
@@ -221,14 +229,14 @@ INSERT INTO analytical.card_health_daily (
     $22,$23,$24,
     $25,$26,$27,$28,
     $29,$30,$31,
-    $32,$33,$34,$35,$36,
-    $37,$38,
-    $39,
-    $40,$41,
-    $42,$43,$44,$45,
-    $46,$47,
-    $48,$49,$50,
-    $51,$52,$53,$54,
+    $32,$33,$34,$35,$36,$37,
+    $38,$39,
+    $40,
+    $41,$42,
+    $43,$44,$45,$46,
+    $47,$48,
+    $49,$50,$51,
+    $52,$53,$54,$55,
     TO_CHAR(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 )
 ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
@@ -252,6 +260,7 @@ ON CONFLICT (snapshot_date, nm_id) DO UPDATE SET
     price_wb = EXCLUDED.price_wb, price_club_wb = EXCLUDED.price_club_wb,
     discount_pct = EXCLUDED.discount_pct, price_oek = EXCLUDED.price_oek,
     price_changed_14d = EXCLUDED.price_changed_14d,
+    oek_reval_14d = EXCLUDED.oek_reval_14d,
     stock_availability = EXCLUDED.stock_availability,
     campaigns_active = EXCLUDED.campaigns_active,
     top_hypothesis = EXCLUDED.top_hypothesis,

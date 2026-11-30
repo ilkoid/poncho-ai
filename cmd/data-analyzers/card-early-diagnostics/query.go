@@ -27,10 +27,13 @@
 //   - campaign_products ⋈ campaigns — живые кампании (статус из конфига);
 //   - product_prices — розничная цена WB последнего среза (discounted_price =
 //     цена сайта; fallback price) — множитель «Держит ₽ WB» (решение 29.11)
-//     и сырьё колонок цены v2.1: клубная цена + скидка + факт переоценки 14д
-//     (сравнение с последним срезом ≤ сегодня−14; история с 2026-10-12);
-//   - onec_prices — «Розничная цена ОЭК» (тип цены 1С, последний срез;
-//     джойн goods.guid → good_guid; NULL = типа цены у товара нет).
+//     и сырьё колонок цены v2.1: клубная цена + скидка + факт «Цена WB
+//     менялась 14д» (сравнение с последним срезом ≤ сегодня−14; история
+//     с 2026-10-12);
+//   - onec_prices — «Розничная цена ОЭК» (тип цены 1С): последний срез +
+//     срез ≤ сегодня−14 → «Переоценка ОЭК 14д». Терминология 30.11: «переоценка»
+//     = смена БАЗОВОЙ цены в 1С; смена витринной цены WB — отдельная колонка.
+//     Джойн goods.guid → good_guid; NULL = типа цены у товара нет.
 package main
 
 import (
@@ -88,8 +91,9 @@ type rawRow struct {
 	PriceWB          *float64 // product_prices, последний срез: розничная цена WB (сайтовая)
 	PriceClubWB      *float64 // club_discounted_price того же среза; nil = нет строки/клубной цены
 	DiscountPct      *int     // discount того же среза (готовое поле WB); nil = нет строки
-	PricePrev        *float64 // product_prices, последний срез ≤ сегодня−14 (для факта переоценки)
+	PricePrev        *float64 // product_prices, последний срез ≤ сегодня−14 (для «Цена WB менялась 14д»)
 	PriceOEK         *float64 // 1С onec_prices, тип «Розничная цена ОЭК», последний срез; nil = типа нет
+	PriceOEKPrev     *float64 // 1С onec_prices, тот же тип, последний срез ≤ сегодня−14 (для переоценки ОЭК)
 	PortalAvail      string
 	LastSupplyDate   *string  // последняя поставка с nm (MAX create_date); NULL = нет в истории
 	LastSupplyStatus *int     // statusID той поставки (1-6, официальный enum WB)
@@ -176,6 +180,20 @@ oek AS (
                            WHERE type_name = 'Розничная цена ОЭК')
     ORDER BY good_guid
 ),
+oek_prev AS (
+    -- Тот же тип цены 1С, последний срез ≤ сегодня−14 ($6): точка сравнения
+    -- для «Переоценки ОЭК 14д» — смена БАЗОВОЙ цены в 1С (термин пользователя,
+    -- 30.11). Джойн ограничен популяцией (паттерн supply_last): onec_prices —
+    -- 24млн строк (50 срезов × 17 типов), глобальный DISTINCT ON разваливал
+    -- план выборки (инцидент 30.11 23:02, 57014). ORDER BY snapshot_date DESC
+    -- обязателен — без него DISTINCT ON берёт произвольный срез.
+    SELECT DISTINCT ON (p.nm_id) p.nm_id, op.price
+    FROM pop p
+    JOIN public.onec_prices op ON op.good_guid = p.good_guid
+    WHERE op.type_name = 'Розничная цена ОЭК'
+      AND op.snapshot_date <= to_char(to_date($6, 'YYYY-MM-DD') - INTERVAL '14 days', 'YYYY-MM-DD')
+    ORDER BY p.nm_id, op.snapshot_date DESC
+),
 supply_last AS (
     -- Последняя поставка, в которой ехал этот nm: джойн ПО ОБОИМ ключам
     -- (составной PK supplies); create_date ISO-строка — сортировка текстом
@@ -251,7 +269,7 @@ SELECT p.nm_id, p.article, p.title, p.subject_name, p.category_1c, p.season_1c,
        sl.qty, sl.sizes, st.total,
        po.stock_count, po.stock_sum, COALESCE(po.availability, ''),
        sup.d, sup.status_id, sp.avg_position,
-       pr.p, pr.club, pr.disc, prp.p, ok.price,
+       pr.p, pr.club, pr.disc, prp.p, ok.price, okp.price,
        COALESCE(cm.cnt, 0),
        COALESCE(fb.cnt, 0), COALESCE(qs.cnt, 0)
 FROM pop p
@@ -271,6 +289,7 @@ LEFT JOIN supply_last   sup ON sup.nm_id = p.nm_id
 	LEFT JOIN prices        pr ON pr.nm_id = p.nm_id
 	LEFT JOIN prices_prev   prp ON prp.nm_id = p.nm_id
 	LEFT JOIN oek           ok ON ok.good_guid = p.good_guid
+	LEFT JOIN oek_prev      okp ON okp.nm_id = p.nm_id
 	LEFT JOIN camp          cm ON cm.nm_id = p.nm_id
 	LEFT JOIN fb            fb ON fb.nm_id = p.nm_id
 	LEFT JOIN qs            qs ON qs.nm_id = p.nm_id
@@ -309,7 +328,7 @@ func loadRaw(ctx context.Context, db *pgxpool.Pool, cfg *Config, funnelFrom, buy
 			&r.StockQty, &r.StockSizes, &r.SizesTotal,
 			&r.PortalQty, &r.StockValue, &r.PortalAvail,
 			&r.LastSupplyDate, &r.LastSupplyStatus, &r.SearchAvgPos,
-			&r.PriceWB, &r.PriceClubWB, &r.DiscountPct, &r.PricePrev, &r.PriceOEK,
+			&r.PriceWB, &r.PriceClubWB, &r.DiscountPct, &r.PricePrev, &r.PriceOEK, &r.PriceOEKPrev,
 			&r.Campaigns,
 			&r.Feedbacks, &r.Questions,
 		); err != nil {
@@ -385,11 +404,21 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 	}
 
 	// Ценовой контекст v2.1 (kb/27): колонки только сырьевые, без производных.
-	// Переоценка 14д — факт сравнения двух срезов; нет любого из них = н/д.
+	// «Цена WB менялась 14д» — факт сравнения двух срезов витринной цены;
+	// нет любого из них = н/д.
 	var priceChanged *bool
 	if r.PriceWB != nil && r.PricePrev != nil {
 		v := *r.PriceWB != *r.PricePrev
 		priceChanged = &v
+	}
+
+	// «Переоценка ОЭК 14д» (терминология 30.11): «переоценка» = смена БАЗОВОЙ
+	// цены в 1С (тип «Розничная цена ОЭК»), не витринной цены WB. Тот же
+	// принцип два-срезного сравнения; нет цены ОЭК или среза −14д = н/д.
+	var oekReval *bool
+	if r.PriceOEK != nil && r.PriceOEKPrev != nil {
+		v := *r.PriceOEK != *r.PriceOEKPrev
+		oekReval = &v
 	}
 
 	// «Значимый остаток» — по главному показателю («Держит ₽ WB»): оценка
@@ -458,6 +487,7 @@ func EnrichRow(r rawRow, cfg *Config, today string) *Row {
 		DiscountPct:     r.DiscountPct,
 		PriceOEK:        r.PriceOEK,
 		PriceChanged14d: priceChanged,
+		OekReval14d:     oekReval,
 	}
 
 	// Пороговые флаги конверсий считаются только при достаточной достоверности
@@ -520,7 +550,7 @@ func saveSnapshot(ctx context.Context, db *pgxpool.Pool, rows []Row) (int, error
 				r.HasVideo, r.CharCount,
 				r.WBStockTotal, r.SizesWB, r.SizesTotal, r.SizesAvailPct,
 				r.LastSupplyDate, r.LastSupplyStatus, r.SearchAvgPos,
-				r.PriceWB, r.PriceClubWB, r.DiscountPct, r.PriceOEK, r.PriceChanged14d,
+				r.PriceWB, r.PriceClubWB, r.DiscountPct, r.PriceOEK, r.PriceChanged14d, r.OekReval14d,
 				r.StockAvail, r.Campaigns,
 				r.TopHypothesis,
 				r.Feedbacks, r.Questions,
