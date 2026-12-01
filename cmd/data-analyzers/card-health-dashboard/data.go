@@ -74,7 +74,7 @@ type SnapshotRow struct {
 	PriceClubWB     *float64 // цена WB Клуба (club_discounted_price)
 	DiscountPct     *int     // скидка продавца, % — готовое поле WB (discount)
 	PriceOEK        *float64 // «Розничная цена ОЭК» — прямой тип цены 1С (onec_prices)
-	PriceChanged14d *bool    // витринная цена WB менялась за 14д (срезы product_prices); nil = н/д (нет среза −14д)
+	PriceChanged14d *bool    // цена продавца WB менялась за 14д (срезы product_prices); nil = н/д (нет среза −14д)
 	OekReval14d     *bool    // переоценка 1С: базовая цена («Розничная цена ОЭК») менялась за 14д; nil = н/д (нет цены ОЭК или среза −14д)
 
 	TopHypothesis string
@@ -241,7 +241,7 @@ type DashRow struct {
 	PriceClubWB     *float64 `json:"pclub"` // цена WB Клуба; nil = н/д
 	DiscountPct     *int     `json:"disc"`  // скидка продавца, % (готовое поле WB)
 	PriceOEK        *float64 `json:"poek"`  // розничная цена ОЭК (1С); nil = н/д
-	PriceChanged14d *bool    `json:"pchg"`  // витринная цена WB менялась 14д; nil = н/д (молодая цена)
+	PriceChanged14d *bool    `json:"pchg"`  // цена продавца WB менялась 14д; nil = н/д (молодая цена)
 	OekReval14d     *bool    `json:"oeval"` // переоценка ОЭК 14д (смена базовой цены 1С); nil = н/д
 
 	// Итог.

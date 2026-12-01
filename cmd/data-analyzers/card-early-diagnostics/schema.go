@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS analytical.card_health_daily (
     price_club_wb DOUBLE PRECISION,     -- цена WB Клуба (club_discounted_price); NULL = нет строки
     discount_pct INTEGER,               -- скидка продавца, % (готовое поле WB); NULL = нет строки
     price_oek DOUBLE PRECISION,         -- «Розничная цена ОЭК» (1С onec_prices, джойн article→guid); NULL = типа цены нет
-    price_changed_14d BOOLEAN,          -- витринная цена WB менялась за 14д (срезы product_prices); NULL = нет среза −14д
+    price_changed_14d BOOLEAN,          -- цена продавца WB менялась за 14д (срезы product_prices); NULL = нет среза −14д
     oek_reval_14d BOOLEAN,              -- переоценка 1С: «Розничная цена ОЭК» менялась за 14д (срезы onec_prices); NULL = нет цены ОЭК или среза −14д
 
     -- Г. Итог
