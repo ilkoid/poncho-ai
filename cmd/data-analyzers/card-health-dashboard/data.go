@@ -70,7 +70,7 @@ type SnapshotRow struct {
 	// спред и прочие расчёты пользователь отверг. v2.2 (терминология 30.11):
 	// «переоценка» = смена БАЗОВОЙ цены в 1С; смена витринной цены WB —
 	// отдельная колонка.
-	PriceWB         *float64 // розничная цена WB (сайтовая, COALESCE(discounted_price, price))
+	PriceWB         *float64 // цена продавца после скидки (COALESCE(discounted_price, price); не витринная — замер 01.12)
 	PriceClubWB     *float64 // цена WB Клуба (club_discounted_price)
 	DiscountPct     *int     // скидка продавца, % — готовое поле WB (discount)
 	PriceOEK        *float64 // «Розничная цена ОЭК» — прямой тип цены 1С (onec_prices)
@@ -237,7 +237,7 @@ type DashRow struct {
 
 	// Ценовой контекст (v2.1+v2.2): сырьевые цены без производных (спред отвергнут);
 	// терминология 30.11 разводит витринный факт и переоценку 1С.
-	PriceWB         *float64 `json:"pwb"`   // цена WB (витринная); nil = н/д
+	PriceWB         *float64 `json:"pwb"`   // цена WB — продавца после скидки, не витринная; nil = н/д
 	PriceClubWB     *float64 `json:"pclub"` // цена WB Клуба; nil = н/д
 	DiscountPct     *int     `json:"disc"`  // скидка продавца, % (готовое поле WB)
 	PriceOEK        *float64 `json:"poek"`  // розничная цена ОЭК (1С); nil = н/д

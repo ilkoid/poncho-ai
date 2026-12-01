@@ -25,11 +25,12 @@
 //   - feedbacks / questions — счётчики за жизнь;
 //   - card_photos / card_characteristics — количества;
 //   - campaign_products ⋈ campaigns — живые кампании (статус из конфига);
-//   - product_prices — розничная цена WB последнего среза (discounted_price =
-//     цена сайта; fallback price) — множитель «Держит ₽ WB» (решение 29.11)
-//     и сырьё колонок цены v2.1: клубная цена + скидка + факт «Цена WB
+//   - product_prices — цена продавца после скидки последнего среза
+//     (discounted_price; fallback price) — множитель «Держит ₽ WB» (решение
+//     29.11) и сырьё колонок цены v2.1: клубная цена + скидка + факт «Цена WB
 //     менялась 14д» (сравнение с последним срезом ≤ сегодня−14; история
-//     с 2026-10-12);
+//     с 2026-10-12). НЕ витринная цена: витрина ниже ещё на слой площадки
+//     ×0,79 (СПП-гипотеза, замер 01.12) и ×0,97 клуб — см. глоссарий;
 //   - onec_prices — «Розничная цена ОЭК» (тип цены 1С): последний срез +
 //     срез ≤ сегодня−14 → «Переоценка ОЭК 14д». Терминология 30.11: «переоценка»
 //     = смена БАЗОВОЙ цены в 1С; смена витринной цены WB — отдельная колонка.
@@ -88,7 +89,7 @@ type rawRow struct {
 	SizesTotal       *int     // card_sizes: всего размеров в карточке WB; NULL = строки нет
 	PortalQty        *int64   // stock_products, последний срез (invalidData → NULL) — только диагностика
 	StockValue       *int64   // stock_products.stock_sum — оценка ВСЕГО товара в розничных ценах WB; nil = н/д
-	PriceWB          *float64 // product_prices, последний срез: розничная цена WB (сайтовая)
+	PriceWB          *float64 // product_prices, последний срез: цена продавца после скидки (не витринная)
 	PriceClubWB      *float64 // club_discounted_price того же среза; nil = нет строки/клубной цены
 	DiscountPct      *int     // discount того же среза (готовое поле WB); nil = нет строки
 	PricePrev        *float64 // product_prices, последний срез ≤ сегодня−14 (для «Цена WB менялась 14д»)
@@ -155,8 +156,9 @@ portal AS (
     FROM public.stock_products ORDER BY nm_id, snapshot_date DESC
 ),
 prices AS (
-    -- Сырьё цен WB последнего среза (v2.1): сайтовая (fallback базовой — как в
-    -- множителе «Держит ₽ WB»), клубная и скидка — готовые поля, не расчёт.
+    -- Сырьё цен WB последнего среза (v2.1): цена продавца после скидки
+    -- (fallback базовой — как в множителе «Держит ₽ WB»; НЕ витринная),
+    -- клубная и скидка — готовые поля, не расчёт.
     SELECT DISTINCT ON (nm_id) nm_id,
            COALESCE(discounted_price, price) AS p,
            club_discounted_price AS club, discount AS disc

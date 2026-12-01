@@ -64,7 +64,7 @@ type Row struct {
 	SearchAvgPos     *float64 // средняя позиция в органике, последний срез; nil = нет строки
 
 	// В3. Цена (v2.1): только сырьё, совпавшее в сверках; производных нет.
-	PriceWB         *float64 // розничная цена WB (сайтовая, со скидкой продавца); nil = нет строки цены
+	PriceWB         *float64 // цена продавца после скидки (Seller API discounted_price; витрина ниже: слой ×0,79 + клуб); nil = нет строки цены
 	PriceClubWB     *float64 // цена WB Клуба (club_discounted_price) — что видит подписчик; nil = нет строки
 	DiscountPct     *int     // скидка продавца, % (готовое поле WB); nil = нет строки
 	PriceOEK        *float64 // «Розничная цена ОЭК» (1С, onec_prices); nil = типа цены нет

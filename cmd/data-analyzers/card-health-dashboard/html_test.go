@@ -88,7 +88,13 @@ func TestExportHTML(t *testing.T) {
 	// Глоссарий: колонки активного набора описаны.
 	for _, want := range []string{"Дней без заказов", "Отзывов (группа)", "н/д ≠ 0"} {
 		if !strings.Contains(s, want) {
-			t.Fatalf("в глоссарии нет %q", want)
+			t.Fatalf("в глоссарии нет строки %q", want)
+		}
+	}
+	// Глоссарий 01.12: ценовые оговорки — цена ПРОДАВЦА vs витринные слои площадки.
+	for _, want := range []string{"цена ПРОДАВЦА из Seller API", "×0,79", "×0,97 клуб", "верхнюю границу"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("в глоссарии нет ценовой оговорки 01.12 %q", want)
 		}
 	}
 
