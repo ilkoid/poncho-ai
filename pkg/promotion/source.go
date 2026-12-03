@@ -6,6 +6,11 @@ import (
 	"github.com/ilkoid/poncho-ai/pkg/wb"
 )
 
+// ToolIDAdvertDetailsV3 — ToolID v3 adverts-метода wb.Client (см. готчу
+// ToolID-mismatch: строка должна совпадать с вызовом в GetV3AdvertsByIDs
+// и жить в одном месте — не дублировать литералом).
+const ToolIDAdvertDetailsV3 = "get_advert_details_v3"
+
 // WBSource implements Source by delegating to *wb.Client.
 // Thin adapter — all 14 methods are direct delegation, no transformation.
 //
@@ -14,6 +19,12 @@ import (
 // following the established v2 downloader pattern.
 type WBSource struct {
 	client *wb.Client
+	// AdvertsVersion выбирает транспорт деталей кампаний (фаза bids):
+	// "v3" (default, пустое = v3) — wb.Client.GetV3AdvertsByIDs
+	// (advertIds, честная фильтрация, ≤50 ID за вызов; батчи по 50 уже
+	// есть в Downloader.downloadCampaignBids);
+	// "v2" — wb.Client.GetAdvertDetails (API игнорирует ids, один ответ).
+	AdvertsVersion string
 }
 
 // NewWBSource creates a new WBSource wrapping *wb.Client.
@@ -22,7 +33,13 @@ func NewWBSource(client *wb.Client) *WBSource {
 }
 
 func (s *WBSource) GetAdvertDetails(ctx context.Context, ids []int) ([]wb.AdvertDetail, error) {
-	return s.client.GetAdvertDetails(ctx, ids)
+	if s.AdvertsVersion == "v2" {
+		// Готча v2: параметр id игнорируется API — ids передаём как есть,
+		// Downloader зовёт батчами по 50, но фильтрует сам API «никак».
+		return s.client.GetAdvertDetails(ctx, ids)
+	}
+	// default: v3
+	return s.client.GetV3AdvertsByIDs(ctx, ids)
 }
 
 func (s *WBSource) GetNormqueryStats(ctx context.Context, req wb.NormqueryStatsRequest, rateLimit, burst int) (*wb.NormqueryStatsResponse, error) {

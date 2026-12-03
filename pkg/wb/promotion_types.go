@@ -87,6 +87,75 @@ type AdvertBids struct {
 	Recommendations int `json:"recommendations"`
 }
 
+// ============================================================================
+// Advert Details API v3 Types (GET /api/advert/v3/adverts)
+// Спека: 08-promotion.yaml:261 (метод), V3GetAdvertsResponse ~:4858,
+// V3GetAdverts ~:4873. camelCase, в отличие от v2 (snake_case).
+// ============================================================================
+
+// V3AdvertsResponse — ответ от GET /api/advert/v3/adverts.
+// В advertIds-режиме next всегда "" («больше нет») — игнорируем.
+type V3AdvertsResponse struct {
+	Adverts []V3Advert `json:"adverts"`
+	Next    string     `json:"next"`
+}
+
+// V3Advert — одна кампания в v3-ответе (живые данные: ровно 7 ключей).
+// bid_type в v3 ОТСУТСТВУЕТ — восстанавливается маппером по placements/bids
+// (unified ≡ placements:["combined"] + bids[{type:"combined"}]).
+// status — int без enum-валидации: живой status=8 (отменена) вне enum спеки.
+// Таймстампы — строки с микросекундами, passthrough без парсинга.
+type V3Advert struct {
+	AdvertID     int                  `json:"advertId"`
+	Status       int                  `json:"status"`
+	Timestamps   V3AdvertTimestamps   `json:"timestamps"`
+	Settings     V3AdvertSettings     `json:"settings"`
+	Nms          []V3AdvertNm         `json:"nms"`
+	Currency     string               `json:"currency"`
+	Restrictions V3AdvertRestrictions `json:"restrictions"`
+}
+
+// V3AdvertTimestamps — временные отметки кампании.
+// Started/Ended — указатели: started:null бывает (неотправленные),
+// ended:null ⟺ v2-сентинел deleted="2100-01-01T00:00:00+03:00"
+// (0 расхождений на 14700 живых кампаний, разведка 03.12).
+type V3AdvertTimestamps struct {
+	Created string  `json:"created"`
+	Updated string  `json:"updated"`
+	Started *string `json:"started"`
+	Ended   *string `json:"ended"`
+}
+
+// V3AdvertSettings — настройки кампании.
+// Placements — список enum search/recommendations/combined (V3Placements),
+// а не пара bool как в v2: combined покрывает оба места единой ставкой.
+type V3AdvertSettings struct {
+	Name        string   `json:"name"`
+	PaymentType string   `json:"paymentType"`
+	Placements  []string `json:"placements"`
+}
+
+// V3AdvertNm — настройки товара в кампании.
+// Bids — список по типам: отсутствующий тип = ставка не задана (в v2 это 0);
+// type="combined" встречается только у unified-кампаний и покрывает оба поля.
+type V3AdvertNm struct {
+	NmID    int           `json:"nmId"`
+	Subject AdvertSubject `json:"subject"` // переиспользуем v2-тип: {id,name} идентичны
+	Bids    []V3AdvertBid `json:"bids"`
+}
+
+// V3AdvertBid — ставка в копейках для одного типа размещения.
+// Value — копейки, байт-в-байт с v2 bids_kopecks (разведка 03.12).
+type V3AdvertBid struct {
+	Type  string `json:"type"`  // search | recommendations | combined
+	Value int    `json:"value"` // копейки
+}
+
+// V3AdvertRestrictions — ограничения кампании.
+type V3AdvertRestrictions struct {
+	CanChangeNms bool `json:"canChangeNms"`
+}
+
 // CampaignStatus — константы статусов кампаний.
 // Документация WB: https://openapi.wildberries.ru
 const (

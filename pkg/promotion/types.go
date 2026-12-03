@@ -153,6 +153,10 @@ type Reader interface {
 	// GetCampaignProductIDs returns (advert_id, nm_id) pairs matching status filter.
 	GetCampaignProductIDs(ctx context.Context, statuses []int, changedSince string) ([]wb.NormqueryItem, error)
 
+	// GetAdvertIDsByStatuses returns advert IDs of campaigns matching the
+	// statuses filter (separate perimeter for the bids phase — bids_statuses).
+	GetAdvertIDsByStatuses(ctx context.Context, statuses []int) ([]int, error)
+
 	// GetNormqueryLastRun returns the most recent stats_date from normquery_stats.
 	// Used for incremental mode: only fetch campaigns changed since last run.
 	GetNormqueryLastRun(ctx context.Context) (string, error)
@@ -200,6 +204,11 @@ type RateLimits struct {
 type DownloadOptions struct {
 	// Input data (loaded by CLI via Reader before calling Run).
 	ProductIDs []wb.NormqueryItem
+
+	// BidsAdvertIDs — отдельный периметр фазы bids (конфиг bids_statuses):
+	// advert ID из campaigns по статусам bids-фильтра. nil = старое
+	// поведение (extractAdvertIDs из ProductIDs / statuses).
+	BidsAdvertIDs []int
 
 	// Date range for normquery stats, expenses, payments.
 	BeginDate string // YYYY-MM-DD

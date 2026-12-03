@@ -325,6 +325,11 @@ func (m *MockReader) GetCampaignProductIDs(ctx context.Context, statuses []int, 
 	}, nil
 }
 
+// GetAdvertIDsByStatuses returns synthetic advert IDs (bids_statuses perimeter).
+func (m *MockReader) GetAdvertIDsByStatuses(ctx context.Context, statuses []int) ([]int, error) {
+	return []int{12345, 67890}, nil
+}
+
 // GetNormqueryLastRun returns empty string (no previous run in mock).
 func (m *MockReader) GetNormqueryLastRun(ctx context.Context) (string, error) {
 	return "", nil

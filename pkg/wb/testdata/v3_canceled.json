@@ -1,0 +1,36 @@
+{
+  "advertId": 29905150,
+  "currency": "RUB",
+  "nms": [
+    {
+      "bids": [
+        {
+          "type": "search",
+          "value": 32000
+        }
+      ],
+      "nmId": 498659639,
+      "subject": {
+        "id": 157,
+        "name": "комбинезоны"
+      }
+    }
+  ],
+  "restrictions": {
+    "canChangeNms": true
+  },
+  "settings": {
+    "name": "498659639 - 1019169 - Ручная ставка",
+    "paymentType": "cpm",
+    "placements": [
+      "search"
+    ]
+  },
+  "status": 8,
+  "timestamps": {
+    "created": "2025-10-31T16:55:23.429858+03:00",
+    "ended": "2025-11-01T16:11:55.577609+03:00",
+    "started": null,
+    "updated": "2025-11-01T16:11:55.577609+03:00"
+  }
+}

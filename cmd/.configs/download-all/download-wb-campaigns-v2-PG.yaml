@@ -12,6 +12,9 @@ campaigns:
   # -1=Deleted, 4=Ready, 7=Finished, 8=Canceled, 9=Active, 11=Paused
   statuses: [9]                    # Active only for stats
   resume: true                     # Continue from last loaded date per campaign
+  # Транспорт фазы details (rollback = "v2"): v3 = GET /api/advert/v3/adverts
+  # ?advertIds= батчами по 50 из promotion/count-ID.
+  adverts_version: "v3"
   rate_limits:
     # Campaign list: GET /adv/v1/promotion/count — swagger: 300/min
     promotion_count: 300
@@ -23,6 +26,11 @@ campaigns:
     advert_details_burst: 5   # swagger burst 5
     advert_details_api: 300
     advert_details_api_burst: 5
+    # Campaign details v3: GET /api/advert/v3/adverts — swagger: 5 req/sec, interval 200ms
+    advert_details_v3: 300
+    advert_details_v3_burst: 5   # swagger burst 5
+    advert_details_v3_api: 300
+    advert_details_v3_api_burst: 5
     # Fullstats: GET /adv/v3/fullstats — swagger: 3/min (MOST RESTRICTIVE)
     fullstats: 2
     fullstats_burst: 1

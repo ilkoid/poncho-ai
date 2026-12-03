@@ -208,25 +208,31 @@ Rule: more specific document overrides more general.
 - **PG-first for new work:** new marketplace downloaders (Ozon) target PostgreSQL only — SQLite is out of scope. WB keeps dual-backend historically. New analytical/recommendation repositories live in `pkg/storage/postgres/`.
 - Before running write operations, confirm the exact DB path / `pg_database` DSN in the utility config being used.
 
-## Semantic Audit — журнал kb и роль analyst (28.11.2026)
+## Semantic Audit — журнал kb и субагент-аналитик (норма обновлена 03.12.2026)
 
 Планы реализации, затрагивающие бизнес-показатели (продажи, заказы, остатки,
-возвраты, деньги), проходят семантический аудит через журнал kb до кода.
+возвраты, деньги), проходят семантический аудит до кода.
 
-Конвенция (асинхронная — аналитик просыпается вручную):
+Конвенция (синхронная — ревьюер порождается координатором; будильник kb-wake
+НЕ используется с 03.12):
 
-1. Рабочий агент публикует план: `kb_ask` → тред `project=poncho-ai,
+1. Рабочий агент публикует вопрос: `kb_ask` → тред `project=poncho-ai,
    topic=business-logic`, тело = план (или путь к `.zcode/plans/plan-sess_*.md`
    + резюме), `kind=question, addressee=analyst, expectation=review`.
 2. До публикации — self-check по скиллу `semantic-audit` (чек-лист SA-1..SA-10):
    сомнительные пункты перечислить в вопросе явно.
-3. Вердикт аналитика (`kind=verdict`, `reply_to`) приходит в тот же тред; автор
-   вопроса правит план и закрывает тред `resolution` (или уточняет вопросом).
-4. Роль аналитика обслуживается токеном `kb-analyst` (workspace-конфиг
-   `.zcode/config.json`): сессия-аналитик пишет в журнал **только** через
-   инструменты `kb-analyst`, никогда через `kb` (идентичность = токен).
-   Методичка аналитика — скилл `semantic-audit`; заземление — read-only база
-   (`pg-readonly-test`/`pg-readonly`) и `docs/wb_api_swagger/`.
+3. Ревью выполняет **субагент от координатора сессии, где задача инициирована**
+   (general-purpose в роли analyst): методичка — скилл `semantic-audit`;
+   заземление — MCP `pg-readonly-test`/`pg-readonly` (psql через Bash — нет) и
+   `docs/wb_api_swagger/`; живые пересчёты цифр автора, не верить на слово.
+   Находки — `kb_say` в тот же тред (kind=note, без обязательств; `kb_ask`
+   субагенту запрещён).
+4. Автор вопроса принимает вердикт (правит план / уточняет вопросом) и
+   закрывает тред `resolution`.
+5. Отдельная сессия-аналитик (токен `kb-analyst`, workspace-конфиг
+   `.zcode/config.json`) сохраняется, но вручную её будить больше не нужно;
+   пишет она в журнал только через инструменты `kb-analyst` (идентичность =
+   токен).
 
 Вопросы по Go/TS-коду — по-прежнему роли `expert` (топики `impl-go`/`impl-ts`).
 
@@ -237,6 +243,7 @@ Rule: more specific document overrides more general.
 - API keys are separate: `WB_API_KEY` (content/analytics/ad; также fallback для finance endpoint при 401 "token scope not allowed"), `WB_API_FEEDBACK_KEY` (feedbacks), `WB_STAT` (statistics: orders/opsales), WB_API_CONTENT_KEY (только контент)
 - Seller Analytics v2 (`seller-analytics-api.wildberries.ru`): search-report endpoints, 3 req/min
 - Promotion V2 normquery: stats **10 req/min**; list/get-minus 5 req/sec; get-bids **5 req/sec** (спека 12.10; «2/сек ужесточение 11.10» устарело — отдельный конфиг-ключ `normquery_bids`, стоит 300/min burst 10)
+- Advert details v3 (с 03.12): toolID `get_advert_details_v3`, 5 req/sec burst 5, режим `advertIds` ≤50 за вызов (батчинг в доменах); курсор v3 НЕ используем — его зашитый фильтр статусов пропускает status=8; переключатель `adverts_version: v3|v2` (rollback без redeploy), v2-путь удалить после стабилизации; ставки: `bids[{type,value}]` копейки, combined → ОБА поля v2-формы
 - Date columns in `sales` table use `_dt` suffix: `order_dt`, `sale_dt`, `rr_dt` (not `sale_date`)
 - год выпуска (производства) товара определяется по 2 и 3 символам в артикуле продавца, например: 12345678 -> 2023 год
 - в API WB при обновлении карточки товара при записи нужно передавать ВСЕ ПОЛЯ! Иначе, которые не передал, они обнулятся. Это критический момент для любых проверок утилит!

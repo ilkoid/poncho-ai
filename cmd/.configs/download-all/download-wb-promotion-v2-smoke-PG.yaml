@@ -19,6 +19,10 @@ promotion_v2:
   db_path: "/var/db/wb-sales.db"
   days: 3
   statuses: [9]
+  bids_statuses: [4, 9, 11]  # как в проде (фаза bids здесь выключена — ключ для единообразия)
+  # Транспорт деталей фазы bids (rollback = "v2"); здесь фаза выключена
+  # (skip_bids: true) — ключ задан для единообразия с продом.
+  adverts_version: "v3"
   skip_bids: true
   skip_normquery: false
   skip_recommendations: true

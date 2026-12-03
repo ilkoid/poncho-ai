@@ -1,0 +1,36 @@
+{
+  "bid_type": "manual",
+  "currency": "RUB",
+  "id": 31161300,
+  "nm_settings": [
+    {
+      "bids_kopecks": {
+        "recommendations": 20000,
+        "search": 32000
+      },
+      "nm_id": 584665811,
+      "subject": {
+        "id": 162,
+        "name": "пижамы"
+      }
+    }
+  ],
+  "restrictions": {
+    "can_change_nms": true
+  },
+  "settings": {
+    "name": "584665811 - 1074900 - Ручная ставка",
+    "payment_type": "cpm",
+    "placements": {
+      "recommendations": true,
+      "search": true
+    }
+  },
+  "status": 8,
+  "timestamps": {
+    "created": "2025-12-02T09:46:15.816733+03:00",
+    "deleted": "2025-12-03T09:47:47.09607+03:00",
+    "started": null,
+    "updated": "2025-12-03T09:47:47.09607+03:00"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "advertId": 42477433,
+  "currency": "RUB",
+  "nms": [
+    {
+      "bids": [
+        {
+          "type": "search",
+          "value": 33600
+        }
+      ],
+      "nmId": 1484337636,
+      "subject": {
+        "id": 99,
+        "name": "сапоги"
+      }
+    }
+  ],
+  "restrictions": {
+    "canChangeNms": true
+  },
+  "settings": {
+    "name": "1484337636 - 1983045 - Ручная ставка",
+    "paymentType": "cpm",
+    "placements": [
+      "search"
+    ]
+  },
+  "status": 9,
+  "timestamps": {
+    "created": "2026-12-03T17:37:33.292154+03:00",
+    "ended": null,
+    "started": "2026-12-03T17:57:34.187567+03:00",
+    "updated": "2026-12-03T17:57:34.187567+03:00"
+  }
+}

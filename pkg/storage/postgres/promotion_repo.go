@@ -754,6 +754,43 @@ func (r *PgPromotionRepo) GetCampaignProductIDs(ctx context.Context, statuses []
 	return items, rows.Err()
 }
 
+// GetAdvertIDsByStatuses returns advert IDs of campaigns matching the statuses
+// filter — отдельный периметр фазы bids (bids_statuses), без change_time-условий
+// и без campaign_products. Идиома плейсхолдеров — как в GetCampaignProductIDs.
+func (r *PgPromotionRepo) GetAdvertIDsByStatuses(ctx context.Context, statuses []int) ([]int, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+
+	placeholders := make([]string, len(statuses))
+	args := make([]any, 0, len(statuses))
+	for i, s := range statuses {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args = append(args, s)
+	}
+
+	query := fmt.Sprintf(
+		"SELECT advert_id FROM campaigns WHERE status IN (%s) ORDER BY advert_id",
+		strings.Join(placeholders, ","),
+	)
+
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query advert_ids_by_statuses: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan advert_id_by_status: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // GetNormqueryLastRun returns the most recent created_at from normquery_stats.
 // Uses *string scan for nullable MAX() aggregate.
 func (r *PgPromotionRepo) GetNormqueryLastRun(ctx context.Context) (string, error) {

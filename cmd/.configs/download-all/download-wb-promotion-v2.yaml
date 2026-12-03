@@ -10,7 +10,13 @@ wb:
 promotion_v2:
   db_path: "/var/db/wb-sales.db"
   days: 3
-  statuses: [9]
+  statuses: [9]  # фильтр ProductIDs для 7 фаз — НЕ расширять (+~6ч, аудит impl-go/44)
+  # Свежие ставки — отдельный периметр (активные кампании, ~82 v3-батча);
+  # убрать ключ → fallback на statuses.
+  bids_statuses: [4, 9, 11]
+  # Транспорт деталей для фазы bids (rollback = "v2"): v3 = advertIds батчами
+  # по 50 (лимит — общий коридор normquery, см. get_advert_details_v3 в main).
+  adverts_version: "v3"
   skip_bids: false
   skip_normquery: false
   skip_recommendations: true

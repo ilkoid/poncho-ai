@@ -28,12 +28,12 @@ type CampaignsSource interface {
 	GetCampaignList(ctx context.Context) (*wb.PromotionCountResponse, error)
 
 	// GetAdvertDetails returns campaign metadata (name, payment_type, timestamps).
-	// Wraps GET /api/advert/v2/adverts. Max 50 IDs per request.
+	// Транспорт выбирает WBSource.AdvertsVersion:
+	//   - "v3" (default): GET /api/advert/v3/adverts?advertIds= — max 50 IDs
+	//     за вызов, батчинг на стороне Downloader;
+	//   - "v2": GET /api/advert/v2/adverts — ids игнорируются API, один вызов
+	//     возвращает всё.
 	GetAdvertDetails(ctx context.Context, ids []int) ([]wb.AdvertDetail, error)
-
-	// GetAllAdvertDetails returns details for ALL campaigns (no ID filter).
-	// API ignores the id parameter anyway — single call fetches everything.
-	GetAllAdvertDetails(ctx context.Context) ([]wb.AdvertDetail, error)
 
 	// GetCampaignFullstats returns full statistics with 4-level hierarchy.
 	// Wraps GET /adv/v3/fullstats. Max 50 IDs, max 31 days per request.
@@ -79,6 +79,11 @@ type DownloadOptions struct {
 	SkipCampaigns bool // Skip phase 1 (reuse IDs from DB — NOT supported in v2)
 	SkipDetails   bool // Skip phase 2
 	SkipStats     bool // Skip phase 3
+
+	// AdvertsVersion selects the transport for phase 2 (details):
+	// "v3" (default, пустое = v3) — advertIds-режим батчами по 50;
+	// "v2" — один вызов без фильтра (API игнорирует id).
+	AdvertsVersion string
 
 	// Resume continues stats download from last loaded date per campaign.
 	Resume bool

@@ -319,3 +319,107 @@ func TestNormqueryStatsRescue_AllowedThreshold(t *testing.T) {
 		t.Errorf("Errors = %d, want 0 (потери 3 ≤ порога 100)", result.Errors)
 	}
 }
+
+// bidsRecordingSource считает вызовы GetAdvertDetails (периметр фазы bids).
+type bidsRecordingSource struct {
+	*MockSource
+	calls [][]int
+}
+
+func (s *bidsRecordingSource) GetAdvertDetails(ctx context.Context, ids []int) ([]wb.AdvertDetail, error) {
+	s.calls = append(s.calls, append([]int(nil), ids...))
+	return s.MockSource.GetAdvertDetails(ctx, ids)
+}
+
+// bidsOnlyOpts включает только фазу bids.
+func bidsOnlyOpts() DownloadOptions {
+	return DownloadOptions{
+		BeginDate:     "2026-12-01",
+		EndDate:       "2026-12-02",
+		SkipNormquery: true, SkipRecommendations: true, SkipFinance: true,
+		SkipCalendar: true, SkipBudgets: true, SkipMinBids: true,
+	}
+}
+
+// TestDownloadCampaignBids_PerimeterSelection: BidsAdvertIDs задан → фаза
+// берёт advert ID из него (не из ProductIDs); nil → старое поведение
+// (extractAdvertIDs из ProductIDs). Аудит kb business-logic/43.
+func TestDownloadCampaignBids_PerimeterSelection(t *testing.T) {
+	// Задан периметр: источник = opts.BidsAdvertIDs, даже при пустых ProductIDs.
+	src := &bidsRecordingSource{MockSource: NewMockSource()}
+	opts := bidsOnlyOpts()
+	opts.ProductIDs = nil
+	opts.BidsAdvertIDs = []int{7, 8, 9}
+	if _, err := NewDownloader(src, NewDiscardWriter(), NewMockReader(), opts).Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(src.calls) != 1 || len(src.calls[0]) != 3 || src.calls[0][0] != 7 || src.calls[0][2] != 9 {
+		t.Fatalf("calls = %v, want один батч [7 8 9] из BidsAdvertIDs", src.calls)
+	}
+
+	// Периметр не задан: источник = ProductIDs (фильтр statuses, как раньше).
+	src2 := &bidsRecordingSource{MockSource: NewMockSource()}
+	opts2 := bidsOnlyOpts()
+	opts2.ProductIDs = []wb.NormqueryItem{
+		{AdvertID: 12345, NmID: 100001},
+		{AdvertID: 12345, NmID: 100002},
+		{AdvertID: 67890, NmID: 200001},
+	}
+	if _, err := NewDownloader(src2, NewDiscardWriter(), NewMockReader(), opts2).Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(src2.calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(src2.calls))
+	}
+	got := map[int]bool{}
+	for _, id := range src2.calls[0] {
+		got[id] = true
+	}
+	if len(got) != 2 || !got[12345] || !got[67890] {
+		t.Errorf("batch ids = %v, want уникальные {12345, 67890} из ProductIDs", src2.calls[0])
+	}
+}
+
+// TestDownloadCampaignBids_BatchingBothSources: батчирование по 50 работает
+// поверх обоих источников — отдельного периметра и extract из ProductIDs.
+func TestDownloadCampaignBids_BatchingBothSources(t *testing.T) {
+	// Периметр: 121 ID → 3 батча 50+50+21.
+	perimeter := make([]int, 121)
+	for i := range perimeter {
+		perimeter[i] = 200000 + i
+	}
+	src := &bidsRecordingSource{MockSource: NewMockSource()}
+	opts := bidsOnlyOpts()
+	opts.BidsAdvertIDs = perimeter
+	if _, err := NewDownloader(src, NewDiscardWriter(), NewMockReader(), opts).Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(src.calls) != 3 {
+		t.Fatalf("calls = %d, want 3 (bids perimeter)", len(src.calls))
+	}
+	for i, want := range []int{50, 50, 21} {
+		if got := len(src.calls[i]); got != want {
+			t.Errorf("perimeter batch %d size = %d, want %d", i+1, got, want)
+		}
+	}
+
+	// ProductIDs: 101 уникальный advert → 3 батча 50+50+1.
+	productIDs := make([]wb.NormqueryItem, 101)
+	for i := range productIDs {
+		productIDs[i] = wb.NormqueryItem{AdvertID: 300000 + i, NmID: 400000 + i}
+	}
+	src2 := &bidsRecordingSource{MockSource: NewMockSource()}
+	opts2 := bidsOnlyOpts()
+	opts2.ProductIDs = productIDs
+	if _, err := NewDownloader(src2, NewDiscardWriter(), NewMockReader(), opts2).Run(context.Background()); err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(src2.calls) != 3 {
+		t.Fatalf("calls = %d, want 3 (product IDs source)", len(src2.calls))
+	}
+	for i, want := range []int{50, 50, 1} {
+		if got := len(src2.calls[i]); got != want {
+			t.Errorf("productIDs batch %d size = %d, want %d", i+1, got, want)
+		}
+	}
+}

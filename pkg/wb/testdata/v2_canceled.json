@@ -1,0 +1,36 @@
+{
+  "bid_type": "manual",
+  "currency": "RUB",
+  "id": 29905150,
+  "nm_settings": [
+    {
+      "bids_kopecks": {
+        "recommendations": 0,
+        "search": 32000
+      },
+      "nm_id": 498659639,
+      "subject": {
+        "id": 157,
+        "name": "комбинезоны"
+      }
+    }
+  ],
+  "restrictions": {
+    "can_change_nms": true
+  },
+  "settings": {
+    "name": "498659639 - 1019169 - Ручная ставка",
+    "payment_type": "cpm",
+    "placements": {
+      "recommendations": false,
+      "search": true
+    }
+  },
+  "status": 8,
+  "timestamps": {
+    "created": "2025-10-31T16:55:23.429858+03:00",
+    "deleted": "2025-11-01T16:11:55.577609+03:00",
+    "started": null,
+    "updated": "2025-11-01T16:11:55.577609+03:00"
+  }
+}

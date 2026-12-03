@@ -20,6 +20,10 @@ promotion_v2:
   days: 7
   statuses: [9, 11]  # active + paused only
 
+  # Транспорт деталей для фазы bids (rollback = "v2"): v3 = advertIds батчами
+  # по 50 (лимит — общий коридор normquery, см. get_advert_details_v3 в main).
+  adverts_version: "v3"
+
   skip_bids: false
   skip_normquery: false
   skip_recommendations: false

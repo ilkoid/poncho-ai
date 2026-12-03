@@ -37,8 +37,11 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 	if !hasV1Data {
 		dllog.Log("no V1 campaign products — skipping V1-dependent phases, running calendar/finance only")
 	}
+	// Фаза bids развязана с V1-гейтом: при заданном периметре BidsAdvertIDs
+	// (конфиг bids_statuses) ей не нужны ProductIDs (аудит kb business-logic/43).
+	runBids := !d.opts.SkipBids && (hasV1Data || len(d.opts.BidsAdvertIDs) > 0)
 
-	totalSteps := d.countSteps(hasV1Data)
+	totalSteps := d.countSteps(hasV1Data, runBids)
 	if totalSteps == 0 {
 		dllog.Log("nothing to do (all steps skipped)")
 		return &DownloadResult{}, nil
@@ -50,7 +53,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 	t0 := time.Now()
 
 	// Phase 1: Campaign Bids (from AdvertDetails)
-	if hasV1Data && !d.opts.SkipBids {
+	if runBids {
 		stepNum++
 		dllog.Log("[%d/%d] Campaign Bids...", stepNum, totalSteps)
 		if err := d.downloadCampaignBids(ctx); err != nil {
@@ -187,9 +190,9 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 }
 
 // countSteps returns the number of phases that will be executed.
-func (d *Downloader) countSteps(hasV1Data bool) int {
+func (d *Downloader) countSteps(hasV1Data, runBids bool) int {
 	total := 0
-	if hasV1Data && !d.opts.SkipBids {
+	if runBids {
 		total++
 	}
 	if hasV1Data && !d.opts.SkipNormquery {
@@ -235,8 +238,17 @@ func extractAdvertIDs(productIDs []wb.NormqueryItem) []int {
 // ============================================================================
 
 func (d *Downloader) downloadCampaignBids(ctx context.Context) error {
-	productIDs := d.opts.ProductIDs
-	advertIDs := extractAdvertIDs(productIDs)
+	// Отдельный периметр bids (конфиг bids_statuses): свежие ставки активных
+	// кампаний для репрайсера без расширения statuses на 7 фаз даунлоадера
+	// (status 4/11 в normquery/min_bids и пр. дали бы +~6ч к промо-блоку;
+	// аудит kb business-logic/43 + impl-go/44). nil = старое поведение —
+	// advert ID из ProductIDs (фильтр statuses).
+	var advertIDs []int
+	if d.opts.BidsAdvertIDs != nil {
+		advertIDs = d.opts.BidsAdvertIDs
+	} else {
+		advertIDs = extractAdvertIDs(d.opts.ProductIDs)
+	}
 
 	const batchSize = 50
 	totalBatches := (len(advertIDs) + batchSize - 1) / batchSize

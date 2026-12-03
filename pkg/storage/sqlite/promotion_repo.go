@@ -1133,6 +1133,40 @@ func (r *SQLiteSalesRepository) GetCampaignProductIDs(ctx context.Context, statu
 	return items, rows.Err()
 }
 
+// GetAdvertIDsByStatuses returns advert IDs of campaigns matching the statuses
+// filter — отдельный периметр фазы bids (bids_statuses), без change_time-условий
+// и без campaign_products. Идиома плейсхолдеров — как в GetCampaignProductIDs.
+func (r *SQLiteSalesRepository) GetAdvertIDsByStatuses(ctx context.Context, statuses []int) ([]int, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(statuses))
+	args := make([]interface{}, 0, len(statuses))
+	for i, s := range statuses {
+		placeholders[i] = "?"
+		args = append(args, s)
+	}
+	query := fmt.Sprintf(
+		"SELECT advert_id FROM campaigns WHERE status IN (%s) ORDER BY advert_id",
+		strings.Join(placeholders, ","),
+	)
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query advert_ids_by_statuses: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan advert_id_by_status: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // GetNormqueryLastRun returns the timestamp of the last normquery_stats download (MAX(created_at)).
 // Returns empty string if no data exists.
 func (r *SQLiteSalesRepository) GetNormqueryLastRun(ctx context.Context) (string, error) {

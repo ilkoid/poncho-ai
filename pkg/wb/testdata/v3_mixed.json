@@ -1,0 +1,41 @@
+{
+  "advertId": 31161300,
+  "currency": "RUB",
+  "nms": [
+    {
+      "bids": [
+        {
+          "type": "search",
+          "value": 32000
+        },
+        {
+          "type": "recommendations",
+          "value": 20000
+        }
+      ],
+      "nmId": 584665811,
+      "subject": {
+        "id": 162,
+        "name": "пижамы"
+      }
+    }
+  ],
+  "restrictions": {
+    "canChangeNms": true
+  },
+  "settings": {
+    "name": "584665811 - 1074900 - Ручная ставка",
+    "paymentType": "cpm",
+    "placements": [
+      "search",
+      "recommendations"
+    ]
+  },
+  "status": 8,
+  "timestamps": {
+    "created": "2025-12-02T09:46:15.816733+03:00",
+    "ended": "2025-12-03T09:47:47.09607+03:00",
+    "started": null,
+    "updated": "2025-12-03T09:47:47.09607+03:00"
+  }
+}

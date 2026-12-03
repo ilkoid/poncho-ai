@@ -1,0 +1,36 @@
+{
+  "advertId": 42468479,
+  "currency": "RUB",
+  "nms": [
+    {
+      "bids": [
+        {
+          "type": "recommendations",
+          "value": 16200
+        }
+      ],
+      "nmId": 1607696205,
+      "subject": {
+        "id": 82,
+        "name": "шапки"
+      }
+    }
+  ],
+  "restrictions": {
+    "canChangeNms": true
+  },
+  "settings": {
+    "name": "1607696205 - 1981678 - Ручная ставка",
+    "paymentType": "cpm",
+    "placements": [
+      "recommendations"
+    ]
+  },
+  "status": 9,
+  "timestamps": {
+    "created": "2026-12-03T14:17:59.153283+03:00",
+    "ended": null,
+    "started": "2026-12-03T14:24:20.723599+03:00",
+    "updated": "2026-12-03T14:24:20.723599+03:00"
+  }
+}

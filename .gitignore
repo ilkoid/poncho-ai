@@ -72,6 +72,8 @@ Thumbs.db
 *.log
 *.json
 !docs/ozon_api_swagger/ozon_api.json
+# Test fixtures: live WB API responses (no secrets) for pkg/wb tests
+!pkg/wb/testdata/*.json
 
 # Temporary files
 tmp/

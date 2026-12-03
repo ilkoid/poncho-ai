@@ -84,6 +84,14 @@ func main() {
 	cfg.Storage = cfg.Storage.GetDefaults()
 	pCfg := cfg.PromotionV2.GetDefaults()
 
+	// Транспорт деталей для фазы bids: только "v2"/"v3" (default "v3"
+	// проставлен GetDefaults); иное значение — ошибка старта.
+	switch pCfg.AdvertsVersion {
+	case "v2", "v3":
+	default:
+		log.Fatalf("promotion_v2.adverts_version: недопустимое значение %q (только v2|v3)", pCfg.AdvertsVersion)
+	}
+
 	// CLI flag overrides
 	if *backend != "" {
 		cfg.Storage.Backend = *backend
@@ -151,6 +159,18 @@ func main() {
 		dllog.Log("no V1 campaign products — skipping V1-dependent phases, running calendar/finance only")
 	}
 
+	// Отдельный периметр bids (bids_statuses): advert ID активных кампаний
+	// из campaigns, НЕ из ProductIDs — свежие ставки для репрайсера без
+	// расширения statuses на 7 фаз (аудит kb business-logic/43).
+	var bidsAdvertIDs []int
+	if len(pCfg.BidsStatuses) > 0 && !pCfg.SkipBids {
+		bidsAdvertIDs, err = reader.GetAdvertIDsByStatuses(ctx, pCfg.BidsStatuses)
+		if err != nil {
+			log.Fatalf("load bids advert IDs: %v", err)
+		}
+		dllog.Log("bids perimeter: %d advert IDs by statuses %v", len(bidsAdvertIDs), pCfg.BidsStatuses)
+	}
+
 	// Create source (real API or mock)
 	var source promotion.Source
 	if *mockMode {
@@ -173,7 +193,9 @@ func main() {
 		if calKey := resolveCalendarKey(cfg); calKey != "" {
 			wbClient.SetCalendarKey(calKey)
 		}
-		source = promotion.NewWBSource(wbClient)
+		wbSource := promotion.NewWBSource(wbClient)
+		wbSource.AdvertsVersion = pCfg.AdvertsVersion
+		source = wbSource
 	}
 
 	// Map config rate limits to promotion.RateLimits
@@ -181,6 +203,7 @@ func main() {
 
 	opts := promotion.DownloadOptions{
 		ProductIDs:    productIDs,
+		BidsAdvertIDs: bidsAdvertIDs, // nil = bids из ProductIDs (старое поведение)
 		BeginDate:     beginDate,
 		EndDate:       endDate,
 		CalendarBegin: calBegin,
@@ -390,7 +413,12 @@ func applyRateLimits(client *wb.Client, rl config.PromotionV2RateLimits) {
 	client.SetRateLimit("balance", rl.Finance, rl.FinanceBurst, rl.FinanceApi, rl.FinanceApiBurst)
 	client.SetRateLimit("payments", rl.Finance, rl.FinanceBurst, rl.FinanceApi, rl.FinanceApiBurst)
 	client.SetRateLimit("calendar_promotions", rl.Calendar, rl.CalendarBurst, rl.CalendarApi, rl.CalendarApiBurst)
+	// Advert details (фаза bids): v2 и v3 — отдельные ToolID с одинаковым
+	// коридором normquery (swagger 5 req/sec); активен только выбранный
+	// adverts_version, второй бакет простаивает.
 	client.SetRateLimit("get_advert_details", rl.Normquery, rl.NormqueryBurst, rl.NormqueryApi, rl.NormqueryApiBurst)
+	// ToolID обязан совпадать с вызовом в GetV3AdvertsByIDs (готча ToolID-mismatch) — константа пакета.
+	client.SetRateLimit(promotion.ToolIDAdvertDetailsV3, rl.Normquery, rl.NormqueryBurst, rl.NormqueryApi, rl.NormqueryApiBurst)
 	// budget_v2: ToolID обязан совпадать с вызовом в GetCampaignBudgets (гатч ToolID-mismatch)
 	client.SetRateLimit("budget_v2", rl.BudgetV2, rl.BudgetV2Burst, rl.BudgetV2Api, rl.BudgetV2ApiBurst)
 	client.SetRateLimit("min_bids", rl.MinBids, rl.MinBidsBurst, rl.MinBidsApi, rl.MinBidsApiBurst)

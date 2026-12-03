@@ -27,6 +27,9 @@ type PromotionConfig struct {
 	SkipDetails          bool                `yaml:"skip_details"`           // Skip campaign details download (name, payment_type)
 	SkipCampaigns        bool                `yaml:"skip_campaigns"`         // Skip campaign list download (reuse IDs from DB)
 	SkipStats            bool                `yaml:"skip_stats"`             // Skip stats download
+	// AdvertsVersion — транспорт фазы details: "v3" (default) — advertIds
+	// батчами по 50; "v2" — один вызов без фильтра. Rollback = "v2".
+	AdvertsVersion string `yaml:"adverts_version"`
 }
 
 // PromotionRateLimits — rate limits для promotion API endpoints.
@@ -48,6 +51,11 @@ type PromotionRateLimits struct {
 	AdvertDetailsBurst    int `yaml:"advert_details_burst"`     // desired burst (default: 5)
 	AdvertDetailsApi      int `yaml:"advert_details_api"`       // swagger rate (default: 300)
 	AdvertDetailsApiBurst int `yaml:"advert_details_api_burst"` // swagger burst (default: 5)
+
+	AdvertDetailsV3         int `yaml:"advert_details_v3"`           // desired rate (default: 300)
+	AdvertDetailsV3Burst    int `yaml:"advert_details_v3_burst"`     // desired burst (default: 5)
+	AdvertDetailsV3Api      int `yaml:"advert_details_v3_api"`       // swagger rate (default: 300)
+	AdvertDetailsV3ApiBurst int `yaml:"advert_details_v3_api_burst"` // swagger burst (default: 5)
 
 	Fullstats         int `yaml:"fullstats"`           // desired rate (default: 3)
 	FullstatsBurst    int `yaml:"fullstats_burst"`     // desired burst (default: 1)
@@ -92,6 +100,21 @@ func (c *PromotionConfig) GetDefaults() PromotionConfig {
 		result.RateLimits.AdvertDetailsBurst = result.RateLimits.AdvertDetailsApiBurst
 	}
 
+	// Advert details v3 (GET /api/advert/v3/adverts?advertIds=): swagger
+	// 5 req/sec, interval 200ms — копия advert_details.
+	if result.RateLimits.AdvertDetailsV3Api == 0 {
+		result.RateLimits.AdvertDetailsV3Api = 300
+	}
+	if result.RateLimits.AdvertDetailsV3 == 0 {
+		result.RateLimits.AdvertDetailsV3 = result.RateLimits.AdvertDetailsV3Api
+	}
+	if result.RateLimits.AdvertDetailsV3ApiBurst == 0 {
+		result.RateLimits.AdvertDetailsV3ApiBurst = 5
+	}
+	if result.RateLimits.AdvertDetailsV3Burst == 0 {
+		result.RateLimits.AdvertDetailsV3Burst = result.RateLimits.AdvertDetailsV3ApiBurst
+	}
+
 	// Fullstats
 	if result.RateLimits.FullstatsApi == 0 {
 		result.RateLimits.FullstatsApi = 3 // 3 req/min (swagger)
@@ -115,6 +138,11 @@ func (c *PromotionConfig) GetDefaults() PromotionConfig {
 	}
 	if result.MaxBackoffSeconds == 0 {
 		result.MaxBackoffSeconds = 60
+	}
+
+	// Транспорт details: default v3 (rollback = "v2" в yaml)
+	if result.AdvertsVersion == "" {
+		result.AdvertsVersion = "v3"
 	}
 
 	return result
@@ -315,11 +343,17 @@ func (c *WBClientConfig) GetDefaults() WBClientConfig {
 // PromotionV2Config — конфигурация для download-wb-promotion-v2.
 // Расширенный сбор: normquery, bid recommendations, finance, calendar.
 type PromotionV2Config struct {
-	DbPath              string                `yaml:"db_path"`
-	Begin               string                `yaml:"begin"`
-	End                 string                `yaml:"end"`
-	Days                int                   `yaml:"days"`
-	Statuses            []int                 `yaml:"statuses"`
+	DbPath   string `yaml:"db_path"`
+	Begin    string `yaml:"begin"`
+	End      string `yaml:"end"`
+	Days     int    `yaml:"days"`
+	Statuses []int  `yaml:"statuses"`
+	// BidsStatuses — отдельный периметр фазы bids (advert ID из campaigns по
+	// этим статусам, конфиг-ключ bids_statuses). ОТСУТСТВУЕТ/пуст = старое
+	// поведение: bids берёт advert ID из ProductIDs (фильтр statuses).
+	// Расширение самих statuses не нужно: status 4/11 в 7 фазах даунлоадера
+	// дали бы +~6ч к промо-блоку (аудит kb business-logic/43).
+	BidsStatuses        []int                 `yaml:"bids_statuses"`
 	RateLimits          PromotionV2RateLimits `yaml:"rate_limits"`
 	AdaptiveProbeAfter  int                   `yaml:"adaptive_probe_after"`
 	MaxBackoffSeconds   int                   `yaml:"max_backoff_seconds"`
@@ -340,6 +374,11 @@ type PromotionV2Config struct {
 	RescueTimeoutMinutes   int `yaml:"rescue_timeout_minutes"`   // бюджет долива (0 = 10)
 	RescuePassSleepSeconds int `yaml:"rescue_pass_sleep_seconds"` // пауза между проходами (0 = 30)
 	MaxAllowedErrors       int `yaml:"max_allowed_errors"`        // потеряно после долива > порога → FAIL (0 = любое потеря)
+
+	// AdvertsVersion — транспорт деталей для фазы bids: "v3" (default) —
+	// advertIds батчами по 50 (батчинг уже в Downloader); "v2" — как раньше.
+	// Rollback = "v2" в yaml.
+	AdvertsVersion string `yaml:"adverts_version"`
 }
 
 // PromotionV2RateLimits — rate limits для V2 endpoints.
@@ -501,6 +540,10 @@ func (c *PromotionV2Config) GetDefaults() PromotionV2Config {
 	}
 	if result.RescuePassSleepSeconds == 0 {
 		result.RescuePassSleepSeconds = 30
+	}
+	// Транспорт details для фазы bids: default v3 (rollback = "v2" в yaml)
+	if result.AdvertsVersion == "" {
+		result.AdvertsVersion = "v3"
 	}
 	return result
 }

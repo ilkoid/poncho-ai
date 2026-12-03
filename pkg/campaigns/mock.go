@@ -38,7 +38,10 @@ func (m *MockCampaignsSource) GetCampaignList(ctx context.Context) (*wb.Promotio
 	return m.campaigns, nil
 }
 
-// GetAdvertDetails returns mock campaign details for the requested IDs.
+// GetAdvertDetails returns all mock campaign details.
+// Мок НЕ фильтрует по ids (семантика «один вызов возвращает всё», как v2):
+// для тестов батч-цикла v3 оборачивайте мок своей фильтрацией (см.
+// downloader_test.go).
 func (m *MockCampaignsSource) GetAdvertDetails(ctx context.Context, ids []int) ([]wb.AdvertDetail, error) {
 	select {
 	case <-ctx.Done():
@@ -49,31 +52,7 @@ func (m *MockCampaignsSource) GetAdvertDetails(ctx context.Context, ids []int) (
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	// Return details matching requested IDs
-	result := make([]wb.AdvertDetail, 0, len(ids))
-	for _, id := range ids {
-		for _, d := range m.details {
-			if d.ID == id {
-				result = append(result, d)
-				break
-			}
-		}
-	}
-	return result, nil
-}
-
-// GetAllAdvertDetails returns all mock campaign details (no filter).
-func (m *MockCampaignsSource) GetAllAdvertDetails(ctx context.Context) ([]wb.AdvertDetail, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	// Return copy of all details
+	// Return copy of all details (ids не фильтруется намеренно)
 	result := make([]wb.AdvertDetail, len(m.details))
 	copy(result, m.details)
 	return result, nil

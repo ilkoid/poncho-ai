@@ -1,0 +1,36 @@
+{
+  "advertId": 42077206,
+  "currency": "RUB",
+  "nms": [
+    {
+      "bids": [
+        {
+          "type": "combined",
+          "value": 14700
+        }
+      ],
+      "nmId": 739871910,
+      "subject": {
+        "id": 168,
+        "name": "куртки"
+      }
+    }
+  ],
+  "restrictions": {
+    "canChangeNms": true
+  },
+  "settings": {
+    "name": "739871910 - 1783004 - Единая ставка",
+    "paymentType": "cpm",
+    "placements": [
+      "combined"
+    ]
+  },
+  "status": 11,
+  "timestamps": {
+    "created": "2026-11-20T13:43:28.776398+03:00",
+    "ended": null,
+    "started": "2026-11-20T13:43:41.921135+03:00",
+    "updated": "2026-11-20T13:51:51.836136+03:00"
+  }
+}

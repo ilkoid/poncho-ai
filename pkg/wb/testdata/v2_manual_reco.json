@@ -1,0 +1,36 @@
+{
+  "bid_type": "manual",
+  "currency": "RUB",
+  "id": 42477426,
+  "nm_settings": [
+    {
+      "bids_kopecks": {
+        "recommendations": 33900,
+        "search": 0
+      },
+      "nm_id": 1484337636,
+      "subject": {
+        "id": 99,
+        "name": "сапоги"
+      }
+    }
+  ],
+  "restrictions": {
+    "can_change_nms": true
+  },
+  "settings": {
+    "name": "1484337636 - 1983046 - Ручная ставка",
+    "payment_type": "cpm",
+    "placements": {
+      "recommendations": true,
+      "search": false
+    }
+  },
+  "status": 9,
+  "timestamps": {
+    "created": "2026-12-03T17:37:26.335455+03:00",
+    "deleted": "2100-01-01T00:00:00+03:00",
+    "started": "2026-12-03T17:42:33.692051+03:00",
+    "updated": "2026-12-03T17:43:29.73303+03:00"
+  }
+}

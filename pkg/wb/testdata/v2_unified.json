@@ -1,0 +1,36 @@
+{
+  "bid_type": "unified",
+  "currency": "RUB",
+  "id": 42077206,
+  "nm_settings": [
+    {
+      "bids_kopecks": {
+        "recommendations": 14700,
+        "search": 14700
+      },
+      "nm_id": 739871910,
+      "subject": {
+        "id": 168,
+        "name": "куртки"
+      }
+    }
+  ],
+  "restrictions": {
+    "can_change_nms": true
+  },
+  "settings": {
+    "name": "739871910 - 1783004 - Единая ставка",
+    "payment_type": "cpm",
+    "placements": {
+      "recommendations": true,
+      "search": true
+    }
+  },
+  "status": 11,
+  "timestamps": {
+    "created": "2026-11-20T13:43:28.776398+03:00",
+    "deleted": "2100-01-01T00:00:00+03:00",
+    "started": "2026-11-20T13:43:41.921135+03:00",
+    "updated": "2026-11-20T13:51:51.836136+03:00"
+  }
+}

@@ -62,6 +62,14 @@ func main() {
 	cfg.Storage = cfg.Storage.GetDefaults()
 	promCfg := cfg.Campaigns.GetDefaults()
 
+	// Транспорт фазы details: только "v2"/"v3" (default "v3" проставлен
+	// GetDefaults); иное значение — ошибка старта, а не молчаливый v3.
+	switch promCfg.AdvertsVersion {
+	case "v2", "v3":
+	default:
+		log.Fatalf("campaigns.adverts_version: недопустимое значение %q (только v2|v3)", promCfg.AdvertsVersion)
+	}
+
 	// CLI flag overrides
 	if *backend != "" {
 		cfg.Storage.Backend = *backend
@@ -119,17 +127,21 @@ func main() {
 			log.Fatalf("create WB client: %v", err)
 		}
 
-		// Set rate limits for 3 ToolIDs
+		// Set rate limits for 4 ToolIDs
 		rl := promCfg.RateLimits
 		wbClient.SetRateLimit(campaigns.ToolIDPromotionCount,
 			rl.PromotionCount, rl.PromotionCountBurst, rl.PromotionCountApi, rl.PromotionCountApiBurst)
 		wbClient.SetRateLimit(campaigns.ToolIDAdvertDetails,
 			rl.AdvertDetails, rl.AdvertDetailsBurst, rl.AdvertDetailsApi, rl.AdvertDetailsApiBurst)
+		wbClient.SetRateLimit(campaigns.ToolIDAdvertDetailsV3,
+			rl.AdvertDetailsV3, rl.AdvertDetailsV3Burst, rl.AdvertDetailsV3Api, rl.AdvertDetailsV3ApiBurst)
 		wbClient.SetRateLimit(campaigns.ToolIDFullstats,
 			rl.Fullstats, rl.FullstatsBurst, rl.FullstatsApi, rl.FullstatsApiBurst)
 
 		wbClient.SetAdaptiveParams(0, promCfg.AdaptiveProbeAfter, promCfg.MaxBackoffSeconds)
-		source = campaigns.NewWBSource(wbClient)
+		wbSource := campaigns.NewWBSource(wbClient)
+		wbSource.AdvertsVersion = promCfg.AdvertsVersion
+		source = wbSource
 	}
 
 	opts := campaigns.DownloadOptions{
@@ -140,6 +152,7 @@ func main() {
 		SkipDetails:    promCfg.SkipDetails,
 		SkipCampaigns:  promCfg.SkipCampaigns,
 		SkipStats:      promCfg.SkipStats,
+		AdvertsVersion: promCfg.AdvertsVersion,
 		DryRun:         *dryRun,
 		FullstatsRate:  promCfg.RateLimits.Fullstats,
 		FullstatsBurst: promCfg.RateLimits.FullstatsBurst,

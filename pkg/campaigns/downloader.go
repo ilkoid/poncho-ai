@@ -40,7 +40,9 @@ func NewDownloader(source CampaignsSource, writer CampaignsWriter, opts Download
 // Run executes the 3-phase campaign download:
 //
 //	Phase 1: campaigns — GET /adv/v1/promotion/count → SaveCampaigns
-//	Phase 2: details — GET /api/advert/v2/adverts → SaveCampaignDetails
+//	Phase 2: details — adverts endpoint (выбор через AdvertsVersion:
+//	  v3 по умолчанию — GET /api/advert/v3/adverts?advertIds= батчами по 50;
+//	  v2 — rollback, один вызов GET /api/advert/v2/adverts) → SaveCampaignDetails
 //	Phase 3: fullstats — GET /adv/v3/fullstats (batch 50, window 31d) → SaveFullstats
 //
 // Post-run: PopulateCampaignProducts
@@ -129,30 +131,65 @@ func (d *Downloader) runCampaignsPhase(ctx context.Context, result *DownloadResu
 	return allIDs, filteredIDs, nil
 }
 
-// runDetailsPhase downloads campaign details via single API call.
-// WB API /api/advert/v2/adverts ignores the id parameter and returns ALL campaigns,
-// so one call without IDs fetches everything — no batching needed.
+// detailsBatchSize — max advertIds за один v3-запрос (контракт
+// GetV3AdvertsByIDs; ~708 батчей на реальных 35.4k кампаний).
+const detailsBatchSize = 50
+
+// runDetailsPhase downloads campaign details.
+//
+// Транспорт зависит от opts.AdvertsVersion:
+//   - "v3" (default) — GET /api/advert/v3/adverts?advertIds= батчами по 50
+//     из allIDs. Полный курсорный обход v3 НЕ используем: зашитый фильтр
+//     статусов курсора пропускает живой status=8 (отменённые) — ID берём
+//     из фазы 1 (promotion/count), которая видит все кампании.
+//   - "v2" — один вызов с nil: готча v2 — параметр id игнорируется API,
+//     один ответ возвращает всё.
 func (d *Downloader) runDetailsPhase(ctx context.Context, allIDs []int, result *DownloadResult) error {
 	if d.opts.SkipDetails || len(allIDs) == 0 {
 		d.progress("skipping campaign details")
 		return nil
 	}
 
-	d.progress("downloading campaign details...")
+	var all []wb.AdvertDetail
 
-	details, err := d.source.GetAllAdvertDetails(ctx)
-	if err != nil {
-		return fmt.Errorf("get advert details: %w", err)
+	if d.opts.AdvertsVersion == "v2" {
+		d.progress("downloading campaign details (v2 single call)...")
+		details, err := d.source.GetAdvertDetails(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("get advert details: %w", err)
+		}
+		all = details
+	} else {
+		totalBatches := (len(allIDs) + detailsBatchSize - 1) / detailsBatchSize
+		d.progress("downloading campaign details (v3 advertIds, %d batches)...", totalBatches)
+		all = make([]wb.AdvertDetail, 0, len(allIDs))
+		for i := 0; i < len(allIDs); i += detailsBatchSize {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			batchEnd := min(i+detailsBatchSize, len(allIDs))
+			details, err := d.source.GetAdvertDetails(ctx, allIDs[i:batchEnd])
+			if err != nil {
+				return fmt.Errorf("get advert details (v3 batch %d-%d): %w", i+1, batchEnd, err)
+			}
+			all = append(all, details...)
+			// Прогресс каждые ~10 батчей и на последнем.
+			if n := i/detailsBatchSize + 1; n%10 == 0 || batchEnd == len(allIDs) {
+				d.progress("details: %d/%d batches", n, totalBatches)
+			}
+		}
 	}
 
-	if len(details) > 0 && !d.opts.DryRun {
-		if err := d.writer.SaveCampaignDetails(ctx, details); err != nil {
+	if len(all) > 0 && !d.opts.DryRun {
+		if err := d.writer.SaveCampaignDetails(ctx, all); err != nil {
 			return fmt.Errorf("save campaign details: %w", err)
 		}
 	}
 
-	d.progress("details: %d/%d campaigns updated", len(details), len(allIDs))
-	result.DetailsLoaded = len(details)
+	d.progress("details: %d/%d campaigns updated", len(all), len(allIDs))
+	result.DetailsLoaded = len(all)
 	return nil
 }
 
