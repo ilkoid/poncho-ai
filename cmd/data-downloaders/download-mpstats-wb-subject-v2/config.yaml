@@ -1,0 +1,22 @@
+# MPStats WB Subject Benchmark v2 — локальный конфиг (смоук/разработка).
+# Прод-конфиг: ../.configs/download-all/download-mpstats-wb-subject-v2-PG.yaml
+# Токен НЕ в конфиге: mpstats.token_env → env MPSTATS_TOKEN (файл .env).
+
+mpstats:
+  token_env: "MPSTATS_TOKEN"
+  base_url: "https://mpstats.io/api/analytics/v1/wb"
+  timeout_seconds: 60
+  # Ретраи «подсказка + ε» — канон rate-limit-retry-scheme
+  retry_attempts: 10
+  retry_epsilon_ms: 110
+  rate_limit_per_min: 30          # 530 запросов ≈ 18 мин
+  quota_retry_abort_sec: 1800     # Retry-After > 30 мин → квота, exit 1
+  window_days: 28                 # [d2−27, d2], сопоставимо с MA-28
+  top_items: 500                  # потолок окна AG-Grid
+  subject_ttl_days: 7             # справочник раз в неделю (~15 запросов)
+  subject_overrides: {}           # наш subject_name → id MPStats (коллизии)
+
+storage:
+  backend: "postgres"
+  pg_database: "wb_data_test"     # смоук — только тестовая база!
+  pg_password_env: "PG_PWD"

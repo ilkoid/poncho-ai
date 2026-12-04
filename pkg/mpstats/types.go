@@ -1,0 +1,374 @@
+// Package mpstats — v2-загрузчик рыночного бенчмарка предмета WB из внешней
+// аналитики MPStats.io (REST-канал, PG-only).
+//
+// Ежедневный срез по предметам нашего ассортимента (~256 subject_name из
+// public.cards): справочник предметов MPStats, дневные агрегаты предмета
+// (/subject/by_date) и топ-товары предмета (/subject/items) за окно 28д.
+// Всё пишется как RAW (schema public, таблицы mpstats_*): каждая строка
+// хранит исходный JSON в Raw — страховка от дрейфа полей API.
+//
+// Семантика (аудит kb/45, 04.12):
+//   - fbs=1 всегда = весь WB (FBO+FBS); при fbs=0 метрики врут.
+//   - «сегодня» в d1/d2 не передаём: срез = [d2−27, d2], d2=вчера.
+//   - by_date: sales/revenue — потоки (суммировать можно); items/balance/
+//     avg_price/comments/rating — снапшот-на-день.
+//   - items: строки — 28д-агрегаты «на snapshot_date», окна соседних снапшотов
+//     перекрываются — потребителям sum() по snapshot_date запрещён.
+//   - Доля рынка = наш гросс-выкуп (public.sales) / total предмета
+//     (mpstats_subject_daily.revenue за окно), НЕ от топ-500.
+//
+// Key design (по канону pkg/itemrating): автономный домен без зависимости от
+// pkg/wb — MPStats чужой сервис, тонкий HTTP-клиент свой (прецедент ФСА).
+package mpstats
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// PageSizeMax — потолок окна AG-Grid (startRow..endRow) за один вызов.
+const PageSizeMax = 500
+
+// num — число, которое MPStats шлёт то числом, то строкой ('17.00' в примерах
+// спеки /subject/list против живых чисел). Все числовые поля API декодируются
+// через num; точность double достаточна (величины ≤ ~1e12 < 2^53).
+type num float64
+
+// UnmarshalJSON принимает число, строку с числом и null (null → 0).
+func (n *num) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		*n = 0
+		return nil
+	}
+	if len(s) >= 2 && s[0] == '"' {
+		if s == `""` {
+			*n = 0
+			return nil
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+		if s == "" {
+			*n = 0
+			return nil
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return err
+	}
+	*n = num(f)
+	return nil
+}
+
+// Float возвращает значение как float64.
+func (n num) Float() float64 { return float64(n) }
+
+// Int64 возвращает значение как int64 (обрезание дробной части — поля счётчиков).
+func (n num) Int64() int64 { return int64(n) }
+
+// SubjectRow — строка справочника предметов (POST /subject/list).
+// Зерно: mpstats_subject_id (PK).
+//
+// Готча: комиссии здесь называются commision_* (опечатка API) и в примерах
+// спеки приходят строками; в /subject/items те же комиссии — commission_*
+// числами. Живой формат имени — «Категория / Предмет» (поле category из
+// примера спеки в живых ответах встречается не всегда).
+type SubjectRow struct {
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
+	Category string `json:"category"`
+
+	FirstDate           string `json:"first_date"`
+	CommisionFBO        num    `json:"commision_fbo"` // опечатка API, не переименовывать
+	CommisionFBS        num    `json:"commision_fbs"`
+	Purchase            num    `json:"purchase"`
+	PurchaseAfterReturn num    `json:"purchase_after_return"`
+
+	Items            num `json:"items"`
+	ItemsNew         num `json:"items_new"`
+	ItemsWithSells   num `json:"items_with_sells"`
+	Brands           num `json:"brands"`
+	Sellers          num `json:"sellers"`
+	Sales            num `json:"sales"`
+	SalesEstimated   num `json:"sales_estimated"`
+	Revenue          num `json:"revenue"`
+	RevenueEstimated num `json:"revenue_estimated"`
+
+	MedianPriceFinal num `json:"median_price_final"`
+	AvgPriceFinal    num `json:"avg_price_final"`
+	TurnoverInDays   num `json:"turnover_in_days"`
+	LostProfit       num `json:"lost_profit"`
+
+	// Raw — исходный JSON строки (страховка дрейфа полей).
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует строку и сохраняет её исходный JSON в Raw.
+func (r *SubjectRow) UnmarshalJSON(b []byte) error {
+	type alias SubjectRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = SubjectRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// DailyRow — один день предмета (POST /subject/by_date, groupBy=day).
+// Зерно: (subject_id, period_date); upsert идемпотентен, самолечит дыры.
+//
+// Потоки (суммировать по окну можно): Sales, Revenue, RevenueEstimated,
+// RevenueEstimatedBeforeSPP. Снапшот-на-день (НЕ суммировать): Balance,
+// BalancePrice, Items, ItemsWithSells, Brands, Sellers, AvgPrice, Comments,
+// Rating.
+type DailyRow struct {
+	SubjectID  int64
+	PeriodDate string `json:"period"` // YYYY-MM-DD
+
+	Balance      num `json:"balance"`
+	BalancePrice num `json:"balance_price"`
+	AvgPrice     num `json:"avg_price"`
+	AvgSalePrice num `json:"avg_sale_price"`
+
+	Items            num `json:"items"`
+	ItemsWithSells   num `json:"items_with_sells"`
+	Brands           num `json:"brands"`
+	BrandsWithSells  num `json:"brands_with_sells"`
+	Sellers          num `json:"sellers"`
+	SellersWithSells num `json:"sellers_with_sells"`
+
+	Sales                     num `json:"sales"`
+	Revenue                   num `json:"revenue"`
+	RevenueEstimated          num `json:"revenue_estimated"`
+	RevenueEstimatedBeforeSPP num `json:"revenue_estimated_before_spp"`
+
+	Comments num `json:"comments"` // дробное среднее (33.34), НЕ счётчик
+	Rating   num `json:"rating"`
+
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует день и сохраняет исходный JSON в Raw.
+func (r *DailyRow) UnmarshalJSON(b []byte) error {
+	type alias DailyRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = DailyRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// ItemRow — товар из топа предмета (POST /subject/items), 28д-агрегат
+// «на snapshot_date». Зерно: (subject_id, snapshot_date, nm_id).
+//
+// Идентификаторы: NmID = поле API `id` (это nmId, матчится с public.cards),
+// ItemID = поле `itemid` (imt_id — НЕ использовать для матчинга).
+type ItemRow struct {
+	SubjectID    int64
+	SnapshotDate string // YYYY-MM-DD (= d2)
+	PeriodStart  string
+	PeriodEnd    string
+
+	NmID         int64  `json:"id"`
+	ItemID       int64  `json:"itemid"`
+	Name         string `json:"name"`
+	Brand        string `json:"brand"`
+	Seller       string `json:"seller"`
+	SupplierID   int64  `json:"supplier_id"`
+	Country      string `json:"country"`
+	SkuFirstDate string `json:"sku_first_date"`
+
+	// Цены: final-семейство — витринная цена со всеми скидками MPStats;
+	// basic — базовая цена продавца (пара для нашего product_prices.discounted_price);
+	// позиция final в стеке скидок WB не подтверждена спекой (kb/45, «не проверено»).
+	FinalPrice        num `json:"final_price"`
+	FinalPriceAverage num `json:"final_price_average"`
+	FinalPriceMin     num `json:"final_price_min"`
+	FinalPriceMax     num `json:"final_price_max"`
+	FinalPriceMedian  num `json:"final_price_median"`
+	BasicSale         num `json:"basic_sale"`
+	BasicPrice        num `json:"basic_price"`
+	PromoSale         num `json:"promo_sale"`
+	ClientSale        num `json:"client_sale"`
+	ClientPrice       num `json:"client_price"`
+	StartPrice        num `json:"start_price"`
+	WalletPrice       num `json:"wallet_price"`
+
+	// Остатки: при fbs=1 balance = видимые FBO+FBS, систематически неполон по
+	// FBO-части; IsBalanceCapped=1 — оценка обрезана сверху (не точное значение).
+	Balance         num `json:"balance"`
+	IsBalanceCapped num `json:"is_balance_capped"`
+	BalanceFBS      num `json:"balance_fbs"` // семантика не задокументирована (kb/45)
+
+	DaysInStock   num `json:"days_in_stock"`
+	DaysInSite    num `json:"days_in_site"`
+	DaysWithSales num `json:"days_with_sales"`
+
+	Sales                     num `json:"sales"`
+	Revenue                   num `json:"revenue"`
+	RevenueEstimated          num `json:"revenue_estimated"`
+	RevenueEstimatedBeforeSPP num `json:"revenue_estimated_before_spp"`
+	SPPAvg                    num `json:"spp_avg"`
+	LostProfit                num `json:"lost_profit"`
+	LostProfitPercent         num `json:"lost_profit_percent"`
+
+	Comments          num `json:"comments"`
+	CommentsForPeriod num `json:"comments_for_period"`
+	Rating            num `json:"rating"`
+	CommentsValuation num `json:"commentsvaluation"`
+	TurnoverDays      num `json:"turnover_days"`
+	TurnoverOnce      num `json:"turnover_once"`
+
+	SearchVisibility    num `json:"search_visibility"`
+	SearchPositionAvg   num `json:"search_position_avg"`
+	SearchWordsCount    num `json:"search_words_count"`
+	CategoryPosition    num `json:"category_position"`
+	CategoryPositionAvg num `json:"category_position_avg"`
+
+	CommissionFBO num `json:"commission_fbo"` // здесь — правильное написание и числа
+	CommissionFBS num `json:"commission_fbs"`
+
+	IsFBS num `json:"is_fbs"`
+
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует товар и сохраняет исходный JSON в Raw.
+func (r *ItemRow) UnmarshalJSON(b []byte) error {
+	type alias ItemRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = ItemRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// SubjectMatch — результат матчинга нашего subject_name ↔ предмет MPStats.
+// Пишется всегда, включая unmatched/ambiguous (прогон не падает —
+// обрабатываем сматченные; коллизии решает subject_overrides в конфиге).
+type SubjectMatch struct {
+	CardSubjectName string
+	MpSubjectID     int64 // 0 = не сматчен
+	MpSubjectName   string
+	MatchType       string // auto | override | unmatched | ambiguous
+	Detail          string // для ambiguous — список кандидатов «id:name»
+}
+
+// SubjectBaseName возвращает последнее звено имени предмета MPStats
+// («Мужчинам / Одежда / Футболки» → «Футболки»); имя без « / » — как есть.
+func SubjectBaseName(name string) string {
+	if i := strings.LastIndex(name, " / "); i >= 0 {
+		return strings.TrimSpace(name[i+3:])
+	}
+	return strings.TrimSpace(name)
+}
+
+// MatchKey — ключ матчинга: верхний регистр + trim базового имени.
+func MatchKey(s string) string {
+	return strings.ToUpper(SubjectBaseName(s))
+}
+
+// Page — результат одной страницы /subject/list (обёртка AG-Grid).
+type Page struct {
+	Rows  []SubjectRow
+	Total int
+}
+
+// ItemPage — результат вызова /subject/items (обёртка AG-Grid).
+type ItemPage struct {
+	Rows  []ItemRow
+	Total int // всего товаров в предмете (≈9755 в примере) — для флага покрытия
+}
+
+// Source — источник данных MPStats.
+// Реализации: RESTSource (реальный API), MockSource (--mock / тесты).
+type Source interface {
+	// ListSubjectsPage выкачивает одну страницу справочника предметов.
+	// Сортировка не задаётся — обход по порядку сервера до Total.
+	ListSubjectsPage(ctx context.Context, startRow, endRow int) (Page, error)
+
+	// SubjectByDate возвращает дневные агрегаты предмета за [d1, d2].
+	SubjectByDate(ctx context.Context, subjectID int64, d1, d2 string) ([]DailyRow, error)
+
+	// SubjectItems возвращает топ-товаров предмета за [d1, d2]
+	// (sortModel revenue desc, limit ≤ 500).
+	SubjectItems(ctx context.Context, subjectID int64, d1, d2 string, limit int) (ItemPage, error)
+}
+
+// Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
+// Реализации: PgMpStatsRepo (pkg/storage/postgres), DiscardWriter (--mock).
+type Writer interface {
+	// SaveSubjects upsert-ит справочник предметов. Возвращает число строк.
+	SaveSubjects(ctx context.Context, rows []SubjectRow) (int, error)
+
+	// LoadSubjects возвращает весь справочник (id, name) для матчинга.
+	LoadSubjects(ctx context.Context) ([]SubjectRow, error)
+
+	// SubjectsFreshSince сообщает, обновлялся ли справочник после t.
+	SubjectsFreshSince(ctx context.Context, t time.Time) (bool, error)
+
+	// ListCardSubjects возвращает distinct subject_name из public.cards —
+	// наша вселенная предметов для матчинга.
+	ListCardSubjects(ctx context.Context) ([]string, error)
+
+	// SaveSubjectMatch пишет результаты матчинга (включая unmatched/ambiguous).
+	SaveSubjectMatch(ctx context.Context, rows []SubjectMatch) (int, error)
+
+	// SaveSubjectDaily upsert-ит дневные строки предмета (идемпотентно).
+	SaveSubjectDaily(ctx context.Context, rows []DailyRow) (int, error)
+
+	// SaveSubjectItems upsert-ит товары предмета (идемпотентно по PK).
+	SaveSubjectItems(ctx context.Context, rows []ItemRow) (int, error)
+}
+
+// DownloadOptions настраивает прогон Downloader.
+type DownloadOptions struct {
+	// Date — дата снапшота d2 (YYYY-MM-DD). Пусто или сегодня → вчера
+	// (данные за сегодня у MPStats не готовы, «сегодня» в d1/d2 не передаём).
+	Date string
+
+	// WindowDays — окно среза [d2−(WindowDays−1), d2] (default 28).
+	WindowDays int
+
+	// TopItems — топ товаров предмета (default 500, потолок AG-Grid).
+	TopItems int
+
+	// SubjectTTLDays — перекачка справочника, если он старше (default 7).
+	SubjectTTLDays int
+
+	// RefreshSubjects форсирует перекачку справочника независимо от TTL.
+	RefreshSubjects bool
+
+	// LimitSubjects обрезает число обрабатываемых предметов (смоук; 0 = все).
+	LimitSubjects int
+
+	// SubjectOverrides решает коллизии матчинга: наш subject_name → id MPStats.
+	SubjectOverrides map[string]int64
+
+	// DryRun пропускает запись в БД (данные скачиваются).
+	DryRun bool
+
+	// OnProgress — колбэк прогресса (nil = молча).
+	OnProgress func(msg string)
+}
+
+// DownloadResult — итог прогона.
+type DownloadResult struct {
+	SubjectsLoaded int  // строк справочника (0, если не перекачивали)
+	SubjectsFresh  bool // справочник был свеж по TTL
+	Matched        int
+	Ambiguous      int
+	Unmatched      int
+	DailyRows      int
+	ItemRows       int
+	Errors         int // ошибки предметов (прогон продолжается)
+	Duration       time.Duration
+}

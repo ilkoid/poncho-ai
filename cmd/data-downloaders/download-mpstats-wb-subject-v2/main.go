@@ -1,0 +1,168 @@
+// download-mpstats-wb-subject-v2 — рыночный бенчмарк предмета WB из внешней
+// аналитики MPStats.io (REST): справочник предметов, дневные агрегаты
+// (/subject/by_date) и топ-товары (/subject/items) за окно 28д по нашим
+// ~256 предметам (public.cards) → RAW-таблицы mpstats_* в PostgreSQL.
+//
+// V2-архитектура: логика в pkg/mpstats/, это тонкий CLI-драйвер.
+// PG-only (канон PG-first для новых загрузчиков; SQLite-ветки нет).
+//
+// Семантика (аудит kb/45): fbs=1 всегда; срез [d2−27, d2], d2=вчера;
+// доля рынка = наш гросс (public.sales) / total предмета — считайте от
+// mpstats_subject_daily.revenue, НЕ от топ-500.
+//
+// ⚠️ Mock safety: --mock использует MockSource+DiscardWriter — ноль API, ноль БД.
+//
+// Usage:
+//
+//	go run . --mock                                          # mock: нет API, нет БД
+//	go run . --dry-run --pg-database wb_data_test            # реальный API, без записи
+//	go run . --config config.yaml --limit-subjects 3         # смоук на 3 предметах
+//	go run . --config ../.configs/download-all/download-mpstats-wb-subject-v2-PG.yaml  # прод (вручную!)
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ilkoid/poncho-ai/pkg/config"
+	"github.com/ilkoid/poncho-ai/pkg/dllog"
+	"github.com/ilkoid/poncho-ai/pkg/mpstats"
+	"github.com/ilkoid/poncho-ai/pkg/storage/postgres"
+)
+
+// Config — YAML-конфигурация утилиты.
+type Config struct {
+	MpStats config.MpStatsConfig   `yaml:"mpstats"`
+	Storage config.V2StorageConfig `yaml:"storage"`
+}
+
+func main() {
+	configPath := flag.String("config", "config.yaml", "Path to config.yaml")
+	pgDatabase := flag.String("pg-database", "", "PostgreSQL database (overrides config/env)")
+	mockMode := flag.Bool("mock", false, "Mock source + discard writer (no API, no DB)")
+	dryRun := flag.Bool("dry-run", false, "Fetch data but skip DB writes")
+	date := flag.String("date", "", "Snapshot date d2 YYYY-MM-DD (default: yesterday; «сегодня» сдвигается на вчера)")
+	limitSubjects := flag.Int("limit-subjects", 0, "Process only first N matched subjects (smoke; 0 = all)")
+	refreshSubjects := flag.Bool("refresh-subjects", false, "Force subject directory refresh (ignore TTL)")
+	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	cfg.MpStats = cfg.MpStats.GetDefaults()
+	cfg.Storage = cfg.Storage.GetDefaults()
+	cfg.Storage.Backend = "postgres" // PG-only
+	if *pgDatabase != "" {
+		cfg.Storage.PgDatabase = *pgDatabase
+	}
+
+	mps := cfg.MpStats
+	dllog.PrintHeader("MPStats WB Subject Benchmark v2",
+		dllog.HeaderField{Key: "Config", Value: *configPath},
+		dllog.HeaderField{Key: "DB", Value: cfg.Storage.DisplayDB()},
+		dllog.HeaderField{Key: "Window", Value: fmt.Sprintf("%dd", mps.WindowDays)},
+		dllog.HeaderField{Key: "Top", Value: fmt.Sprintf("%d items", mps.TopItems)},
+		dllog.HeaderField{Key: "Rate", Value: fmt.Sprintf("%d/min", mps.RateLimitPerMin)},
+		dllog.HeaderField{Key: "Retry", Value: fmt.Sprintf("hint+eps %dms · attempts %d · quota-abort %dmin",
+			mps.RetryEpsilonMs, mps.RetryAttempts, mps.QuotaRetryAbortSec/60)},
+		dllog.HeaderField{Key: "Mock", Value: fmt.Sprintf("%v", *mockMode)},
+		dllog.HeaderField{Key: "DryRun", Value: fmt.Sprintf("%v", *dryRun)},
+	)
+
+	// ⚠️ Mock safety: writer создаётся только в НЕ-mock ветке.
+	var writer mpstats.Writer
+	var cleanup func()
+	var source mpstats.Source
+	if *mockMode {
+		writer = mpstats.NewDiscardWriter()
+		source = mpstats.NewMockSource()
+		cleanup = func() {}
+	} else {
+		token := os.Getenv(mps.TokenEnv)
+		if token == "" {
+			log.Fatalf("токен MPStats пуст: задай env %s (файл .env, см. AGENTS.md)", mps.TokenEnv)
+		}
+		client := mpstats.NewClient(mpstats.ClientOptions{
+			Token:      token,
+			BaseURL:    mps.BaseURL,
+			Timeout:    time.Duration(mps.TimeoutSeconds) * time.Second,
+			Attempts:   mps.RetryAttempts,
+			Epsilon:    time.Duration(mps.RetryEpsilonMs) * time.Millisecond,
+			RatePerMin: mps.RateLimitPerMin,
+			QuotaAbort: time.Duration(mps.QuotaRetryAbortSec) * time.Second,
+		})
+		source = mpstats.NewRESTSource(client)
+
+		dsn, err := cfg.Storage.GetEffectiveDSN()
+		if err != nil {
+			log.Fatalf("postgres DSN: %v", err)
+		}
+		pool, err := postgres.NewPool(ctx, dsn)
+		if err != nil {
+			log.Fatalf("postgres pool: %v", err)
+		}
+		repo := postgres.NewPgMpStatsRepo(pool.DB())
+		if err := repo.InitSchema(ctx); err != nil {
+			pool.Close()
+			log.Fatalf("postgres schema: %v", err)
+		}
+		writer = repo
+		cleanup = pool.Close
+	}
+	defer cleanup()
+
+	opts := mpstats.DownloadOptions{
+		Date:             *date,
+		WindowDays:       mps.WindowDays,
+		TopItems:         mps.TopItems,
+		SubjectTTLDays:   mps.SubjectTTLDays,
+		RefreshSubjects:  *refreshSubjects,
+		LimitSubjects:    *limitSubjects,
+		SubjectOverrides: mps.SubjectOverrides,
+		DryRun:           *dryRun,
+		OnProgress: func() func(string) {
+			var n int
+			start := time.Now()
+			return func(msg string) {
+				n++
+				dllog.Progress(n, 0, "mpstats", msg, start)
+			}
+		}(),
+	}
+
+	dl, err := mpstats.NewDownloader(source, writer, opts)
+	if err != nil {
+		log.Fatalf("downloader: %v", err)
+	}
+	result, err := dl.Run(ctx)
+
+	dllog.Done(result.Duration,
+		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d errors=%d",
+		result.SubjectsLoaded, result.SubjectsFresh, result.Matched, result.Ambiguous,
+		result.Unmatched, result.DailyRows, result.ItemRows, result.Errors)
+
+	if err != nil {
+		log.Fatalf("download: %v", err)
+	}
+	if result.Errors > 0 {
+		log.Fatalf("honest FAIL: %d errors during download", result.Errors)
+	}
+}
+
+func loadConfig(path string) (*Config, error) {
+	var cfg Config
+	if err := config.LoadYAML(path, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
