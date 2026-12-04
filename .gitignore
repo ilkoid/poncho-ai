@@ -54,6 +54,7 @@ go.work.sum
 docs/*
 !docs/wb_api_swagger/
 !docs/ozon_api_swagger/
+!docs/mpstats_api/
 reports/
 plans/
 examples/
