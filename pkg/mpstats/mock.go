@@ -17,6 +17,7 @@ type DiscardWriter struct {
 	match        int
 	daily        int
 	items        int
+	sellers      int
 	fresh        bool // SubjectsFreshSince → всегда «протух» (перекачиваем)
 }
 
@@ -41,6 +42,9 @@ func (w *DiscardWriter) DailySaved() int { w.mu.Lock(); defer w.mu.Unlock(); ret
 
 // ItemsSaved — сколько товарных строк «сохранено».
 func (w *DiscardWriter) ItemsSaved() int { w.mu.Lock(); defer w.mu.Unlock(); return w.items }
+
+// SellersSaved — сколько строк продавцов «сохранено».
+func (w *DiscardWriter) SellersSaved() int { w.mu.Lock(); defer w.mu.Unlock(); return w.sellers }
 
 func (w *DiscardWriter) SaveSubjects(_ context.Context, rows []SubjectRow) (int, error) {
 	w.mu.Lock()
@@ -84,6 +88,13 @@ func (w *DiscardWriter) SaveSubjectItems(_ context.Context, rows []ItemRow) (int
 	return len(rows), nil
 }
 
+func (w *DiscardWriter) SaveSubjectSellers(_ context.Context, rows []SellerRow) (int, error) {
+	w.mu.Lock()
+	w.sellers += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
 // MockSubjects — детерминированный справочник предметов: 3 матча к нашей
 // вселенной (Футболки — неоднозначно: мужское и женское), 1 unmatched.
 func MockSubjects() []SubjectRow {
@@ -104,13 +115,16 @@ func MockSubjects() []SubjectRow {
 // Квитирует контракт дат: d2 не «сегодня», d1 < d2 — иначе ошибка
 // (защита правила «сегодня» в d1/d2 не передаём).
 type MockSource struct {
-	FailByDateAt  int64 // id предмета, чей by_date падает (0 = никогда)
-	FailItemsAt   int64 // id предмета, чей items падает (0 = никогда)
-	QuotaAtByDate int64 // id предмета, чей by_date вернёт ErrQuotaExhausted
+	FailByDateAt   int64 // id предмета, чей by_date падает (0 = никогда)
+	FailItemsAt    int64 // id предмета, чей items падает (0 = никогда)
+	FailSellersAt  int64 // id предмета, чей sellers падает (0 = никогда)
+	QuotaAtByDate  int64 // id предмета, чей by_date вернёт ErrQuotaExhausted
+	QuotaAtSellers int64 // id предмета, чей sellers вернёт ErrQuotaExhausted
 
-	PagesServed int
-	ByDateCalls int
-	ItemsCalls  int
+	PagesServed  int
+	ByDateCalls  int
+	ItemsCalls   int
+	SellersCalls int
 }
 
 // NewMockSource создаёт источник по умолчанию.
@@ -195,4 +209,43 @@ func (m *MockSource) SubjectItems(_ context.Context, subjectID int64, d1, d2 str
 		})
 	}
 	return ItemPage{Rows: rows, Total: 9755}, nil
+}
+
+// SubjectSellers отдаёт 5 продавцов (включая «нашего» 799); проверяет
+// контракт дат.
+func (m *MockSource) SubjectSellers(_ context.Context, subjectID int64, d1, d2 string) ([]SellerRow, error) {
+	m.SellersCalls++
+	if subjectID == m.FailSellersAt {
+		return nil, fmt.Errorf("mock: sellers failure for subject %d", subjectID)
+	}
+	if subjectID == m.QuotaAtSellers {
+		return nil, fmt.Errorf("wrap: %w", ErrQuotaExhausted)
+	}
+	today := time.Now().In(timeMoscow()).Format("2006-01-02")
+	if d2 >= today || d1 >= d2 {
+		return nil, fmt.Errorf("mock: нарушение контракта дат d1=%s d2=%s (сегодня=%s)", d1, d2, today)
+	}
+	rows := make([]SellerRow, 0, 5)
+	for i := 0; i < 5; i++ {
+		id := int64(250000000 + subjectID*10 + int64(i))
+		if i == 4 {
+			id = 799 // наш продавец (supplier_id 799, kb/46) — для реализма мока
+		}
+		raw, _ := json.Marshal(map[string]any{"id": id, "position": i + 1, "revenue": 9000000 - i*1000})
+		rows = append(rows, SellerRow{
+			SubjectID:    subjectID,
+			SnapshotDate: d2,
+			PeriodStart:  d1,
+			PeriodEnd:    d2,
+			Position:     int64(i + 1),
+			SellerID:     id,
+			Name:         fmt.Sprintf("Mock seller %d", id),
+			INN:          fmt.Sprintf("7700%010d", id),
+			Items:        num(8180 - i*100),
+			Revenue:      num(9000000 - i*1000),
+			Rating:       num(4.9 - float64(i)*0.1),
+			Raw:          raw,
+		})
+	}
+	return rows, nil
 }

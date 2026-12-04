@@ -1,7 +1,8 @@
 // download-mpstats-wb-subject-v2 — рыночный бенчмарк предмета WB из внешней
 // аналитики MPStats.io (REST): справочник предметов, дневные агрегаты
-// (/subject/by_date) и топ-товары (/subject/items) за окно 28д по нашим
-// ~256 предметам (public.cards) → RAW-таблицы mpstats_* в PostgreSQL.
+// (/subject/by_date), топ-товары (/subject/items) и топ-200 продавцов
+// (/subject/sellers) за окно 28д по нашим ~256 предметам (public.cards)
+// → RAW-таблицы mpstats_* в PostgreSQL.
 //
 // V2-архитектура: логика в pkg/mpstats/, это тонкий CLI-драйвер.
 // PG-only (канон PG-first для новых загрузчиков; SQLite-ветки нет).
@@ -147,9 +148,9 @@ func main() {
 	result, err := dl.Run(ctx)
 
 	dllog.Done(result.Duration,
-		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d errors=%d",
+		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d errors=%d",
 		result.SubjectsLoaded, result.SubjectsFresh, result.Matched, result.Ambiguous,
-		result.Unmatched, result.DailyRows, result.ItemRows, result.Errors)
+		result.Unmatched, result.DailyRows, result.ItemRows, result.SellerRows, result.Errors)
 
 	if err != nil {
 		log.Fatalf("download: %v", err)

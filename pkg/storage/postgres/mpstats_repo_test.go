@@ -57,6 +57,7 @@ func mpsTestCleanup(t *testing.T, pool *Pool) {
 		{`DELETE FROM mpstats_subject_match WHERE subject_name LIKE 'TEST-MPS-%'`, nil},
 		{`DELETE FROM mpstats_subject_daily WHERE subject_id = $1`, []any{mpsTestSubjectID}},
 		{`DELETE FROM mpstats_subject_items WHERE subject_id = $1`, []any{mpsTestSubjectID}},
+		{`DELETE FROM mpstats_subject_sellers WHERE subject_id = $1`, []any{mpsTestSubjectID}},
 	} {
 		if _, err := pool.DB().Exec(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Errorf("cleanup [%s]: %v", stmt.sql, err)
@@ -312,6 +313,105 @@ func TestPgMpStatsRepo_DailyAndItemsRoundTrip(t *testing.T) {
 	}
 
 	// Идемпотентность схемы.
+	if err := repo.InitSchema(ctx); err != nil {
+		t.Errorf("InitSchema re-run: %v", err)
+	}
+}
+
+func TestPgMpStatsRepo_SellersRoundTrip(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	sellerRaw, _ := json.Marshal(map[string]any{
+		"id": 250084497, "position": 1, "revenue": 353247583,
+		"graph_sales": []int{100, 200}, "graph_revenue": []int{35324, 70648},
+	})
+	mk := func(position int64, sellerID int64, name, inn string) mpstats.SellerRow {
+		return mpstats.SellerRow{
+			SubjectID: mpsTestSubjectID, SnapshotDate: "2026-12-03",
+			PeriodStart: "2026-11-06", PeriodEnd: "2026-12-03",
+			Position: position, SellerID: sellerID, Name: name, INN: inn,
+			Items: 8180, ItemsWithSells: 2328, ItemsWithSellsPercent: 28.46,
+			Brands: 832, BrandsWithSells: 431, BrandsWithSellsPercent: 51.8,
+			Sales: 8495, SalesEstimated: 5,
+			Revenue: 353247583, RevenueEstimated: 78883, RevenueEstimatedBeforeSPP: 113002,
+			SalesPerItemsAverage: 1.04, SalesPerItemsWithSellsAverage: 3.65,
+			RevenuePerItemsAverage: 43184.3, RevenuePerItemsWithSellsAverage: 151738.65,
+			Balance: 54660, BalancePrice: 2461352850, AvgPrice: 54659.11,
+			Rating: 4.94, Comments: 664.37,
+			Raw: sellerRaw,
+		}
+	}
+	sellers := []mpstats.SellerRow{
+		mk(1, 250084497, "TEST-MPS-SLR-top1", "104278529300001"),
+		mk(2, 250114063, "TEST-MPS-SLR-dup-inn", "501004383504"), // один ИНН — два кабинета
+		mk(3, 60227, "TEST-MPS-SLR-dup-inn", "501004383504"),
+		mk(4, 799, "TEST-MPS-SLR-nash", ""), // наш продавец, inn нет данных
+	}
+	// Дубль строки — дедуп перед вставкой (последняя выигрывает).
+	sellers = append(sellers, sellers[0])
+	n, err := repo.SaveSubjectSellers(ctx, sellers)
+	if err != nil {
+		t.Fatalf("SaveSubjectSellers: %v", err)
+	}
+	if n != 4 {
+		t.Fatalf("SaveSubjectSellers (с дублем) = %d, want 4", n)
+	}
+
+	// Повторный upsert — идемпотентен (строки перезаписаны, дублей нет).
+	if _, err := repo.SaveSubjectSellers(ctx, sellers); err != nil {
+		t.Fatalf("SaveSubjectSellers re-run: %v", err)
+	}
+	var cnt int
+	if err := pool.DB().QueryRow(ctx,
+		`SELECT count(*) FROM mpstats_subject_sellers WHERE subject_id = $1`, mpsTestSubjectID).
+		Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 4 {
+		t.Fatalf("sellers после повторного upsert: %d, want 4", cnt)
+	}
+
+	// Round-trip ключевых полей: дробные NUMERIC, пустой inn, dup-inn по
+	// разным seller_id (PK держит).
+	var percent, rating, comments, rpw float64
+	var inn string
+	var position int64
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT items_with_sells_percent, rating, comments, revenue_per_items_with_sells_average, inn, position
+		FROM mpstats_subject_sellers
+		WHERE subject_id = $1 AND snapshot_date = '2026-12-03' AND seller_id = 250084497`, mpsTestSubjectID).
+		Scan(&percent, &rating, &comments, &rpw, &inn, &position); err != nil {
+		t.Fatal(err)
+	}
+	if percent != 28.46 || rating != 4.94 || comments != 664.37 || rpw != 151738.65 {
+		t.Errorf("seller round-trip: percent=%v rating=%v comments=%v rpw=%v", percent, rating, comments, rpw)
+	}
+	if inn != "104278529300001" || position != 1 {
+		t.Errorf("inn=%q position=%d", inn, position)
+	}
+	var emptyInn string
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT inn FROM mpstats_subject_sellers WHERE subject_id = $1 AND seller_id = 799`, mpsTestSubjectID).
+		Scan(&emptyInn); err != nil {
+		t.Fatal(err)
+	}
+	if emptyInn != "" {
+		t.Errorf("наш продавец: inn=%q, want пусто", emptyInn)
+	}
+	var dupInn int
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT count(*) FROM mpstats_subject_sellers
+		WHERE subject_id = $1 AND inn = '501004383504'`, mpsTestSubjectID).
+		Scan(&dupInn); err != nil {
+		t.Fatal(err)
+	}
+	if dupInn != 2 {
+		t.Errorf("dup-inn: строк %d, want 2 (два кабинета одного юрлица)", dupInn)
+	}
+
+	// Идемпотентность схемы (включая COMMENT + GRANT).
 	if err := repo.InitSchema(ctx); err != nil {
 		t.Errorf("InitSchema re-run: %v", err)
 	}

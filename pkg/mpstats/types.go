@@ -14,6 +14,9 @@
 //     avg_price/comments/rating — снапшот-на-день.
 //   - items: строки — 28д-агрегаты «на snapshot_date», окна соседних снапшотов
 //     перекрываются — потребителям sum() по snapshot_date запрещён.
+//   - sellers: топ-200 по выручке (кап ручки), все метрики строки — в пределах
+//     предмета; sum() по snapshot_date и суммирование продавца по предметам
+//     запрещены; «мы» = seller_id 799 (= supplier_id), матч по ID (kb/46).
 //   - Доля рынка = наш гросс-выкуп (public.sales) / total предмета
 //     (mpstats_subject_daily.revenue за окно), НЕ от топ-500.
 //
@@ -251,6 +254,63 @@ func (r *ItemRow) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// SellerRow — продавец из топа предмета (POST /subject/sellers), 28д-агрегат
+// «на snapshot_date». Зерно: (subject_id, snapshot_date, seller_id).
+//
+// Ручка возвращает только топ-200 по выручке (кап API, total зажат на 200,
+// пагинация игнорируется) — 1 запрос на предмет. graph_* (4 графика × 28
+// точек динамики продавца в нише) и summary (тоталы предмета, дубль by_date)
+// остаются только в Raw (аудит kb/46).
+type SellerRow struct {
+	SubjectID    int64
+	SnapshotDate string // YYYY-MM-DD (= d2)
+	PeriodStart  string
+	PeriodEnd    string
+
+	Position int64  `json:"position"` // ранг по revenue за окно среди топ-200
+	SellerID int64  `json:"id"`       // = supplier_id WB (наш — 799); матчится с public.cards
+	Name     string `json:"name"`
+	INN      string `json:"inn"` // строка; "" = нет данных; НЕ уникален (до 13 кабинетов на ИНН)
+
+	Items                  num `json:"items"` // счётчики в нише, снапшот
+	ItemsWithSells         num `json:"items_with_sells"`
+	ItemsWithSellsPercent  num `json:"items_with_sells_percent"` // дробная
+	Brands                 num `json:"brands"`                   // счётчики в нише, снапшот
+	BrandsWithSells        num `json:"brands_with_sells"`
+	BrandsWithSellsPercent num `json:"brands_with_sells_percent"` // дробная
+
+	Sales                     num `json:"sales"` // агрегаты окна 28д
+	SalesEstimated            num `json:"sales_estimated"`
+	Revenue                   num `json:"revenue"`
+	RevenueEstimated          num `json:"revenue_estimated"`
+	RevenueEstimatedBeforeSPP num `json:"revenue_estimated_before_spp"`
+
+	SalesPerItemsAverage            num `json:"sales_per_items_average"`
+	SalesPerItemsWithSellsAverage   num `json:"sales_per_items_with_sells_average"`
+	RevenuePerItemsAverage          num `json:"revenue_per_items_average"`
+	RevenuePerItemsWithSellsAverage num `json:"revenue_per_items_with_sells_average"`
+
+	Balance      num `json:"balance"`       // снапшот остатков продавца В НИШЕ (не глобальный)
+	BalancePrice num `json:"balance_price"` // снапшот, в нише
+	AvgPrice     num `json:"avg_price"`     // база (окно/снапшот) не проверена (kb/46)
+	Rating       num `json:"rating"`        // дробный 4.23–4.99; 0 = нет данных; агрегат по нише
+	Comments     num `json:"comments"`      // дробное среднее по товарам ниши, НЕ счётчик
+
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует продавца и сохраняет его исходный JSON в Raw.
+func (r *SellerRow) UnmarshalJSON(b []byte) error {
+	type alias SellerRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = SellerRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
 // SubjectMatch — результат матчинга нашего subject_name ↔ предмет MPStats.
 // Пишется всегда, включая unmatched/ambiguous (прогон не падает —
 // обрабатываем сматченные; коллизии решает subject_overrides в конфиге).
@@ -301,6 +361,10 @@ type Source interface {
 	// SubjectItems возвращает топ-товаров предмета за [d1, d2]
 	// (sortModel revenue desc, limit ≤ 500).
 	SubjectItems(ctx context.Context, subjectID int64, d1, d2 string, limit int) (ItemPage, error)
+
+	// SubjectSellers возвращает топ-200 продавцов предмета за [d1, d2]
+	// (sortModel revenue desc; кап ручки 200, пагинация игнорируется).
+	SubjectSellers(ctx context.Context, subjectID int64, d1, d2 string) ([]SellerRow, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -327,6 +391,10 @@ type Writer interface {
 
 	// SaveSubjectItems upsert-ит товары предмета (идемпотентно по PK).
 	SaveSubjectItems(ctx context.Context, rows []ItemRow) (int, error)
+
+	// SaveSubjectSellers upsert-ит топ-200 продавцов предмета (идемпотентно
+	// по PK).
+	SaveSubjectSellers(ctx context.Context, rows []SellerRow) (int, error)
 }
 
 // DownloadOptions настраивает прогон Downloader.
@@ -369,6 +437,7 @@ type DownloadResult struct {
 	Unmatched      int
 	DailyRows      int
 	ItemRows       int
+	SellerRows     int
 	Errors         int // ошибки предметов (прогон продолжается)
 	Duration       time.Duration
 }

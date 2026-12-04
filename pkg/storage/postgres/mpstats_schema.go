@@ -162,6 +162,47 @@ CREATE INDEX IF NOT EXISTS idx_mpstats_subject_items_nm
     ON mpstats_subject_items (nm_id, snapshot_date DESC);
 `
 
+const mpstatsSubjectSellersTableSQL = `
+-- Топ-200 продавцов предмета (/subject/sellers, sortModel revenue desc, окно
+-- 28д, кап ручки: total зажат на 200, пагинация игнорируется — 1 запрос).
+-- seller_id = supplier_id WB (наш — 799, АО Плэйтудэй СНГ; матч строго по ID,
+-- имя/ИНН — только отображение: dup name до 7, dup inn до 13, inn бывает '').
+CREATE TABLE IF NOT EXISTS mpstats_subject_sellers (
+    subject_id                 BIGINT NOT NULL,
+    snapshot_date              DATE   NOT NULL,
+    seller_id                  BIGINT NOT NULL,
+    position                   INTEGER,        -- ранг по revenue за окно среди ТОП-200
+    name                       TEXT,
+    inn                        TEXT,           -- '' = нет данных; НЕ уникален (до 13 кабинетов)
+    items                      BIGINT,         -- скоуп ниши, снапшот
+    items_with_sells           BIGINT,
+    items_with_sells_percent   NUMERIC(8,2),
+    brands                     BIGINT,         -- скоуп ниши, снапшот
+    brands_with_sells          BIGINT,
+    brands_with_sells_percent  NUMERIC(8,2),
+    sales                      BIGINT,         -- агрегаты окна 28д
+    sales_estimated            BIGINT,
+    revenue                    NUMERIC(20,2),
+    revenue_estimated          NUMERIC(20,2),
+    revenue_estimated_before_spp NUMERIC(20,2),
+    sales_per_items_average          NUMERIC(10,4),
+    sales_per_items_with_sells_average NUMERIC(10,4),
+    revenue_per_items_average        NUMERIC(14,2),
+    revenue_per_items_with_sells_average NUMERIC(14,2),
+    balance                    BIGINT,         -- снапшот остатков В НИШЕ
+    balance_price              NUMERIC(20,2),
+    avg_price                  NUMERIC(12,2),  -- база (окно/снапшот) не проверена (kb/46)
+    rating                     NUMERIC(4,2),   -- 0 = нет данных; агрегат по нише
+    comments                   NUMERIC(10,4),  -- дробное среднее, НЕ счётчик
+    raw                        JSONB NOT NULL, -- graph_* продавца (4×28 точек) — только здесь
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (subject_id, snapshot_date, seller_id)
+);
+
+COMMENT ON TABLE mpstats_subject_sellers IS
+    'Рейтинг продавцов предмета MPStats (RAW, /subject/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах предмета (path); sum() по snapshot_date и суммирование одного продавца по нескольким предметам ЗАПРЕЩЕНЫ (окна перекрываются, товар может считаться в нескольких нишах); ВСЕ метрики строки — скоуп ниши (balance/balance_price/items*/brands* — снапшот В НИШЕ, не глобальный: у 799 в один день 5314 vs 31436 в разных предметах; rating/comments — агрегаты по товарам ниши). position — ранг по revenue за окно среди ТОП-200 (кап ручки); отсутствие строки = вне топ-200, фактический ранг не хранится и не выдумывается. «Доля рынка продавца» = seller.revenue / mpstats_subject_daily.revenue ТОГО ЖЕ окна (сумма по period_date); делить на сумму топ-200 запрещено; контроль покрытия — sum(revenue топ-200) / daily.revenue. Численность продавцов предмета — mpstats_subject_daily.sellers. summary ручки (тоталы ниши) не хранится — дубль by_date (аудит kb/46)';
+`
+
 // initMpStatsSchema создаёт mpstats-таблицы. Каждый DDL — отдельный Exec
 // (паттерн fsa_schema.go; pgx не парсит multi-statement с выражениями).
 func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
@@ -175,9 +216,34 @@ func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"idx_mpstats_subject_daily_date", mpstatsSubjectDailyIndexSQL},
 		{"mpstats_subject_items", mpstatsSubjectItemsTableSQL},
 		{"idx_mpstats_subject_items_nm", mpstatsSubjectItemsNmIndexSQL},
+		{"mpstats_subject_sellers", mpstatsSubjectSellersTableSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
+		}
+	}
+	return grantMpStatsSellersReadonly(ctx, pool)
+}
+
+// grantMpStatsSellersReadonly выдаёт read-only доступ к рейтингу продавцов
+// (план P2: GRANT SELECT mcp_ro — таблица сразу открыта MCP-каналу). Роли —
+// те же, что для analytical (env ANALYTICAL_RO_ROLES, default mcp_ro; пустое
+// значение = гранты off; отсутствующие в pg_roles пропускаются). USAGE на
+// public уже есть у роли PUBLIC — хватает GRANT SELECT.
+func grantMpStatsSellersReadonly(ctx context.Context, pool *pgxpool.Pool) error {
+	for _, role := range analyticalRORoles() {
+		var exists bool
+		if err := pool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, role).
+			Scan(&exists); err != nil {
+			return fmt.Errorf("check role %s: %w", role, err)
+		}
+		if !exists {
+			continue
+		}
+		if _, err := pool.Exec(ctx,
+			fmt.Sprintf(`GRANT SELECT ON TABLE public.mpstats_subject_sellers TO %s`, quoteIdent(role))); err != nil {
+			return fmt.Errorf("grant mpstats_subject_sellers to %s: %w", role, err)
 		}
 	}
 	return nil

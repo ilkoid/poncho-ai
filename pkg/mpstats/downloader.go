@@ -53,7 +53,8 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 //		матчинг — наши subject_name (public.cards) ↔ предметы MPStats
 //		          (последнее звено « / », регистронезависимо; коллизии — ambiguous,
 //	          решает subject_overrides);
-//		фаза B — по каждому сматченному предмету: by_date (окно 28д) + items (топ-500).
+//		фаза B — по каждому сматченному предмету: by_date (окно 28д) + items
+//		          (топ-500) + sellers (топ-200 продавцов, кап ручки).
 //
 // Ошибки отдельных предметов не роняют прогон (Errors++, продолжаем);
 // ErrQuotaExhausted — фатален (дневная квота). DryRun скачивает, но не пишет.
@@ -164,6 +165,27 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 			}
 		}
 		res.ItemRows += len(items.Rows)
+
+		sellers, err := d.source.SubjectSellers(ctx, m.MpSubjectID, d1, d2)
+		if err != nil {
+			res.Errors++
+			if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+				break
+			}
+			d.progress("   ❌ sellers: %v", err)
+			continue
+		}
+		if !d.opts.DryRun && len(sellers) > 0 {
+			if _, err := d.writer.SaveSubjectSellers(ctx, sellers); err != nil {
+				res.Errors++
+				d.progress("   ❌ save sellers: %v", err)
+				if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+					break
+				}
+				continue
+			}
+		}
+		res.SellerRows += len(sellers)
 	}
 
 	res.Duration = time.Since(start)

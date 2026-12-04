@@ -29,10 +29,10 @@ func (r *PgMpStatsRepo) InitSchema(ctx context.Context) error {
 }
 
 const (
-	pgMpStatsSubjectsChunk = 500
-	pgMpStatsDailyChunk    = 500
-	pgMpStatsItemsChunk    = 100 // широкие строки (63 колонки с raw JSONB)
-
+	pgMpStatsSubjectsChunk         = 500
+	pgMpStatsDailyChunk            = 500
+	pgMpStatsItemsChunk            = 100 // широкие строки (63 колонки с raw JSONB)
+	pgMpStatsSellersChunk          = 500 // строка уже items (200 строк × кап ручки)
 	insertMpStatsSubjectsPrefixSQL = `INSERT INTO mpstats_subjects (
     mpstats_subject_id, name, base_name, category, first_date,
     commision_fbo, commision_fbs, purchase, purchase_after_return,
@@ -107,6 +107,44 @@ ON CONFLICT (subject_id, period_date) DO UPDATE SET
     raw                          = EXCLUDED.raw,
     updated_at                   = now()`
 	pgMpStatsDailyCols = 19
+
+	insertMpStatsSellersPrefixSQL = `INSERT INTO mpstats_subject_sellers (
+    subject_id, snapshot_date, seller_id, position, name, inn,
+    items, items_with_sells, items_with_sells_percent,
+    brands, brands_with_sells, brands_with_sells_percent,
+    sales, sales_estimated, revenue, revenue_estimated, revenue_estimated_before_spp,
+    sales_per_items_average, sales_per_items_with_sells_average,
+    revenue_per_items_average, revenue_per_items_with_sells_average,
+    balance, balance_price, avg_price, rating, comments, raw
+) VALUES `
+	insertMpStatsSellersOnConflictSQL = `
+ON CONFLICT (subject_id, snapshot_date, seller_id) DO UPDATE SET
+    position                     = EXCLUDED.position,
+    name                         = EXCLUDED.name,
+    inn                          = EXCLUDED.inn,
+    items                        = EXCLUDED.items,
+    items_with_sells             = EXCLUDED.items_with_sells,
+    items_with_sells_percent     = EXCLUDED.items_with_sells_percent,
+    brands                       = EXCLUDED.brands,
+    brands_with_sells            = EXCLUDED.brands_with_sells,
+    brands_with_sells_percent    = EXCLUDED.brands_with_sells_percent,
+    sales                        = EXCLUDED.sales,
+    sales_estimated              = EXCLUDED.sales_estimated,
+    revenue                      = EXCLUDED.revenue,
+    revenue_estimated            = EXCLUDED.revenue_estimated,
+    revenue_estimated_before_spp = EXCLUDED.revenue_estimated_before_spp,
+    sales_per_items_average      = EXCLUDED.sales_per_items_average,
+    sales_per_items_with_sells_average = EXCLUDED.sales_per_items_with_sells_average,
+    revenue_per_items_average    = EXCLUDED.revenue_per_items_average,
+    revenue_per_items_with_sells_average = EXCLUDED.revenue_per_items_with_sells_average,
+    balance                      = EXCLUDED.balance,
+    balance_price                = EXCLUDED.balance_price,
+    avg_price                    = EXCLUDED.avg_price,
+    rating                       = EXCLUDED.rating,
+    comments                     = EXCLUDED.comments,
+    raw                          = EXCLUDED.raw,
+    updated_at                   = now()`
+	pgMpStatsSellersCols = 27
 
 	insertMpStatsItemsPrefixSQL = `INSERT INTO mpstats_subject_items (
     subject_id, snapshot_date, nm_id, itemid, period_start, period_end,
@@ -383,6 +421,53 @@ func (r *PgMpStatsRepo) SaveSubjectItems(ctx context.Context, rows []mpstats.Ite
 		tag, err := r.pool.Exec(ctx, query, args...)
 		if err != nil {
 			return saved, fmt.Errorf("upsert mpstats_subject_items chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// SaveSubjectSellers upsert-ит топ-200 продавцов предмета (дедуп по
+// (subject_id, snapshot_date, seller_id); чанк 500 — строки компактнее items).
+func (r *PgMpStatsRepo) SaveSubjectSellers(ctx context.Context, rows []mpstats.SellerRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.SellerRow, len(rows))
+	for _, row := range rows {
+		if row.SellerID > 0 {
+			dedup[fmt.Sprintf("%d|%s|%d", row.SubjectID, row.SnapshotDate, row.SellerID)] = row
+		}
+	}
+	uniq := make([]mpstats.SellerRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsSellersChunk {
+		end := min(i+pgMpStatsSellersChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsSellersCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.SubjectID, row.SnapshotDate, row.SellerID, row.Position, row.Name, row.INN,
+				row.Items.Int64(), row.ItemsWithSells.Int64(), row.ItemsWithSellsPercent.Float(),
+				row.Brands.Int64(), row.BrandsWithSells.Int64(), row.BrandsWithSellsPercent.Float(),
+				row.Sales.Int64(), row.SalesEstimated.Int64(),
+				row.Revenue.Float(), row.RevenueEstimated.Float(), row.RevenueEstimatedBeforeSPP.Float(),
+				row.SalesPerItemsAverage.Float(), row.SalesPerItemsWithSellsAverage.Float(),
+				row.RevenuePerItemsAverage.Float(), row.RevenuePerItemsWithSellsAverage.Float(),
+				row.Balance.Int64(), row.BalancePrice.Float(), row.AvgPrice.Float(),
+				row.Rating.Float(), row.Comments.Float(),
+				string(row.Raw),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsSellersPrefixSQL, insertMpStatsSellersOnConflictSQL, len(chunk), pgMpStatsSellersCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_subject_sellers chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
 		}
 		saved += int(tag.RowsAffected())
 	}

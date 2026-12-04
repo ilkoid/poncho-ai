@@ -103,3 +103,38 @@ func (s *RESTSource) SubjectItems(ctx context.Context, subjectID int64, d1, d2 s
 	}
 	return ItemPage{Rows: rows, Total: env.Total}, nil
 }
+
+// SubjectSellers возвращает топ-продавцов предмета за [d1, d2]
+// (sortModel revenue desc). Ручка сама зажимает выдачу на топ-200 (total=200,
+// пагинация игнорируется — kb/46), поэтому окно AG-Grid задаём с запасом
+// (PageSizeMax) и делаем ровно один запрос. summary (тоталы предмета, дубль
+// by_date) не декодируем; graph_* продавцов остаются в Raw.
+func (s *RESTSource) SubjectSellers(ctx context.Context, subjectID int64, d1, d2 string) ([]SellerRow, error) {
+	q := url.Values{
+		"path": {strconv.FormatInt(subjectID, 10)},
+		"d1":   {d1},
+		"d2":   {d2},
+		"fbs":  {"1"},
+	}
+	body := gridBody{
+		StartRow:  0,
+		EndRow:    PageSizeMax,
+		SortModel: []sortModel{{ColID: "revenue", Sort: "desc"}},
+	}
+	var env struct {
+		StartRow int         `json:"startRow"`
+		EndRow   int         `json:"endRow"`
+		Total    int         `json:"total"`
+		Data     []SellerRow `json:"data"`
+	}
+	if err := s.client.postJSON(ctx, "/subject/sellers", q, body, &env); err != nil {
+		return nil, fmt.Errorf("subject/sellers id=%d: %w", subjectID, err)
+	}
+	for i := range env.Data {
+		env.Data[i].SubjectID = subjectID
+		env.Data[i].SnapshotDate = d2
+		env.Data[i].PeriodStart = d1
+		env.Data[i].PeriodEnd = d2
+	}
+	return env.Data, nil
+}

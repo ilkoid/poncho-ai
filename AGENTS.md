@@ -208,7 +208,7 @@ Rule: more specific document overrides more general.
 - **PG-first for new work:** new marketplace downloaders (Ozon) target PostgreSQL only — SQLite is out of scope. WB keeps dual-backend historically. New analytical/recommendation repositories live in `pkg/storage/postgres/`.
 - Before running write operations, confirm the exact DB path / `pg_database` DSN in the utility config being used.
 
-## Semantic Audit — журнал kb и субагент-аналитик (норма обновлена 03.12.2026)
+## Semantic Audit — журнал kb и субагент-ревьюер (норма обновлена 04.12.2026)
 
 Планы реализации, затрагивающие бизнес-показатели (продажи, заказы, остатки,
 возвраты, деньги), проходят семантический аудит до кода.
@@ -216,19 +216,22 @@ Rule: more specific document overrides more general.
 Конвенция (синхронная — ревьюер порождается координатором; будильник kb-wake
 НЕ используется с 03.12):
 
-1. Рабочий агент публикует вопрос: `kb_ask` → тред `project=poncho-ai,
-   topic=business-logic`, тело = план (или путь к `.zcode/plans/plan-sess_*.md`
-   + резюме), `kind=question, addressee=analyst, expectation=review`.
+1. Рабочая сессия пишет в журнал **только `kb_say`-заметки** (kind=note, без
+   обязательств; сервер `mcp__kb__*`, агентская идентичность): план на ревью —
+   say-заметкой в тред `project=poncho-ai, topic=business-logic` (тело = путь
+   к `.zcode/plans/plan-sess_*.md` + резюме). **`kb_ask` не используется
+   вообще** — ни kind=question, ни verdict, ни resolution (норма 04.12);
+   треды закрывает владелец журнала вручную.
 2. До публикации — self-check по скиллу `semantic-audit` (чек-лист SA-1..SA-10):
-   сомнительные пункты перечислить в вопросе явно.
+   сомнительные пункты перечислить в заметке явно.
 3. Ревью выполняет **субагент от координатора сессии, где задача инициирована**
    (general-purpose в роли analyst): методичка — скилл `semantic-audit`;
    заземление — MCP `pg-readonly-test`/`pg-readonly` (psql через Bash — нет) и
-   `docs/wb_api_swagger/`; живые пересчёты цифр автора, не верить на слово.
-   Находки — `kb_say` в тот же тред (kind=note, без обязательств; `kb_ask`
-   субагенту запрещён).
-4. Автор вопроса принимает вердикт (правит план / уточняет вопросом) и
-   закрывает тред `resolution`.
+   `docs/wb_api_swagger/` (для MPStats — `docs/mpstats_api/`); живые пересчёты
+   цифр автора, не верить на слово. Находки субагент тоже пишет `kb_say`
+   (kind=note) в тот же тред; итог — текстом координатору.
+4. Автор принимает находки (правит план / уточняет) и фиксирует итог
+   say-заметкой в тот же тред.
 5. Отдельная сессия-аналитик (токен `kb-analyst`, workspace-конфиг
    `.zcode/config.json`) сохраняется, но вручную её будить больше не нужно;
    пишет она в журнал только через инструменты `kb-analyst` (идентичность =
