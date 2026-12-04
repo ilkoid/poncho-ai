@@ -17,6 +17,11 @@
 //   - sellers: топ-200 по выручке (кап ручки), все метрики строки — в пределах
 //     предмета; sum() по snapshot_date и суммирование продавца по предметам
 //     запрещены; «мы» = seller_id 799 (= supplier_id), матч по ID (kb/46).
+//   - keywords: топ поисковых запросов ниши (кап ручки 5000, порядок не
+//     частотный — локальная сортировка по count); все метрики — снапшот на
+//     d2, окно d1 влияет только на items_count; count и wb_count — разные
+//     шкалы (внутренний индекс MPStats vs «частотность на WB»), conversion —
+//     самостоятельная метрика; sum() по snapshot_date запрещён (kb/47).
 //   - Доля рынка = наш гросс-выкуп (public.sales) / total предмета
 //     (mpstats_subject_daily.revenue за окно), НЕ от топ-500.
 //
@@ -34,6 +39,10 @@ import (
 
 // PageSizeMax — потолок окна AG-Grid (startRow..endRow) за один вызов.
 const PageSizeMax = 500
+
+// KeywordsCap — потолок ручки /subject/keywords: ровно 5000 queries
+// независимо от body/пагинации (пробы 04.12; план/аудит kb/47).
+const KeywordsCap = 5000
 
 // num — число, которое MPStats шлёт то числом, то строкой ('17.00' в примерах
 // спеки /subject/list против живых чисел). Все числовые поля API декодируются
@@ -311,6 +320,61 @@ func (r *SellerRow) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// KeywordRow — поисковый запрос предмета (POST /subject/keywords), снапшот
+// «на snapshot_date». Зерно: (subject_id, snapshot_date, keyword).
+//
+// Ручка отдаёт плоский queries[] (кап 5000, порядок НЕ частотный — блоки
+// кластеров повторяются; дублей/пустых word нет); words[] — производная
+// морфологическая кластеризация (~75% объёма ответа) — не декодируем и не
+// храним. Все метрики, кроме items_count, — внутреннее окно MPStats на d2:
+// d1 на них не влияет (пробы 04.12, аудит kb/47).
+type KeywordRow struct {
+	SubjectID    int64
+	SnapshotDate string // YYYY-MM-DD (= d2)
+	PeriodStart  string
+	PeriodEnd    string
+
+	Word         string `json:"word"`          // поисковая фраза (PK-часть)
+	QueryCluster string `json:"query_cluster"` // группировка MPStats, не наша
+
+	// Две частотности РАЗНЫХ шкал (окончательный смысл не документирован,
+	// kb/47): count — внутренний индекс MPStats (по нему ранжируем топ);
+	// wb_count — «частотность на WB» (mcp-tools.md:78). wb_count > count у
+	// ~84% строк, нули независимы — напрямую не сопоставлять.
+	Count   num `json:"count"`
+	WBCount num `json:"wb_count"`
+
+	// Единственное поле окна вызова: от d1 зависит только оно (товары,
+	// показывавшиеся по запросу за окно вызова: 1965@28д vs 765@7д).
+	ItemsCount num `json:"items_count"`
+
+	// Воронка запроса (монотонна opencard ≥ addtocard ≥ itemwithorder).
+	// conversion — самостоятельная метрика 0..100: round(itemwithorder/
+	// addtocard×100) лишь приближение — сохранённое значение канонично.
+	// subjectwithorder неаддитивен (в words[] агрегируется MAX'ом) — sum()
+	// по строкам бессмыслен.
+	Opencard         num `json:"opencard"`
+	Addtocard        num `json:"addtocard"`
+	Opentocart       num `json:"opentocart"`
+	Itemwithorder    num `json:"itemwithorder"`
+	Conversion       num `json:"conversion"`
+	Subjectwithorder num `json:"subjectwithorder"`
+
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует запрос и сохраняет его исходный JSON в Raw.
+func (r *KeywordRow) UnmarshalJSON(b []byte) error {
+	type alias KeywordRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = KeywordRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
 // SubjectMatch — результат матчинга нашего subject_name ↔ предмет MPStats.
 // Пишется всегда, включая unmatched/ambiguous (прогон не падает —
 // обрабатываем сматченные; коллизии решает subject_overrides в конфиге).
@@ -365,6 +429,10 @@ type Source interface {
 	// SubjectSellers возвращает топ-200 продавцов предмета за [d1, d2]
 	// (sortModel revenue desc; кап ручки 200, пагинация игнорируется).
 	SubjectSellers(ctx context.Context, subjectID int64, d1, d2 string) ([]SellerRow, error)
+
+	// SubjectKeywords возвращает поисковые запросы предмета за [d1, d2]
+	// (кап ручки KeywordsCap, порядок не частотный; words-блок не декодируется).
+	SubjectKeywords(ctx context.Context, subjectID int64, d1, d2 string) ([]KeywordRow, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -395,6 +463,9 @@ type Writer interface {
 	// SaveSubjectSellers upsert-ит топ-200 продавцов предмета (идемпотентно
 	// по PK).
 	SaveSubjectSellers(ctx context.Context, rows []SellerRow) (int, error)
+
+	// SaveSubjectKeywords upsert-ит топ-фразы предмета (идемпотентно по PK).
+	SaveSubjectKeywords(ctx context.Context, rows []KeywordRow) (int, error)
 }
 
 // DownloadOptions настраивает прогон Downloader.
@@ -408,6 +479,11 @@ type DownloadOptions struct {
 
 	// TopItems — топ товаров предмета (default 500, потолок AG-Grid).
 	TopItems int
+
+	// TopKeywords — сколько топ-фраз предмета сохранять после сортировки
+	// по count desc (default 1000; потолок KeywordsCap=5000 — кап ручки;
+	// топ-1000 ≈ 87–89% Σcount ниши, kb/47).
+	TopKeywords int
 
 	// SubjectTTLDays — перекачка справочника, если он старше (default 7).
 	SubjectTTLDays int
@@ -438,6 +514,7 @@ type DownloadResult struct {
 	DailyRows      int
 	ItemRows       int
 	SellerRows     int
+	KeywordRows    int
 	Errors         int // ошибки предметов (прогон продолжается)
 	Duration       time.Duration
 }

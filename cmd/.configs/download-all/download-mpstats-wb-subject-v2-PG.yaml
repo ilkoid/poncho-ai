@@ -9,10 +9,11 @@ mpstats:
   # Ретраи «подсказка + ε» — канон rate-limit-retry-scheme (паритет с WB-утилитами)
   retry_attempts: 10
   retry_epsilon_ms: 110
-  rate_limit_per_min: 30          # 256×2+15 ≈ 530 запросов/день из 10 000 wb_external
+  rate_limit_per_min: 30          # 255×4+15 ≈ 1035 запросов/день из 10 000 wb_external (P3 +keywords)
   quota_retry_abort_sec: 1800     # Retry-After > 30 мин → дневная квота, честный exit 1
   window_days: 28                 # [d2−27, d2], сопоставимо с MA-28 (аудит kb/45)
   top_items: 500                  # потолок окна AG-Grid
+  top_keywords: 1000              # топ фраз предмета по count (потолок 5000 = кап ручки; kb/47)
   subject_ttl_days: 7             # справочник раз в неделю
   subject_overrides: {}           # наш subject_name → id MPStats (решение ambiguous)
 

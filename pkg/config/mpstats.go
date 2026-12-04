@@ -22,6 +22,7 @@ package config
 //	  quota_retry_abort_sec: 1800 # Retry-After выше — квота исчерпана, честный exit 1
 //	  window_days: 28           # окно среза = [d2−27, d2], сопоставимо с MA-28
 //	  top_items: 500            # топ товаров предмета (потолок окна AG-Grid)
+//	  top_keywords: 1000        # топ фраз предмета по count (потолок 5000 = кап ручки)
 //	  subject_ttl_days: 7       # справочник предметов перекачивать раз в неделю
 //	  subject_overrides:        # наш subject_name → id предмета MPStats (решение коллизий)
 //	    "Футболки": 247
@@ -53,6 +54,13 @@ type MpStatsConfig struct {
 
 	// TopItems — сколько топ-товаров предмета выгружать (потолок 500).
 	TopItems int `yaml:"top_items"`
+
+	// TopKeywords — сколько топ-фраз предмета сохранять по count desc.
+	// Ручка /subject/keywords отдаёт кап 5000 запросов (порядок не частотный —
+	// топ выбирается локально после скачивания); топ-1000 ≈ 87–89% Σcount
+	// ниши (пробы/аудит kb/47). Default 1000; потолок 5000 (кап ручки, НЕ
+	// PageSizeMax — это другое ограничение).
+	TopKeywords int `yaml:"top_keywords"`
 
 	// SubjectTTLDays — частота перекачки справочника предметов.
 	SubjectTTLDays int `yaml:"subject_ttl_days"`
@@ -91,6 +99,13 @@ func (c MpStatsConfig) GetDefaults() MpStatsConfig {
 	}
 	if r.TopItems <= 0 || r.TopItems > 500 {
 		r.TopItems = 500
+	}
+	if r.TopKeywords <= 0 {
+		r.TopKeywords = 1000
+	}
+	// Потолок 5000 — кап ручки /subject/keywords (не PageSizeMax=500!).
+	if r.TopKeywords > 5000 {
+		r.TopKeywords = 5000
 	}
 	if r.SubjectTTLDays <= 0 {
 		r.SubjectTTLDays = 7

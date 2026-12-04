@@ -18,6 +18,7 @@ type DiscardWriter struct {
 	daily        int
 	items        int
 	sellers      int
+	keywords     int
 	fresh        bool // SubjectsFreshSince → всегда «протух» (перекачиваем)
 }
 
@@ -45,6 +46,9 @@ func (w *DiscardWriter) ItemsSaved() int { w.mu.Lock(); defer w.mu.Unlock(); ret
 
 // SellersSaved — сколько строк продавцов «сохранено».
 func (w *DiscardWriter) SellersSaved() int { w.mu.Lock(); defer w.mu.Unlock(); return w.sellers }
+
+// KeywordsSaved — сколько строк поисковых фраз «сохранено».
+func (w *DiscardWriter) KeywordsSaved() int { w.mu.Lock(); defer w.mu.Unlock(); return w.keywords }
 
 func (w *DiscardWriter) SaveSubjects(_ context.Context, rows []SubjectRow) (int, error) {
 	w.mu.Lock()
@@ -95,6 +99,13 @@ func (w *DiscardWriter) SaveSubjectSellers(_ context.Context, rows []SellerRow) 
 	return len(rows), nil
 }
 
+func (w *DiscardWriter) SaveSubjectKeywords(_ context.Context, rows []KeywordRow) (int, error) {
+	w.mu.Lock()
+	w.keywords += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
 // MockSubjects — детерминированный справочник предметов: 3 матча к нашей
 // вселенной (Футболки — неоднозначно: мужское и женское), 1 unmatched.
 func MockSubjects() []SubjectRow {
@@ -115,16 +126,19 @@ func MockSubjects() []SubjectRow {
 // Квитирует контракт дат: d2 не «сегодня», d1 < d2 — иначе ошибка
 // (защита правила «сегодня» в d1/d2 не передаём).
 type MockSource struct {
-	FailByDateAt   int64 // id предмета, чей by_date падает (0 = никогда)
-	FailItemsAt    int64 // id предмета, чей items падает (0 = никогда)
-	FailSellersAt  int64 // id предмета, чей sellers падает (0 = никогда)
-	QuotaAtByDate  int64 // id предмета, чей by_date вернёт ErrQuotaExhausted
-	QuotaAtSellers int64 // id предмета, чей sellers вернёт ErrQuotaExhausted
+	FailByDateAt    int64 // id предмета, чей by_date падает (0 = никогда)
+	FailItemsAt     int64 // id предмета, чей items падает (0 = никогда)
+	FailSellersAt   int64 // id предмета, чей sellers падает (0 = никогда)
+	FailKeywordsAt  int64 // id предмета, чей keywords падает (0 = никогда)
+	QuotaAtByDate   int64 // id предмета, чей by_date вернёт ErrQuotaExhausted
+	QuotaAtSellers  int64 // id предмета, чей sellers вернёт ErrQuotaExhausted
+	QuotaAtKeywords int64 // id предмета, чей keywords вернёт ErrQuotaExhausted
 
-	PagesServed  int
-	ByDateCalls  int
-	ItemsCalls   int
-	SellersCalls int
+	PagesServed   int
+	ByDateCalls   int
+	ItemsCalls    int
+	SellersCalls  int
+	KeywordsCalls int
 }
 
 // NewMockSource создаёт источник по умолчанию.
@@ -245,6 +259,51 @@ func (m *MockSource) SubjectSellers(_ context.Context, subjectID int64, d1, d2 s
 			Revenue:      num(9000000 - i*1000),
 			Rating:       num(4.9 - float64(i)*0.1),
 			Raw:          raw,
+		})
+	}
+	return rows, nil
+}
+
+// SubjectKeywords отдаёт 30 фраз с УБЫВАЮЩИМ count (1000-i) — так срез
+// TopKeywords в Downloader проверяется содержательно (топ-10 = первые 10
+// по count). Порядок намеренно «не частотный» не эмулируем: ручка и так не
+// гарантирует порядок, сортировка — задача Downloader. Проверяет контракт
+// дат.
+func (m *MockSource) SubjectKeywords(_ context.Context, subjectID int64, d1, d2 string) ([]KeywordRow, error) {
+	m.KeywordsCalls++
+	if subjectID == m.FailKeywordsAt {
+		return nil, fmt.Errorf("mock: keywords failure for subject %d", subjectID)
+	}
+	if subjectID == m.QuotaAtKeywords {
+		return nil, fmt.Errorf("wrap: %w", ErrQuotaExhausted)
+	}
+	today := time.Now().In(timeMoscow()).Format("2006-01-02")
+	if d2 >= today || d1 >= d2 {
+		return nil, fmt.Errorf("mock: нарушение контракта дат d1=%s d2=%s (сегодня=%s)", d1, d2, today)
+	}
+	rows := make([]KeywordRow, 0, 30)
+	for i := 0; i < 30; i++ {
+		raw, _ := json.Marshal(map[string]any{
+			"word": fmt.Sprintf("mock keyword %d", i), "count": 1000 - i,
+			"query_cluster": "mock cluster", "conversion": 21,
+		})
+		rows = append(rows, KeywordRow{
+			SubjectID:        subjectID,
+			SnapshotDate:     d2,
+			PeriodStart:      d1,
+			PeriodEnd:        d2,
+			Word:             fmt.Sprintf("mock keyword %d", i),
+			QueryCluster:     "mock cluster",
+			Count:            num(1000 - i),
+			WBCount:          num(5000 - i*10),
+			ItemsCount:       num(76),
+			Opencard:         num(22649 - i),
+			Addtocard:        num(1658 - i),
+			Opentocart:       num(7),
+			Itemwithorder:    num(343 - i),
+			Conversion:       num(21),
+			Subjectwithorder: num(17),
+			Raw:              raw,
 		})
 	}
 	return rows, nil

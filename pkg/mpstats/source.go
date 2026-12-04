@@ -138,3 +138,34 @@ func (s *RESTSource) SubjectSellers(ctx context.Context, subjectID int64, d1, d2
 	}
 	return env.Data, nil
 }
+
+// SubjectKeywords возвращает поисковые запросы предмета за [d1, d2]
+// (POST /subject/keywords). Ответ — сырой список queries[] БЕЗ AG-Grid
+// конверта; body, пагинация и sortModel ручкой игнорируются (пробы 04.12:
+// три вариации body дали побайтно идентичные ответы), поэтому тело — nil.
+// Кап ручки — ровно KeywordsCap=5000 queries (total не возвращается),
+// порядок выдачи НЕ частотный — блоки кластеров повторяются; топ по count
+// выбирает Downloader локально. d1 влияет только на items_count, остальные
+// метрики — внутреннее окно MPStats на d2 (kb/47). words[] (производная
+// морфологическая кластеризация, ~75% объёма ответа) не декодируем.
+func (s *RESTSource) SubjectKeywords(ctx context.Context, subjectID int64, d1, d2 string) ([]KeywordRow, error) {
+	q := url.Values{
+		"path": {strconv.FormatInt(subjectID, 10)},
+		"d1":   {d1},
+		"d2":   {d2},
+		"fbs":  {"1"},
+	}
+	var resp struct {
+		Queries []KeywordRow `json:"queries"`
+	}
+	if err := s.client.postJSON(ctx, "/subject/keywords", q, nil, &resp); err != nil {
+		return nil, fmt.Errorf("subject/keywords id=%d: %w", subjectID, err)
+	}
+	for i := range resp.Queries {
+		resp.Queries[i].SubjectID = subjectID
+		resp.Queries[i].SnapshotDate = d2
+		resp.Queries[i].PeriodStart = d1
+		resp.Queries[i].PeriodEnd = d2
+	}
+	return resp.Queries, nil
+}

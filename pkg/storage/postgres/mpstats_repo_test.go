@@ -58,6 +58,7 @@ func mpsTestCleanup(t *testing.T, pool *Pool) {
 		{`DELETE FROM mpstats_subject_daily WHERE subject_id = $1`, []any{mpsTestSubjectID}},
 		{`DELETE FROM mpstats_subject_items WHERE subject_id = $1`, []any{mpsTestSubjectID}},
 		{`DELETE FROM mpstats_subject_sellers WHERE subject_id = $1`, []any{mpsTestSubjectID}},
+		{`DELETE FROM mpstats_subject_keywords WHERE subject_id = $1`, []any{mpsTestSubjectID}},
 	} {
 		if _, err := pool.DB().Exec(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Errorf("cleanup [%s]: %v", stmt.sql, err)
@@ -412,6 +413,112 @@ func TestPgMpStatsRepo_SellersRoundTrip(t *testing.T) {
 	}
 
 	// Идемпотентность схемы (включая COMMENT + GRANT).
+	if err := repo.InitSchema(ctx); err != nil {
+		t.Errorf("InitSchema re-run: %v", err)
+	}
+}
+
+func TestPgMpStatsRepo_KeywordsRoundTrip(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	// Живые значения пробы /subject/keywords (kb/47), word — тестовые.
+	// Числа — untyped-константы (поле num не принимает переменные извне пакета).
+	kwRaw := func(word string) []byte {
+		raw, _ := json.Marshal(map[string]any{"word": word, "query_cluster": "кольцо"})
+		return raw
+	}
+	keywords := []mpstats.KeywordRow{
+		{
+			SubjectID: mpsTestSubjectID, SnapshotDate: "2026-12-03",
+			PeriodStart: "2026-11-06", PeriodEnd: "2026-12-03",
+			Word: "TEST-MPS-KW-koltso", QueryCluster: "кольцо",
+			Count: 72712, WBCount: 185086, ItemsCount: 76,
+			Opencard: 315145, Addtocard: 21043, Opentocart: 57, Itemwithorder: 3246,
+			Conversion: 15, Subjectwithorder: 201,
+			Raw: kwRaw("TEST-MPS-KW-koltso"),
+		},
+		{
+			SubjectID: mpsTestSubjectID, SnapshotDate: "2026-12-03",
+			PeriodStart: "2026-11-06", PeriodEnd: "2026-12-03",
+			Word: "TEST-MPS-KW-biju", QueryCluster: "кольцо",
+			Count: 4096, WBCount: 22019, ItemsCount: 74,
+			Opencard: 4073, Addtocard: 512, Opentocart: 9, Itemwithorder: 108,
+			Conversion: 21, Subjectwithorder: 62,
+			Raw: kwRaw("TEST-MPS-KW-biju"),
+		},
+		{
+			// count=0 при живой wb_count — легально (нули независимы, kb/47).
+			SubjectID: mpsTestSubjectID, SnapshotDate: "2026-12-03",
+			PeriodStart: "2026-11-06", PeriodEnd: "2026-12-03",
+			Word: "TEST-MPS-KW-empty", QueryCluster: "кольцо",
+			Count: 0, WBCount: 245, ItemsCount: 12,
+			Opencard: 890, Addtocard: 100, Opentocart: 0, Itemwithorder: 4,
+			Conversion: 4, Subjectwithorder: 3,
+			Raw: kwRaw("TEST-MPS-KW-empty"),
+		},
+	}
+	// Дубль строки и пустой word — дедуп/пропуск перед вставкой.
+	empty := mpstats.KeywordRow{
+		SubjectID: mpsTestSubjectID, SnapshotDate: "2026-12-03",
+		Word: "", QueryCluster: "кольцо",
+		Count: 1, WBCount: 1, Conversion: 1,
+		Raw: kwRaw(""),
+	}
+	keywords = append(keywords, keywords[0], empty)
+	n, err := repo.SaveSubjectKeywords(ctx, keywords)
+	if err != nil {
+		t.Fatalf("SaveSubjectKeywords: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("SaveSubjectKeywords (с дублем и пустым word) = %d, want 3", n)
+	}
+
+	// Повторный upsert тех же строк — идемпотентен (строки перезаписаны, дублей нет).
+	if _, err := repo.SaveSubjectKeywords(ctx, keywords); err != nil {
+		t.Fatalf("SaveSubjectKeywords re-run: %v", err)
+	}
+	var cnt int
+	if err := pool.DB().QueryRow(ctx,
+		`SELECT count(*) FROM mpstats_subject_keywords WHERE subject_id = $1`, mpsTestSubjectID).
+		Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 3 {
+		t.Fatalf("keywords после повторного upsert: %d, want 3", cnt)
+	}
+
+	// Round-trip чисел: счётчики BIGINT + conversion INTEGER + текстовые поля.
+	var count, wbCount int64
+	var conversion int
+	var cluster, rawJSON string
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT count, wb_count, conversion, query_cluster, raw::text
+		FROM mpstats_subject_keywords
+		WHERE subject_id = $1 AND snapshot_date = '2026-12-03' AND keyword = 'TEST-MPS-KW-koltso'`,
+		mpsTestSubjectID).Scan(&count, &wbCount, &conversion, &cluster, &rawJSON); err != nil {
+		t.Fatal(err)
+	}
+	if count != 72712 || wbCount != 185086 || conversion != 15 {
+		t.Errorf("keyword round-trip: count=%d wb_count=%d conversion=%d", count, wbCount, conversion)
+	}
+	if cluster != "кольцо" || rawJSON == "" {
+		t.Errorf("cluster=%q rawJSON пуст=%v", cluster, rawJSON == "")
+	}
+
+	// Изоляция тестовых строк: только наш subject_id и префикс TEST-MPS-KW-.
+	var perDate int
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT count(*) FROM mpstats_subject_keywords WHERE keyword LIKE 'TEST-MPS-KW-%'`).
+		Scan(&perDate); err != nil {
+		t.Fatal(err)
+	}
+	if perDate != 3 {
+		t.Errorf("TEST-MPS-KW-* строк: %d, want 3", perDate)
+	}
+
+	// Идемпотентность схемы (включая COMMENT + индекс + GRANT).
 	if err := repo.InitSchema(ctx); err != nil {
 		t.Errorf("InitSchema re-run: %v", err)
 	}

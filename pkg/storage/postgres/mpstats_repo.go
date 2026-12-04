@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -145,6 +146,31 @@ ON CONFLICT (subject_id, snapshot_date, seller_id) DO UPDATE SET
     raw                          = EXCLUDED.raw,
     updated_at                   = now()`
 	pgMpStatsSellersCols = 27
+
+	insertMpStatsKeywordsPrefixSQL = `INSERT INTO mpstats_subject_keywords (
+    subject_id, snapshot_date, keyword, query_cluster,
+    count, wb_count, items_count,
+    opencard, addtocard, opentocart, itemwithorder, conversion, subjectwithorder,
+    period_start, period_end, raw
+) VALUES `
+	insertMpStatsKeywordsOnConflictSQL = `
+ON CONFLICT (subject_id, snapshot_date, keyword) DO UPDATE SET
+    query_cluster     = EXCLUDED.query_cluster,
+    count             = EXCLUDED.count,
+    wb_count          = EXCLUDED.wb_count,
+    items_count       = EXCLUDED.items_count,
+    opencard          = EXCLUDED.opencard,
+    addtocard         = EXCLUDED.addtocard,
+    opentocart        = EXCLUDED.opentocart,
+    itemwithorder     = EXCLUDED.itemwithorder,
+    conversion        = EXCLUDED.conversion,
+    subjectwithorder  = EXCLUDED.subjectwithorder,
+    period_start      = EXCLUDED.period_start,
+    period_end        = EXCLUDED.period_end,
+    raw               = EXCLUDED.raw,
+    updated_at        = now()`
+	pgMpStatsKeywordsCols  = 16
+	pgMpStatsKeywordsChunk = 500 // строки компактные (~256 Б raw), 16 колонок
 
 	insertMpStatsItemsPrefixSQL = `INSERT INTO mpstats_subject_items (
     subject_id, snapshot_date, nm_id, itemid, period_start, period_end,
@@ -468,6 +494,50 @@ func (r *PgMpStatsRepo) SaveSubjectSellers(ctx context.Context, rows []mpstats.S
 		tag, err := r.pool.Exec(ctx, query, args...)
 		if err != nil {
 			return saved, fmt.Errorf("upsert mpstats_subject_sellers chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// SaveSubjectKeywords upsert-ит топ-фразы предмета (дедуп по
+// (subject_id, snapshot_date, keyword), пустые word пропускаем; чанк 500).
+// Числовые поля — счётчики (num.Int64), conversion — целое 0..100.
+func (r *PgMpStatsRepo) SaveSubjectKeywords(ctx context.Context, rows []mpstats.KeywordRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.KeywordRow, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.Word) != "" {
+			dedup[fmt.Sprintf("%d|%s|%s", row.SubjectID, row.SnapshotDate, row.Word)] = row
+		}
+	}
+	uniq := make([]mpstats.KeywordRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsKeywordsChunk {
+		end := min(i+pgMpStatsKeywordsChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsKeywordsCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.SubjectID, row.SnapshotDate, row.Word, row.QueryCluster,
+				row.Count.Int64(), row.WBCount.Int64(), row.ItemsCount.Int64(),
+				row.Opencard.Int64(), row.Addtocard.Int64(), row.Opentocart.Int64(),
+				row.Itemwithorder.Int64(), row.Conversion.Int64(), row.Subjectwithorder.Int64(),
+				row.PeriodStart, row.PeriodEnd,
+				string(row.Raw),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsKeywordsPrefixSQL, insertMpStatsKeywordsOnConflictSQL, len(chunk), pgMpStatsKeywordsCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_subject_keywords chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
 		}
 		saved += int(tag.RowsAffected())
 	}

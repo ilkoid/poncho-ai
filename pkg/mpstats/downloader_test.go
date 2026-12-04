@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -180,11 +181,11 @@ func TestDownloaderDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.SubjectsSaved() != 0 || w.DailySaved() != 0 || w.ItemsSaved() != 0 || w.SellersSaved() != 0 || w.MatchSaved() != 0 {
+	if w.SubjectsSaved() != 0 || w.DailySaved() != 0 || w.ItemsSaved() != 0 || w.SellersSaved() != 0 || w.MatchSaved() != 0 || w.KeywordsSaved() != 0 {
 		t.Error("dry-run не должен писать")
 	}
-	if res.DailyRows != 14 || res.ItemRows != 24 || res.SellerRows != 10 {
-		t.Errorf("dry-run должен скачивать: daily=%d items=%d sellers=%d", res.DailyRows, res.ItemRows, res.SellerRows)
+	if res.DailyRows != 14 || res.ItemRows != 24 || res.SellerRows != 10 || res.KeywordRows != 60 {
+		t.Errorf("dry-run должен скачивать: daily=%d items=%d sellers=%d keywords=%d", res.DailyRows, res.ItemRows, res.SellerRows, res.KeywordRows)
 	}
 }
 
@@ -257,6 +258,100 @@ func TestDownloaderQuotaFatal(t *testing.T) {
 	}
 	if res.DailyRows != 0 {
 		t.Errorf("после квоты предметы не обрабатываются, daily=%d", res.DailyRows)
+	}
+}
+
+func TestDownloaderKeywordsHappyPath(t *testing.T) {
+	// Один предмет (LimitSubjects=1): mock отдаёт 30 фраз, TopKeywords по
+	// умолчанию 1000 > 30 → срез не режет, все 30 сохраняются.
+	res, err := runMock(t, DownloadOptions{LimitSubjects: 1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.KeywordRows != 30 {
+		t.Errorf("keyword rows = %d, want 30", res.KeywordRows)
+	}
+}
+
+// kwCapture — обёртка DiscardWriter, запоминающая строки keywords
+// (для проверки среза TopKeywords: какие именно фразы дошли до Writer).
+type kwCapture struct {
+	*DiscardWriter
+	saved []KeywordRow
+}
+
+func (w *kwCapture) SaveSubjectKeywords(_ context.Context, rows []KeywordRow) (int, error) {
+	w.saved = append(w.saved, rows...)
+	return len(rows), nil
+}
+
+func TestDownloaderKeywordsTopSlice(t *testing.T) {
+	// TopKeywords=10 при 30 фразах мока: сохраняются РОВНО первые 10 по
+	// count desc (у мока count убывающий 1000-i → это word «mock keyword 0..9»).
+	w := &kwCapture{DiscardWriter: NewDiscardWriter()}
+	dl, err := NewDownloader(NewMockSource(), w, DownloadOptions{TopKeywords: 10, LimitSubjects: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.KeywordRows != 10 {
+		t.Fatalf("keyword rows = %d, want 10", res.KeywordRows)
+	}
+	if len(w.saved) != 10 {
+		t.Fatalf("writer получил %d строк, want 10", len(w.saved))
+	}
+	for i, row := range w.saved {
+		if want := num(1000 - i); row.Count != want {
+			t.Errorf("строка %d: count = %v, want %v (сортировка по count desc)", i, row.Count, want)
+		}
+		if want := fmt.Sprintf("mock keyword %d", i); row.Word != want {
+			t.Errorf("строка %d: word = %q, want %q", i, row.Word, want)
+		}
+	}
+}
+
+func TestDownloaderKeywordsErrorContinues(t *testing.T) {
+	// Костюмы (201) падают ТОЛЬКО на keywords: daily/items/sellers записаны,
+	// Брюки обрабатываются полностью — независимая Errors-политика четвёртого
+	// вызова.
+	src := &MockSource{FailKeywordsAt: 201}
+	res, err := runMock(t, DownloadOptions{}, src)
+	if err != nil {
+		t.Fatalf("ошибка keywords не должна ронять прогон: %v", err)
+	}
+	if res.Errors != 1 {
+		t.Errorf("errors = %d, want 1", res.Errors)
+	}
+	if res.DailyRows != 14 || res.ItemRows != 24 || res.SellerRows != 10 {
+		t.Errorf("daily/items/sellers должны быть полными: daily=%d items=%d sellers=%d",
+			res.DailyRows, res.ItemRows, res.SellerRows)
+	}
+	if res.KeywordRows != 30 {
+		t.Errorf("keywords = %d, want 30 (только Брюки)", res.KeywordRows)
+	}
+	if src.KeywordsCalls != 2 {
+		t.Errorf("KeywordsCalls = %d, want 2", src.KeywordsCalls)
+	}
+}
+
+func TestDownloaderKeywordsQuotaFatal(t *testing.T) {
+	// Квота на keywords первого предмета (Брюки 301 — первый по сортировке):
+	// daily/items/sellers первого предмета записаны, keywords — нет; прогон
+	// останавливается (квота фатальна, как в by_date/items/sellers).
+	src := &MockSource{QuotaAtKeywords: 301}
+	res, err := runMock(t, DownloadOptions{}, src)
+	if err == nil || !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("квота на keywords должна быть фатальной, got err=%v", err)
+	}
+	if res.KeywordRows != 0 {
+		t.Errorf("после квоты keywords не записываются, keywords=%d", res.KeywordRows)
+	}
+	if res.DailyRows != 7 || res.ItemRows != 12 || res.SellerRows != 5 {
+		t.Errorf("первый предмет до квоты: daily=%d items=%d sellers=%d, want 7/12/5",
+			res.DailyRows, res.ItemRows, res.SellerRows)
 	}
 }
 

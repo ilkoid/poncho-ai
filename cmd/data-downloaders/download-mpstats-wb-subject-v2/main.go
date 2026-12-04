@@ -1,7 +1,8 @@
 // download-mpstats-wb-subject-v2 — рыночный бенчмарк предмета WB из внешней
 // аналитики MPStats.io (REST): справочник предметов, дневные агрегаты
-// (/subject/by_date), топ-товары (/subject/items) и топ-200 продавцов
-// (/subject/sellers) за окно 28д по нашим ~256 предметам (public.cards)
+// (/subject/by_date), топ-товары (/subject/items), топ-200 продавцов
+// (/subject/sellers) и топ поисковые запросы ниши (/subject/keywords)
+// за окно 28д по нашим ~256 предметам (public.cards)
 // → RAW-таблицы mpstats_* в PostgreSQL.
 //
 // V2-архитектура: логика в pkg/mpstats/, это тонкий CLI-драйвер.
@@ -72,7 +73,7 @@ func main() {
 		dllog.HeaderField{Key: "Config", Value: *configPath},
 		dllog.HeaderField{Key: "DB", Value: cfg.Storage.DisplayDB()},
 		dllog.HeaderField{Key: "Window", Value: fmt.Sprintf("%dd", mps.WindowDays)},
-		dllog.HeaderField{Key: "Top", Value: fmt.Sprintf("%d items", mps.TopItems)},
+		dllog.HeaderField{Key: "Top", Value: fmt.Sprintf("%d items · %d keywords", mps.TopItems, mps.TopKeywords)},
 		dllog.HeaderField{Key: "Rate", Value: fmt.Sprintf("%d/min", mps.RateLimitPerMin)},
 		dllog.HeaderField{Key: "Retry", Value: fmt.Sprintf("hint+eps %dms · attempts %d · quota-abort %dmin",
 			mps.RetryEpsilonMs, mps.RetryAttempts, mps.QuotaRetryAbortSec/60)},
@@ -126,6 +127,7 @@ func main() {
 		Date:             *date,
 		WindowDays:       mps.WindowDays,
 		TopItems:         mps.TopItems,
+		TopKeywords:      mps.TopKeywords,
 		SubjectTTLDays:   mps.SubjectTTLDays,
 		RefreshSubjects:  *refreshSubjects,
 		LimitSubjects:    *limitSubjects,
@@ -148,9 +150,9 @@ func main() {
 	result, err := dl.Run(ctx)
 
 	dllog.Done(result.Duration,
-		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d errors=%d",
+		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d keywords=%d errors=%d",
 		result.SubjectsLoaded, result.SubjectsFresh, result.Matched, result.Ambiguous,
-		result.Unmatched, result.DailyRows, result.ItemRows, result.SellerRows, result.Errors)
+		result.Unmatched, result.DailyRows, result.ItemRows, result.SellerRows, result.KeywordRows, result.Errors)
 
 	if err != nil {
 		log.Fatalf("download: %v", err)

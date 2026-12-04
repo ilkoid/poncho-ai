@@ -203,6 +203,40 @@ COMMENT ON TABLE mpstats_subject_sellers IS
     'Рейтинг продавцов предмета MPStats (RAW, /subject/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах предмета (path); sum() по snapshot_date и суммирование одного продавца по нескольким предметам ЗАПРЕЩЕНЫ (окна перекрываются, товар может считаться в нескольких нишах); ВСЕ метрики строки — скоуп ниши (balance/balance_price/items*/brands* — снапшот В НИШЕ, не глобальный: у 799 в один день 5314 vs 31436 в разных предметах; rating/comments — агрегаты по товарам ниши). position — ранг по revenue за окно среди ТОП-200 (кап ручки); отсутствие строки = вне топ-200, фактический ранг не хранится и не выдумывается. «Доля рынка продавца» = seller.revenue / mpstats_subject_daily.revenue ТОГО ЖЕ окна (сумма по period_date); делить на сумму топ-200 запрещено; контроль покрытия — sum(revenue топ-200) / daily.revenue. Численность продавцов предмета — mpstats_subject_daily.sellers. summary ручки (тоталы ниши) не хранится — дубль by_date (аудит kb/46)';
 `
 
+const mpstatsSubjectKeywordsTableSQL = `
+-- Поисковые запросы предмета (/subject/keywords). Храним топ-N по count
+-- (top_keywords, default 1000) среди ≤5000 выданных ручкой; words-блок
+-- (производная морфологическая кластеризация, ~75% объёма ответа) не храним.
+CREATE TABLE IF NOT EXISTS mpstats_subject_keywords (
+    subject_id        BIGINT NOT NULL,
+    snapshot_date     DATE   NOT NULL,
+    keyword           TEXT   NOT NULL,
+    query_cluster     TEXT,            -- группировка MPStats, не наша
+    count             BIGINT,          -- частотность: внутренний индекс MPStats
+    wb_count          BIGINT,          -- частотность «на WB» — ДРУГАЯ шкала
+    items_count       INTEGER,         -- единственное поле окна вызова (зависит от d1)
+    opencard          BIGINT,
+    addtocard         BIGINT,
+    opentocart        BIGINT,
+    itemwithorder     BIGINT,
+    conversion        INTEGER,         -- 0..100, самостоятельная метрика
+    subjectwithorder  INTEGER,         -- неаддитивен (MAX-агрегация в words[])
+    period_start      DATE,            -- параметр вызова d1, НЕ окно метрик
+    period_end        DATE,            -- параметр вызова d2 (= snapshot_date)
+    raw               JSONB NOT NULL,  -- объект queries[i]
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (subject_id, snapshot_date, keyword)
+);
+
+COMMENT ON TABLE mpstats_subject_keywords IS
+    'Поисковые запросы предмета MPStats (RAW, /subject/keywords, снапшоты на snapshot_date=d2 вызова): count — частотность запроса по внутреннему индексу MPStats (методика не документирована); wb_count — частотность запроса на стороне WB («частотность на WB», mcp-tools.md:78; единица/методика WB не документированы); шкалы несопоставимы напрямую (wb_count>count у ~84% строк, медиана отношения ×5,4, p90 ×27), нули независимы (count=0 у 693/5000, wb_count=0 у 759/5000); воронка коварьирует с wb_count, с count — нет. Все метрики, кроме items_count, — внутреннее окно MPStats на snapshot_date (=d2 вызова); period_start/period_end — параметры вызова (d1/d2): на count/wb_count/воронку/conversion НЕ влияют, от d1 (окна вызова) зависит только items_count (товары, показывавшиеся по запросу за окно вызова: 1965@28д vs 765@7д). conversion — самостоятельная метрика 0..100; round(itemwithorder/addtocard×100) — приближение (0 нарушений на свежих снапшотах, 11/5000 в снапшоте месячной давности) — при аналитике использовать сохранённое значение, формулой не заменять. subjectwithorder неаддитивен (в words[] агрегируется MAX''ом) — sum() по строкам бессмыслен; эмпирически ≤ itemwithorder всегда; гипотеза «число различных предметов с заказами по запросу» не подтверждена документацией. sum() любых колонок по snapshot_date ЗАПРЕЩЁН (снапшоты, не поток); динамика = серия снапшотов по дням. Выдача ручки: кап 5000 queries, total не возвращается, порядок не частотный (блоки кластеров повторяются); храним топ-N по count (конфиг top_keywords, default 1000 ≈ 87–89% Σcount ниши; 2000 ≈ 95–96%) среди ≤5000 выданных — полный состав ниши ниже порога НЕ гарантируется. query_cluster — группировка MPStats, не наша (аудит kb/47)';
+`
+
+const mpstatsSubjectKeywordsKwIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_mpstats_subject_keywords_kw
+    ON mpstats_subject_keywords (keyword);
+`
+
 // initMpStatsSchema создаёт mpstats-таблицы. Каждый DDL — отдельный Exec
 // (паттерн fsa_schema.go; pgx не парсит multi-statement с выражениями).
 func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
@@ -217,20 +251,22 @@ func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"mpstats_subject_items", mpstatsSubjectItemsTableSQL},
 		{"idx_mpstats_subject_items_nm", mpstatsSubjectItemsNmIndexSQL},
 		{"mpstats_subject_sellers", mpstatsSubjectSellersTableSQL},
+		{"mpstats_subject_keywords", mpstatsSubjectKeywordsTableSQL},
+		{"idx_mpstats_subject_keywords_kw", mpstatsSubjectKeywordsKwIndexSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
 		}
 	}
-	return grantMpStatsSellersReadonly(ctx, pool)
+	return grantMpStatsReadonly(ctx, pool)
 }
 
-// grantMpStatsSellersReadonly выдаёт read-only доступ к рейтингу продавцов
-// (план P2: GRANT SELECT mcp_ro — таблица сразу открыта MCP-каналу). Роли —
-// те же, что для analytical (env ANALYTICAL_RO_ROLES, default mcp_ro; пустое
-// значение = гранты off; отсутствующие в pg_roles пропускаются). USAGE на
-// public уже есть у роли PUBLIC — хватает GRANT SELECT.
-func grantMpStatsSellersReadonly(ctx context.Context, pool *pgxpool.Pool) error {
+// grantMpStatsReadonly выдаёт read-only доступ к mpstats-таблицам, открытым
+// MCP-каналу сразу (планы P2/P3: sellers и keywords — GRANT SELECT mcp_ro).
+// Роли — те же, что для analytical (env ANALYTICAL_RO_ROLES, default mcp_ro;
+// пустое значение = гранты off; отсутствующие в pg_roles пропускаются).
+// USAGE на public уже есть у роли PUBLIC — хватает GRANT SELECT.
+func grantMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, role := range analyticalRORoles() {
 		var exists bool
 		if err := pool.QueryRow(ctx,
@@ -241,9 +277,11 @@ func grantMpStatsSellersReadonly(ctx context.Context, pool *pgxpool.Pool) error 
 		if !exists {
 			continue
 		}
-		if _, err := pool.Exec(ctx,
-			fmt.Sprintf(`GRANT SELECT ON TABLE public.mpstats_subject_sellers TO %s`, quoteIdent(role))); err != nil {
-			return fmt.Errorf("grant mpstats_subject_sellers to %s: %w", role, err)
+		for _, table := range []string{"mpstats_subject_sellers", "mpstats_subject_keywords"} {
+			if _, err := pool.Exec(ctx,
+				fmt.Sprintf(`GRANT SELECT ON TABLE public.%s TO %s`, table, quoteIdent(role))); err != nil {
+				return fmt.Errorf("grant %s to %s: %w", table, role, err)
+			}
 		}
 	}
 	return nil

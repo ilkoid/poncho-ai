@@ -28,6 +28,12 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 	if opts.TopItems <= 0 || opts.TopItems > PageSizeMax {
 		opts.TopItems = PageSizeMax
 	}
+	if opts.TopKeywords <= 0 {
+		opts.TopKeywords = 1000
+	}
+	if opts.TopKeywords > KeywordsCap {
+		opts.TopKeywords = KeywordsCap
+	}
 	if opts.SubjectTTLDays <= 0 {
 		opts.SubjectTTLDays = 7
 	}
@@ -54,7 +60,8 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 //		          (последнее звено « / », регистронезависимо; коллизии — ambiguous,
 //	          решает subject_overrides);
 //		фаза B — по каждому сматченному предмету: by_date (окно 28д) + items
-//		          (топ-500) + sellers (топ-200 продавцов, кап ручки).
+//	          (топ-500) + sellers (топ-200 продавцов, кап ручки) + keywords
+//	          (топ-фразы по count, кап ручки 5000, локальная сортировка).
 //
 // Ошибки отдельных предметов не роняют прогон (Errors++, продолжаем);
 // ErrQuotaExhausted — фатален (дневная квота). DryRun скачивает, но не пишет.
@@ -186,10 +193,44 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 			}
 		}
 		res.SellerRows += len(sellers)
+
+		keywords, err := d.source.SubjectKeywords(ctx, m.MpSubjectID, d1, d2)
+		if err != nil {
+			res.Errors++
+			if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+				break
+			}
+			d.progress("   ❌ keywords: %v", err)
+			continue
+		}
+		keywords = d.topKeywords(keywords)
+		d.progress("   🔑 keywords: %d фраз (топ-%d по count)", len(keywords), d.opts.TopKeywords)
+		if !d.opts.DryRun && len(keywords) > 0 {
+			if _, err := d.writer.SaveSubjectKeywords(ctx, keywords); err != nil {
+				res.Errors++
+				d.progress("   ❌ save keywords: %v", err)
+				if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+					break
+				}
+				continue
+			}
+		}
+		res.KeywordRows += len(keywords)
 	}
 
 	res.Duration = time.Since(start)
 	return res, fatalErr
+}
+
+// topKeywords возвращает топ-TopKeywords фраз по count desc. Порядок выдачи
+// ручки не частотный (блоки кластеров повторяются, kb/47) — сортируем локально;
+// sort.SliceStable — детерминированный порядок у равных count.
+func (d *Downloader) topKeywords(rows []KeywordRow) []KeywordRow {
+	if len(rows) > d.opts.TopKeywords {
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Count > rows[j].Count })
+		rows = rows[:d.opts.TopKeywords]
+	}
+	return rows
 }
 
 // ensureSubjects возвращает справочник для матчинга: перекачивает, если
