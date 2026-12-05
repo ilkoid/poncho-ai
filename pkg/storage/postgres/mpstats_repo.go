@@ -1007,3 +1007,34 @@ func (r *PgMpStatsRepo) SaveCategoryAliases(ctx context.Context, rows []mpstats.
 	}
 	return saved, nil
 }
+
+// SaveRun пишет строку журнала прогонов mpstats_runs (P4.1): один прогон =
+// одна строка, чанков не нужно. TEXT[] — pgx v5 кодирует []string нативно;
+// nil-списки нормализуются в пустой массив (не NULL), чтобы фильтры вида
+// `'x' = ANY(phases_disabled)` не спотыкались о NULL.
+func (r *PgMpStatsRepo) SaveRun(ctx context.Context, run mpstats.RunLog) error {
+	disabled := run.PhasesDisabled
+	if disabled == nil {
+		disabled = []string{}
+	}
+	ttlSkipped := run.PhasesTTLSkipped
+	if ttlSkipped == nil {
+		ttlSkipped = []string{}
+	}
+	_, err := r.pool.Exec(ctx, `
+INSERT INTO mpstats_runs (
+    started_at, finished_at, phase_set, d1, d2, status,
+    subjects, daily_rows, item_rows, seller_rows, keyword_rows,
+    categories, subjects_link, cat_daily, cat_sellers, aliases,
+    errors, duration_sec, phases_disabled, phases_ttl_skipped
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+		run.StartedAt, run.FinishedAt, run.PhaseSet, run.D1, run.D2, run.Status,
+		run.Subjects, run.DailyRows, run.ItemRows, run.SellerRows, run.KeywordRows,
+		run.Categories, run.SubjectsLink, run.CatDaily, run.CatSellers, run.Aliases,
+		run.Errors, run.DurationSec,
+		disabled, ttlSkipped)
+	if err != nil {
+		return fmt.Errorf("insert mpstats_runs: %w", err)
+	}
+	return nil
+}

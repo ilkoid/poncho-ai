@@ -754,6 +754,11 @@ type Writer interface {
 	// SaveCategoryAliases upsert-ит промо-алиасы (локальная деривация);
 	// выпавшие promo_path НЕ удаляются — свежесть алиаса по updated_at.
 	SaveCategoryAliases(ctx context.Context, rows []CategoryAliasRow) (int, error)
+
+	// SaveRun пишет строку журнала прогонов mpstats_runs (один прогон = одна
+	// строка, в конце прогона в любом исходе; P4.1). Ошибка записи НЕ роняет
+	// прогон — Downloader только логирует.
+	SaveRun(ctx context.Context, r RunLog) error
 }
 
 // DownloadOptions настраивает прогон Downloader.
@@ -776,14 +781,13 @@ type DownloadOptions struct {
 	// SubjectTTLDays — перекачка справочника, если он старше (default 7).
 	SubjectTTLDays int
 
-	// CategoriesEnabled включает фазу C (справочник+мост+фокус-цикл, P4).
-	// Default true задаёт конфиг (MpStatsConfig.GetDefaults); здесь нулевое
-	// значение = выключено (безопасный откат к поведению P1-P3 без redeploy).
-	CategoriesEnabled bool
-
-	// CategoryRollupEnabled включает фокус-цикл C3 (by_date+sellers);
-	// C1-C2 (справочник+мост) работают независимо. Default true — из конфига.
-	CategoryRollupEnabled bool
+	// Phases — набор фаз прогона (P4.1): какие из 8 фаз исполнять. Нулевое
+	// значение = полный набор (все фазы); частичные наборы собирает
+	// ResolvePhases (CLI --phases / mpstats.phases yaml). Имя набора
+	// попадает в журнал mpstats_runs и Done-строку. Замена снятых
+	// bool-флагов CategoriesEnabled/CategoryRollupEnabled (наборы
+	// nocategories/nofocus воспроизводят старое поведение).
+	Phases PhaseSet
 
 	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей (default 200).
 	MaxCategories int
@@ -830,6 +834,44 @@ type DownloadResult struct {
 	CategoryDailyRows   int // дневных тоталов категорий (C3)
 	CategorySellerRows  int // строк топ-200 продавцов категорий (C3)
 
+	// Фазы (P4.1): отключённые набором (--phases / mpstats.phases) и
+	// скипнутые TTL-гейтами свежести (TTL проверяется только у фаз, где он
+	// есть: C1 справочник, C2 мост).
+	PhasesDisabled   []string
+	PhasesTTLSkipped []string
+
+	// windowD1/windowD2 — окно прогона [d1, d2]; phases — имя набора фаз
+	// (для журнала mpstats_runs).
+	windowD1, windowD2 string
+	phases             string
+
 	Errors   int // ошибки предметов/категорий (прогон продолжается)
 	Duration time.Duration
+}
+
+// RunLog — строка журнала прогонов mpstats_runs (P4.1): один прогон = одна
+// строка, пишется в конце в любом исходе. Поля зеркалят DDL таблицы.
+type RunLog struct {
+	StartedAt  time.Time
+	FinishedAt time.Time
+	PhaseSet   string // имя набора ('full' если ничего не задано)
+	D1, D2     string // окно прогона (YYYY-MM-DD)
+	Status     string // ok | errors | failed | interrupted
+
+	Subjects     int // строк справочника, перекачанных в этом прогоне
+	DailyRows    int
+	ItemRows     int
+	SellerRows   int
+	KeywordRows  int
+	Categories   int // C1: строк справочника категорий
+	SubjectsLink int // C2: строк моста «предмет → категории»
+	CatDaily     int // C3: дневных тоталов категорий
+	CatSellers   int // C3: строк топ-200 продавцов категорий
+	Aliases      int // C1: промо-алиасов перестроено
+
+	Errors      int
+	DurationSec int
+
+	PhasesDisabled   []string
+	PhasesTTLSkipped []string
 }

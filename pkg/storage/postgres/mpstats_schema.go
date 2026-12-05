@@ -200,7 +200,7 @@ CREATE TABLE IF NOT EXISTS mpstats_subject_sellers (
 );
 
 COMMENT ON TABLE mpstats_subject_sellers IS
-    'Рейтинг продавцов предмета MPStats (RAW, /subject/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах предмета (path); sum() по snapshot_date и суммирование одного продавца по нескольким предметам ЗАПРЕЩЕНЫ (окна перекрываются, товар может считаться в нескольких нишах); ВСЕ метрики строки — скоуп ниши (balance/balance_price/items*/brands* — снапшот В НИШЕ, не глобальный: у 799 в один день 5314 vs 31436 в разных предметах; rating/comments — агрегаты по товарам ниши). position — ранг по revenue за окно среди ТОП-200 (кап ручки); отсутствие строки = вне топ-200, фактический ранг не хранится и не выдумывается. «Доля рынка продавца» = seller.revenue / mpstats_subject_daily.revenue ТОГО ЖЕ окна (сумма по period_date); делить на сумму топ-200 запрещено; контроль покрытия — sum(revenue топ-200) / daily.revenue. Численность продавцов предмета — mpstats_subject_daily.sellers. summary ручки (тоталы ниши) не хранится — дубль by_date (аудит kb/46)';
+    'Рейтинг продавцов предмета MPStats (RAW, /subject/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах предмета (path); sum() по snapshot_date и суммирование одного продавца по нескольким предметам ЗАПРЕЩЕНЫ (окна перекрываются, товар может считаться в нескольких нишах); ВСЕ метрики строки — скоуп ниши (balance/balance_price/items*/brands* — снапшот В НИШЕ, не глобальный: у 799 в один день 5314 vs 31436 в разных предметах; rating/comments — агрегаты по товарам ниши). position — ранг по revenue за окно среди ТОП-200 (кап ручки): при ~5К продавцов предмета ранг вне топа невидим — отсутствие строки ≠ доля 0, фактический ранг не хранится и не выдумывается. «Доля рынка продавца» = seller.revenue / mpstats_subject_daily.revenue ТОГО ЖЕ окна (сумма по period_date; инвариант окна — числитель и знаменатель BETWEEN snapshot_date-27 AND snapshot_date, спаренность фаз прогона P4.1); делить на сумму топ-200 запрещено; контроль покрытия — sum(revenue топ-200) / daily.revenue. summary ручки ≡ сумме выдачи топ-200 до рубля (пробы 05.12, kb/49 id=224) — это агрегат той же выдачи, НЕ тоталы ниши: делить на него запрещено (топ-200 покрывает ≈72% выручки ниши: 38,04 млрд vs 27,44 млрд, «Женщинам/Верхняя одежда»). Численность продавцов предмета — mpstats_subject_daily.sellers; summary как дубль by_date не хранится (аудит kb/46)'
 `
 
 const mpstatsSubjectKeywordsTableSQL = `
@@ -375,7 +375,7 @@ CREATE TABLE IF NOT EXISTS mpstats_category_sellers (
 );
 
 COMMENT ON TABLE mpstats_category_sellers IS
-    'Продавцы категории (RAW, /category/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах категории; sum() по snapshot_date и суммирование одного продавца по категориям/предметам ЗАПРЕЩЕНЫ (окна перекрываются, товар в нескольких нишах). position — ранг по revenue за окно среди топ-200 (кап ручки для крупных категорий; у малых total = фактическое число продавцов); отсутствие строки = вне топ-200, фактический ранг не хранится и не выдумывается. «Доля продавца в категории» = seller.revenue / sum(mpstats_category_daily.revenue) ЗА ТО ЖЕ ОКНО (столбцов окна в таблице НЕТ — окно = конвенция вызова 28д: period_date BETWEEN snapshot_date - 27 AND snapshot_date) — делить на revenue ОДНОГО дня НЕЛЬЗЯ: числитель — 28д-агрегат (блокер B1 аудита kb/48; эталон — COMMENT mpstats_subject_sellers). Численность продавцов категории — mpstats_category_daily.sellers; summary ручки (графики категории, дубль by_date) не храним';
+    'Продавцы категории (RAW, /category/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах категории; sum() по snapshot_date и суммирование одного продавца по категориям/предметам ЗАПРЕЩЕНЫ (окна перекрываются, товар в нескольких нишах). position — ранг по revenue за окно среди топ-200 (кап ручки для крупных категорий; у малых total = фактическое число продавцов): при ~5К продавцов категории ранг вне топа невидим — отсутствие строки ≠ доля 0, фактический ранг не хранится и не выдумывается. «Доля продавца в категории» = seller.revenue / sum(mpstats_category_daily.revenue) ПОЛНОЙ ниши ЗА ТО ЖЕ ОКНО (столбцов окна в таблице НЕТ — окно = конвенция вызова 28д: period_date BETWEEN snapshot_date - 27 AND snapshot_date; инвариант F1 kb/49 — числитель и знаменатель спарены фазами одного прогона, рассинхрон дат = молча заниженный знаменатель) — делить на revenue ОДНОГО дня НЕЛЬЗЯ: числитель — 28д-агрегат (блокер B1 аудита kb/48; эталон — COMMENT mpstats_subject_sellers). Знаменателем запрещено брать сумму топ-200: summary ручки ≡ сумме выдачи топ-200 до рубля (пробы 05.12, kb/49 id=224) — это НЕ вся ниша, топ-200 покрывает ≈72% выручки (38,04 млрд ниша vs 27,44 млрд топ-200, «Женщинам/Верхняя одежда»); деление на топ-200 завышает долю ×1,39 у лидера. Численность продавцов категории — mpstats_category_daily.sellers (валидатор покрытия); summary ручки (графики категории, дубль by_date) не храним'
 `
 
 const mpstatsCategoryAliasesTableSQL = `
@@ -389,7 +389,41 @@ CREATE TABLE IF NOT EXISTS mpstats_category_aliases (
 );
 
 COMMENT ON TABLE mpstats_category_aliases IS
-    'Промо-алиасы категорий (наша деривация, НЕ данные API): clean_path = наибольший суффикс promo_path (по сегментам «/»), присутствующий в словаре mpstats_categories; NULL = промо-ветка без чистого соответствия. Источник promo_path — distinct mpstats_subject_items.raw->>''category'' (промо-разметка витрины «Акции/...» и т.п.); raw предметов НЕ изменяется (базовый вариант Требования 3-а сохранён). Пересчёт при каждом обновлении словаря (фаза C1 загрузчика, 0 запросов API); вес алиасов в аналитике = только нормализация, не метрика (план P4 kb/48)';
+    'Промо-алиасы категорий (наша деривация, НЕ данные API): clean_path = наибольший суффикс promo_path (по сегментам «/»), присутствующий в словаре mpstats_categories; NULL = промо-ветка без чистого соответствия. Источник promo_path — distinct mpstats_subject_items.raw->>''category'' (промо-разметка витрины «Акции/...» и т.п.); raw предметов НЕ изменяется (базовый вариант Требования 3-а сохранён). Пересчёт при каждом обновлении словаря (фаза C1 загрузчика, 0 запросов API); вес алиасов в аналитике = только нормализация, не метрика (план P4 kb/48)'
+`
+
+// Журнал прогонов (P4.1, kb/49 F3): единственный машинно-читаемый источник
+// «какие фазы шли в прогоне» — полнота срезов проверяется по нему, а не по
+// логам. Пишется в конце прогона в любом исходе (--dry-run/--mock не пишут).
+const mpstatsRunsTableSQL = `
+CREATE TABLE IF NOT EXISTS mpstats_runs (
+    id BIGSERIAL PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL,
+    finished_at TIMESTAMPTZ,
+    phase_set TEXT NOT NULL,
+    d1 DATE NOT NULL,
+    d2 DATE NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok','errors','failed','interrupted')),
+    subjects INT,
+    daily_rows INT,
+    item_rows INT,
+    seller_rows INT,
+    keyword_rows INT,
+    categories INT,
+    subjects_link INT,
+    cat_daily INT,
+    cat_sellers INT,
+    aliases INT,
+    errors INT,
+    duration_sec INT,
+    phases_disabled TEXT[],
+    phases_ttl_skipped TEXT[]
+);
+`
+
+const mpstatsRunsCommentSQL = `
+COMMENT ON TABLE mpstats_runs IS
+    'журнал прогонов загрузчика: один прогон = одна строка; статус ok|errors|failed|interrupted (failed — фатальная квота/сеть, interrupted — отмена); phases_disabled — фазы, скипнутые набором --phases, phases_ttl_skipped — скипнутые TTL-гейтами свежести (фаза включена, но не перекачивалась); реестр фаз и инварианты — docs/mpstats_api/phase-registry.md (P4.1, kb/49)'
 `
 
 // initMpStatsSchema создаёт mpstats-таблицы. Каждый DDL — отдельный Exec
@@ -414,6 +448,9 @@ func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"mpstats_category_daily", mpstatsCategoryDailyTableSQL},
 		{"mpstats_category_sellers", mpstatsCategorySellersTableSQL},
 		{"mpstats_category_aliases", mpstatsCategoryAliasesTableSQL},
+		// Журнал прогонов (P4.1, kb/49): полнота срезов — машинно проверяемая.
+		{"mpstats_runs", mpstatsRunsTableSQL},
+		{"mpstats_runs_comment", mpstatsRunsCommentSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
@@ -449,6 +486,8 @@ func grantMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 			"mpstats_category_daily",
 			"mpstats_category_sellers",
 			"mpstats_category_aliases",
+			// Журнал прогонов (P4.1): потребитель проверяет полноту срезов.
+			"mpstats_runs",
 		} {
 			if _, err := pool.Exec(ctx,
 				fmt.Sprintf(`GRANT SELECT ON TABLE public.%s TO %s`, table, quoteIdent(role))); err != nil {

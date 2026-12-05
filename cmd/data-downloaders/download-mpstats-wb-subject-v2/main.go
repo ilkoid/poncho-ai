@@ -29,6 +29,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -52,16 +53,13 @@ func main() {
 	date := flag.String("date", "", "Snapshot date d2 YYYY-MM-DD (default: yesterday; «сегодня» сдвигается на вчера)")
 	limitSubjects := flag.Int("limit-subjects", 0, "Process only first N matched subjects (smoke; 0 = all)")
 	refreshSubjects := flag.Bool("refresh-subjects", false, "Force subject directory refresh (ignore TTL)")
-	// Фаза C (P4): bool-флаги перебивают yaml ТОЛЬКО при явном задании
-	// (default true берётся из конфига; flag.Visit фиксирует явность).
-	categoriesEnabled := flag.Bool("categories-enabled", true, "Category phase C: dictionary+bridge+focus loop (overrides config when set explicitly)")
-	categoryRollupEnabled := flag.Bool("category-rollup-enabled", true, "Focus loop C3: category by_date+sellers (overrides config when set explicitly)")
+	// Фазы (P4.1): один флаг — имя набора. Приоритет: CLI > mpstats.phases.default
+	// > legacy-ключи yaml (categories_enabled/category_rollup_enabled, deprecated).
+	phasesName := flag.String("phases", "", "Phase set name (full|catchup|positions|nofocus|nocategories or from yaml; default: mpstats.phases.default)")
 	maxCategories := flag.Int("max-categories", 0, "Focus-set cap by Σrevenue weight (0 = config default 200)")
 	categoriesTTLDays := flag.Int("categories-ttl-days", 0, "Category dictionary TTL days (0 = config default 7)")
 	subjectCategoriesTTLDays := flag.Int("subject-categories-ttl-days", 0, "Subject→categories bridge TTL days (0 = config default 7)")
 	flag.Parse()
-	explicitFlags := make(map[string]bool)
-	flag.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -70,18 +68,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	// Legacy-адаптер (P4.1): deprecated-ключи читаются ДО GetDefaults — иначе
+	// «явно false» неотличим от «не задано» (GetDefaults заполняет nil → true).
+	legacyCategories := cfg.MpStats.CategoriesEnabled
+	legacyRollup := cfg.MpStats.CategoryRollupEnabled
 	cfg.MpStats = cfg.MpStats.GetDefaults()
 	cfg.Storage = cfg.Storage.GetDefaults()
 	cfg.Storage.Backend = "postgres" // PG-only
 	if *pgDatabase != "" {
 		cfg.Storage.PgDatabase = *pgDatabase
-	}
-	// Фаза C: флаг перебивает yaml только при явном задании.
-	if explicitFlags["categories-enabled"] {
-		cfg.MpStats.CategoriesEnabled = categoriesEnabled
-	}
-	if explicitFlags["category-rollup-enabled"] {
-		cfg.MpStats.CategoryRollupEnabled = categoryRollupEnabled
 	}
 	if *maxCategories > 0 {
 		cfg.MpStats.MaxCategories = *maxCategories
@@ -93,6 +88,33 @@ func main() {
 		cfg.MpStats.SubjectCategoriesTTLDays = *subjectCategoriesTTLDays
 	}
 
+	// Резолв набора фаз: CLI --phases > mpstats.phases.default > legacy-ключи.
+	// Legacy применяется только если ни CLI, ни phases.default не заданы;
+	// оба ключа false → nocategories (полное отключение фазы C).
+	yamlPhasesDefault := ""
+	if cfg.MpStats.Phases != nil {
+		yamlPhasesDefault = cfg.MpStats.Phases.Default
+	}
+	cliPhases := *phasesName
+	if cliPhases == "" && yamlPhasesDefault == "" {
+		switch {
+		case legacyCategories != nil && !*legacyCategories:
+			cliPhases = "nocategories"
+			log.Printf("mpstats: legacy-ключ categories_enabled депрекирован, используйте --phases nocategories (набор применён)")
+		case legacyRollup != nil && !*legacyRollup:
+			cliPhases = "nofocus"
+			log.Printf("mpstats: legacy-ключ category_rollup_enabled депрекирован, используйте --phases nofocus (набор применён)")
+		}
+	} else if (legacyCategories != nil && !*legacyCategories) || (legacyRollup != nil && !*legacyRollup) {
+		// Конфликт: legacy задан, но приоритет выше у --phases/phases.default —
+		// ключ молча съесть нельзя (аудит kb/49 F7a), предупреждаем.
+		log.Printf("mpstats: legacy-ключи categories_enabled/category_rollup_enabled проигнорированы (приоритет --phases/phases.default выше); ключи депрекированы — уберите их из конфига")
+	}
+	phaseSet, err := mpstats.ResolvePhases(cliPhases, yamlPhasesDefault, cfg.MpStats.PhaseSets())
+	if err != nil {
+		log.Fatalf("phases: %v", err) // fail-fast: до любых API-запросов и БД
+	}
+
 	mps := cfg.MpStats
 	dllog.PrintHeader("MPStats WB Subject Benchmark v2",
 		dllog.HeaderField{Key: "Config", Value: *configPath},
@@ -100,8 +122,8 @@ func main() {
 		dllog.HeaderField{Key: "Window", Value: fmt.Sprintf("%dd", mps.WindowDays)},
 		dllog.HeaderField{Key: "Top", Value: fmt.Sprintf("%d items · %d keywords", mps.TopItems, mps.TopKeywords)},
 		dllog.HeaderField{Key: "Rate", Value: fmt.Sprintf("%d/min", mps.RateLimitPerMin)},
-		dllog.HeaderField{Key: "Categories", Value: fmt.Sprintf("enabled=%v rollup=%v max=%d ttl=%d/%dd",
-			*mps.CategoriesEnabled, *mps.CategoryRollupEnabled, mps.MaxCategories,
+		dllog.HeaderField{Key: "Phases", Value: fmt.Sprintf("%s skip=[%s] max=%d ttl=%d/%dd",
+			phaseSet.Name, strings.Join(phaseSet.Disabled(), ", "), mps.MaxCategories,
 			mps.CategoriesTTLDays, mps.SubjectCategoriesTTLDays)},
 		dllog.HeaderField{Key: "Retry", Value: fmt.Sprintf("hint+eps %dms · attempts %d · quota-abort %dmin",
 			mps.RetryEpsilonMs, mps.RetryAttempts, mps.QuotaRetryAbortSec/60)},
@@ -161,9 +183,8 @@ func main() {
 		LimitSubjects:    *limitSubjects,
 		SubjectOverrides: mps.SubjectOverrides,
 		DryRun:           *dryRun,
-		// Фаза C (P4): категории.
-		CategoriesEnabled:        *mps.CategoriesEnabled,
-		CategoryRollupEnabled:    *mps.CategoryRollupEnabled,
+		// Фазы (P4.1): набор из резолвера (CLI > yaml > legacy).
+		Phases:                   phaseSet,
 		MaxCategories:            mps.MaxCategories,
 		CategoriesTTLDays:        mps.CategoriesTTLDays,
 		SubjectCategoriesTTLDays: mps.SubjectCategoriesTTLDays,
@@ -184,12 +205,16 @@ func main() {
 	result, err := dl.Run(ctx)
 
 	dllog.Done(result.Duration,
-		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d keywords=%d "+
-			"categories=%d subjects_link=%d cat_daily=%d cat_sellers=%d aliases=%d errors=%d",
+		"phases=%s "+
+			"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d keywords=%d "+
+			"categories=%d subjects_link=%d cat_daily=%d cat_sellers=%d aliases=%d errors=%d "+
+			"disabled=[%s] ttl_skipped=[%s]",
+		phaseSet.Label(),
 		result.SubjectsLoaded, result.SubjectsFresh, result.Matched, result.Ambiguous,
 		result.Unmatched, result.DailyRows, result.ItemRows, result.SellerRows, result.KeywordRows,
 		result.CategoryRows, result.SubjectCategoryRows, result.CategoryDailyRows,
-		result.CategorySellerRows, result.CategoryAliasRows, result.Errors)
+		result.CategorySellerRows, result.CategoryAliasRows, result.Errors,
+		strings.Join(result.PhasesDisabled, ", "), strings.Join(result.PhasesTTLSkipped, ", "))
 
 	if err != nil {
 		log.Fatalf("download: %v", err)

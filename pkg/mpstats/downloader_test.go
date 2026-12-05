@@ -399,10 +399,20 @@ func TestMockSourceDateContract(t *testing.T) {
 // промо-пути товаров: 2 с чистым суффиксом + 1 без соответствия.
 // ============================================================================
 
-// catOpts — опции с включённой фазой C (default true приходит из конфига;
-// в тестах задаём явно).
+// catOpts — опции с полным набором фаз (нулевой PhaseSet = полный; явно
+// для читаемости).
 func catOpts() DownloadOptions {
-	return DownloadOptions{CategoriesEnabled: true, CategoryRollupEnabled: true}
+	return DownloadOptions{Phases: PhaseSet{Name: PhaseSetFull}}
+}
+
+// phaseOpts — опции с набором из canonicalSets (P4.1).
+func phaseOpts(t *testing.T, name string) DownloadOptions {
+	t.Helper()
+	ps, err := ResolvePhases(name, "", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return DownloadOptions{Phases: ps}
 }
 
 func firstOpIndex(log []string, op string) int {
@@ -486,9 +496,11 @@ func TestDownloaderCategoryHappyPath(t *testing.T) {
 	}
 }
 
-func TestDownloaderCategoryDisabledSkipsPhase(t *testing.T) {
+func TestDownloaderPhasesNocategoriesSkipsPhaseC(t *testing.T) {
+	// nocategories — воспроизведение снятого categories_enabled=false:
+	// весь C-блок пропущен ДО запросов, поведение P1-P3 не меняется.
 	src := NewMockSource()
-	res, err := runMock(t, DownloadOptions{CategoriesEnabled: false}, src)
+	res, err := runMock(t, phaseOpts(t, "nocategories"), src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,29 +516,108 @@ func TestDownloaderCategoryDisabledSkipsPhase(t *testing.T) {
 	if res.DailyRows != 14 || res.KeywordRows != 60 {
 		t.Errorf("фаза B: daily=%d keywords=%d, want 14/60", res.DailyRows, res.KeywordRows)
 	}
+	// Скипнутые фазы видны в результате (для mpstats_runs и Done-строки).
+	if len(res.PhasesDisabled) != 4 {
+		t.Errorf("PhasesDisabled = %v, want 4 фазы C", res.PhasesDisabled)
+	}
 }
 
-func TestDownloaderCategoryRollupDisabledKeepsBridge(t *testing.T) {
+func TestDownloaderPhasesCatchupSkipsB(t *testing.T) {
+	// catchup: вся четвёрка B скипнута ДО запросов (мок не получает ни одного
+	// вызова B-ручек), фаза A + C-блок идут; счётчики B нулевые.
 	src := NewMockSource()
-	opts := catOpts()
-	opts.CategoryRollupEnabled = false
-	res, err := runMock(t, opts, src)
+	res, err := runMock(t, phaseOpts(t, "catchup"), src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// C1-C2 работают: справочник + мост + алиасы.
-	if src.CategoryListCalls != 1 || res.CategoryRows != 9 {
-		t.Errorf("C1 должен работать: list=%d rows=%d", src.CategoryListCalls, res.CategoryRows)
+	if src.ByDateCalls != 0 || src.ItemsCalls != 0 || src.SellersCalls != 0 || src.KeywordsCalls != 0 {
+		t.Errorf("B-ручки не должны зваться: by_date=%d items=%d sellers=%d keywords=%d",
+			src.ByDateCalls, src.ItemsCalls, src.SellersCalls, src.KeywordsCalls)
+	}
+	if res.DailyRows != 0 || res.ItemRows != 0 || res.SellerRows != 0 || res.KeywordRows != 0 {
+		t.Errorf("счётчики B должны быть нулевыми: daily=%d items=%d sellers=%d keywords=%d",
+			res.DailyRows, res.ItemRows, res.SellerRows, res.KeywordRows)
+	}
+	// Фаза A и C работают: справочник перекачан, мост по 2 предметам, C3 — 9 путей.
+	if res.SubjectsLoaded != 4 {
+		t.Errorf("фаза A всегда: subjects=%d, want 4", res.SubjectsLoaded)
+	}
+	if src.CategoryListCalls != 1 || src.SubjectCategoriesCalls != 2 ||
+		src.CategoryByDateCalls != 9 || src.CategorySellersCalls != 9 {
+		t.Errorf("C-блок catchup: list=%d bridge=%d bydate=%d sellers=%d, want 1/2/9/9",
+			src.CategoryListCalls, src.SubjectCategoriesCalls, src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	if len(res.PhasesDisabled) != 4 || res.PhasesDisabled[0] != "subjects_by_date" {
+		t.Errorf("PhasesDisabled = %v", res.PhasesDisabled)
+	}
+	// Алиасов нет: промо-пути берутся из B-фазы items, а она скипнута.
+	if res.CategoryAliasRows != 0 {
+		t.Errorf("aliases = %d, want 0 (нет items — нет промо-путей)", res.CategoryAliasRows)
+	}
+}
+
+func TestDownloaderPhasesNofocusKeepsDictionaryOnly(t *testing.T) {
+	// nofocus (замена category_rollup_enabled=false): B + C1 справочник
+	// обновляется, мост и фокус-цикл скипнуты.
+	src := NewMockSource()
+	res, err := runMock(t, phaseOpts(t, "nofocus"), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.CategoryListCalls != 1 || res.CategoryRows != 9 || res.CategoryAliasRows != 3 {
+		t.Errorf("C1 должен работать: list=%d rows=%d aliases=%d",
+			src.CategoryListCalls, res.CategoryRows, res.CategoryAliasRows)
+	}
+	if src.SubjectCategoriesCalls != 0 || src.CategoryByDateCalls != 0 || src.CategorySellersCalls != 0 {
+		t.Errorf("C2/C3 должны быть скипнуты: bridge=%d bydate=%d sellers=%d",
+			src.SubjectCategoriesCalls, src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	if res.DailyRows != 14 || res.KeywordRows != 60 {
+		t.Errorf("фаза B: daily=%d keywords=%d, want 14/60", res.DailyRows, res.KeywordRows)
+	}
+}
+
+func TestDownloaderPhasesCustomSetRollupOffKeepsBridge(t *testing.T) {
+	// Произвольный yaml-набор «rollup off» (прежнее поведение
+	// category_rollup_enabled=false): мост C2 работает, C3 скипнут целиком —
+	// независимые гейты category_daily/category_sellers.
+	sets := map[string][]string{"rollupoff": {"category_daily", "category_sellers"}}
+	ps, err := ResolvePhases("rollupoff", "", sets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := NewMockSource()
+	res, err := runMock(t, DownloadOptions{Phases: ps}, src)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if src.SubjectCategoriesCalls != 2 || res.SubjectCategoryRows != 12 {
 		t.Errorf("C2 должен работать: bridge=%d rows=%d", src.SubjectCategoriesCalls, res.SubjectCategoryRows)
 	}
-	// C3 пропущен.
 	if src.CategoryByDateCalls != 0 || src.CategorySellersCalls != 0 {
-		t.Errorf("C3 должен быть пропущен: bydate=%d sellers=%d", src.CategoryByDateCalls, src.CategorySellersCalls)
+		t.Errorf("C3 должен быть скипнут: bydate=%d sellers=%d", src.CategoryByDateCalls, src.CategorySellersCalls)
 	}
-	if res.CategoryDailyRows != 0 || res.CategorySellerRows != 0 {
-		t.Errorf("C3 пропущен, но счётчики ненулевые: daily=%d sellers=%d", res.CategoryDailyRows, res.CategorySellerRows)
+}
+
+func TestDownloaderPhasesSplitCategoryDailyOnly(t *testing.T) {
+	// Разлучение пары окна (F1, kb/49): только category_sellers без
+	// category_daily — технически возможно (рыхлый набор), sellers качается,
+	// daily нет. Журнал прогонов это видит (PhasesDisabled).
+	sets := map[string][]string{"dailyoff": {"category_daily"}}
+	ps, err := ResolvePhases("dailyoff", "", sets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := NewMockSource()
+	res, err := runMock(t, DownloadOptions{Phases: ps}, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.CategoryByDateCalls != 0 || res.CategoryDailyRows != 0 {
+		t.Errorf("category_daily должен быть скипнут: bydate=%d rows=%d", src.CategoryByDateCalls, res.CategoryDailyRows)
+	}
+	if src.CategorySellersCalls != 9 || res.CategorySellerRows != 45 {
+		t.Errorf("category_sellers должен работать: sellers=%d rows=%d", src.CategorySellersCalls, res.CategorySellerRows)
 	}
 }
 
@@ -800,6 +891,14 @@ func TestDownloaderCategoryFreshTTLSecondRun(t *testing.T) {
 		t.Errorf("C3 второго прогона: daily=%d sellers=%d, want 63/45",
 			res2.CategoryDailyRows, res2.CategorySellerRows)
 	}
+	// TTL-скипы видны в результате: фазы включены, но не перекачивались (P4.1).
+	if len(res2.PhasesTTLSkipped) != 2 ||
+		res2.PhasesTTLSkipped[0] != "categories_list" || res2.PhasesTTLSkipped[1] != "subject_categories" {
+		t.Errorf("PhasesTTLSkipped = %v, want [categories_list subject_categories]", res2.PhasesTTLSkipped)
+	}
+	if len(res2.PhasesDisabled) != 0 {
+		t.Errorf("полный набор: PhasesDisabled = %v, want пусто", res2.PhasesDisabled)
+	}
 }
 
 func TestDownloaderCategoryDryRun(t *testing.T) {
@@ -836,4 +935,142 @@ type subCatCapture struct {
 func (w *subCatCapture) SaveSubjectCategories(_ context.Context, rows []SubjectCategoryRow) (int, error) {
 	w.saved = append(w.saved, rows...)
 	return len(rows), nil
+}
+
+// ============================================================================
+// Журнал прогонов mpstats_runs (P4.1): RunLog пишется в конце любого исхода.
+// ============================================================================
+
+// runCapture — обёртка DiscardWriter, запоминающая записи журнала прогонов.
+type runCapture struct {
+	*DiscardWriter
+	runs []RunLog
+}
+
+func (w *runCapture) SaveRun(_ context.Context, r RunLog) error {
+	w.runs = append(w.runs, r)
+	return nil
+}
+
+// runWithCapture прогоняет Downloader с перехватом SaveRun.
+func runWithCapture(t *testing.T, opts DownloadOptions, src *MockSource) (*DownloadResult, *runCapture, error) {
+	t.Helper()
+	if src == nil {
+		src = NewMockSource()
+	}
+	w := &runCapture{DiscardWriter: NewDiscardWriter()}
+	dl, err := NewDownloader(src, w, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := dl.Run(context.Background())
+	return res, w, err
+}
+
+func TestDownloaderRunLogStatusOK(t *testing.T) {
+	res, w, err := runWithCapture(t, catOpts(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.runs) != 1 {
+		t.Fatalf("записей журнала = %d, want 1", len(w.runs))
+	}
+	r := w.runs[0]
+	if r.Status != "ok" {
+		t.Errorf("status = %q, want ok", r.Status)
+	}
+	if r.PhaseSet != "full" {
+		t.Errorf("phase_set = %q, want full", r.PhaseSet)
+	}
+	// Окно: d2 = вчера (нормализация NewDownloader), d1 = d2-27.
+	yesterday := time.Now().In(timeMoscow()).AddDate(0, 0, -1).Format("2006-01-02")
+	if r.D2 != yesterday || r.D1 != shiftDate(yesterday, -27) {
+		t.Errorf("окно = %s..%s, want %s..%s", r.D1, r.D2, shiftDate(yesterday, -27), yesterday)
+	}
+	if r.DailyRows != res.DailyRows || r.KeywordRows != res.KeywordRows ||
+		r.SubjectsLink != res.SubjectCategoryRows || r.CatDaily != res.CategoryDailyRows ||
+		r.CatSellers != res.CategorySellerRows || r.Aliases != res.CategoryAliasRows {
+		t.Errorf("счётчики журнала не зеркалят результат: %+v vs %+v", r, res)
+	}
+	if len(r.PhasesDisabled) != 0 || len(r.PhasesTTLSkipped) != 0 {
+		t.Errorf("полный набор: disabled=%v ttl=%v", r.PhasesDisabled, r.PhasesTTLSkipped)
+	}
+	if r.FinishedAt.Before(r.StartedAt) {
+		t.Error("finished_at раньше started_at")
+	}
+}
+
+func TestDownloaderRunLogStatusErrorsAndFailed(t *testing.T) {
+	// Ошибки строк (прогон дошёл до конца) → errors.
+	_, w, err := runWithCapture(t, catOpts(), &MockSource{FailByDateAt: 201})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.runs) != 1 || w.runs[0].Status != "errors" || w.runs[0].Errors != 1 {
+		t.Errorf("errors: %+v", w.runs)
+	}
+
+	// Фатальная квота → failed.
+	_, w2, err := runWithCapture(t, catOpts(), &MockSource{QuotaAtByDate: 301})
+	if err == nil || !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("квота должна быть фатальной: %v", err)
+	}
+	if len(w2.runs) != 1 || w2.runs[0].Status != "failed" {
+		t.Errorf("failed: %+v", w2.runs)
+	}
+}
+
+func TestDownloaderRunLogStatusInterrupted(t *testing.T) {
+	// Отмена прогона → interrupted: журнал обязан писаться даже при
+	// отменённом контексте (saveRun использует WithoutCancel).
+	w := &runCapture{DiscardWriter: NewDiscardWriter()}
+	dl, err := NewDownloader(NewMockSource(), w, catOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = dl.Run(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ожидалась отмена: %v", err)
+	}
+	if len(w.runs) != 1 || w.runs[0].Status != "interrupted" {
+		t.Fatalf("interrupted: %+v", w.runs)
+	}
+}
+
+func TestDownloaderRunLogDryRunNotWritten(t *testing.T) {
+	// DryRun не пишет в БД — включая журнал прогонов.
+	w := &runCapture{DiscardWriter: NewDiscardWriter()}
+	opts := catOpts()
+	opts.DryRun = true
+	dl, err := NewDownloader(NewMockSource(), w, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dl.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.runs) != 0 {
+		t.Errorf("DryRun не должен писать журнал: %+v", w.runs)
+	}
+}
+
+func TestDownloaderRunLogPhaseSetNamed(t *testing.T) {
+	// Имя набора и скипнутые фазы попадают в журнал (золотой кейс 2 из
+	// phase-registry.md).
+	_, w, err := runWithCapture(t, phaseOpts(t, "catchup"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.runs) != 1 {
+		t.Fatalf("записей журнала = %d, want 1", len(w.runs))
+	}
+	r := w.runs[0]
+	if r.PhaseSet != "catchup" {
+		t.Errorf("phase_set = %q, want catchup", r.PhaseSet)
+	}
+	if len(r.PhasesDisabled) != 4 || r.PhasesDisabled[3] != "keywords" {
+		t.Errorf("phases_disabled = %v", r.PhasesDisabled)
+	}
 }

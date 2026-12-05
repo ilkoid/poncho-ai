@@ -1,0 +1,159 @@
+package mpstats
+
+import (
+	"strings"
+	"testing"
+)
+
+// canonicalSets — наборы из плана P4.1 (как в yaml download-all).
+func canonicalSets() map[string][]string {
+	return map[string][]string{
+		"catchup":      {"subjects_by_date", "items", "sellers", "keywords"},
+		"positions":    {"subjects_by_date", "items", "sellers", "keywords"},
+		"nofocus":      {"subject_categories", "category_daily", "category_sellers"},
+		"nocategories": {"categories_list", "subject_categories", "category_daily", "category_sellers"},
+	}
+}
+
+func TestPhaseSetZeroValueIsFull(t *testing.T) {
+	// Нулевое значение PhaseSet = полный набор: ни одна из 8 фаз не скипнута.
+	var ps PhaseSet
+	for _, p := range AllPhases() {
+		if ps.Skip(p) {
+			t.Errorf("нулевый PhaseSet не должен скипать фазу %s", p)
+		}
+	}
+	if got := ps.Disabled(); got != nil {
+		t.Errorf("Disabled() нулевого значения = %v, want nil", got)
+	}
+	if got := ps.Label(); got != "full" {
+		t.Errorf("Label() нулевого значения = %q, want full", got)
+	}
+}
+
+func TestResolvePhasesFull(t *testing.T) {
+	ps, err := ResolvePhases("full", "", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Name != "full" || len(ps.Disabled()) != 0 {
+		t.Errorf("full: name=%q disabled=%v", ps.Name, ps.Disabled())
+	}
+	// Пустые cli и yaml — тоже полный набор (с именем full).
+	ps, err = ResolvePhases("", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Name != "full" || ps.Disabled() != nil {
+		t.Errorf("пустые имена: %+v", ps)
+	}
+}
+
+func TestResolvePhasesNamedSet(t *testing.T) {
+	ps, err := ResolvePhases("catchup", "", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Name != "catchup" {
+		t.Errorf("name = %q, want catchup", ps.Name)
+	}
+	for _, p := range []Phase{PhaseSubjectsByDate, PhaseItems, PhaseSellers, PhaseKeywords} {
+		if !ps.Skip(p) {
+			t.Errorf("catchup должен скипать %s", p)
+		}
+	}
+	for _, p := range []Phase{PhaseCategoriesList, PhaseSubjectCategories, PhaseCategoryDaily, PhaseCategorySellers} {
+		if ps.Skip(p) {
+			t.Errorf("catchup не должен скипать %s", p)
+		}
+	}
+	// Disabled — в порядке реестра.
+	want := "subjects_by_date, items, sellers, keywords"
+	if got := strings.Join(ps.Disabled(), ", "); got != want {
+		t.Errorf("Disabled() = %q, want %q", got, want)
+	}
+}
+
+func TestResolvePhasesUnknownSet(t *testing.T) {
+	_, err := ResolvePhases("nosuch", "", canonicalSets())
+	if err == nil {
+		t.Fatal("неизвестный набор должен давать ошибку")
+	}
+	// Список допустимых: зашитый full + имена sets.
+	for _, want := range []string{"full", "catchup", "positions", "nofocus", "nocategories"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("ошибка должна содержать %q: %v", want, err)
+		}
+	}
+}
+
+func TestResolvePhasesUnknownPhase(t *testing.T) {
+	sets := map[string][]string{"typo": {"subjects_by_dete"}}
+	_, err := ResolvePhases("typo", "", sets)
+	if err == nil {
+		t.Fatal("неизвестная фаза в skip-листе должна давать ошибку")
+	}
+	for _, p := range AllPhases() {
+		if !strings.Contains(err.Error(), string(p)) {
+			t.Errorf("ошибка должна содержать фазу %s: %v", p, err)
+		}
+	}
+}
+
+func TestResolvePhasesCliOverYaml(t *testing.T) {
+	// CLI перебивает yaml default.
+	ps, err := ResolvePhases("catchup", "nofocus", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Name != "catchup" || !ps.Skip(PhaseKeywords) || ps.Skip(PhaseSubjectCategories) {
+		t.Errorf("приоритет CLI нарушен: %+v", ps)
+	}
+	// Пустой CLI — работает yaml default.
+	ps, err = ResolvePhases("", "nofocus", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Name != "nofocus" || !ps.Skip(PhaseSubjectCategories) || !ps.Skip(PhaseCategoryDaily) {
+		t.Errorf("yaml default не применён: %+v", ps)
+	}
+}
+
+func TestResolvePhasesFullRedefinitionRejected(t *testing.T) {
+	// full зашит: переопределение в yaml — ошибка (fail-fast на конфликт).
+	sets := map[string][]string{"full": {"items"}}
+	if _, err := ResolvePhases("catchup", "", sets); err == nil {
+		t.Error("переопределение full в yaml должно отвергаться")
+	}
+}
+
+func TestResolvePhasesBuiltinWithoutYaml(t *testing.T) {
+	// Канонические наборы зашиты в резолвере: резолвятся и в конфиге БЕЗ
+	// блока phases — иначе legacy-адаптер (categories_enabled=false →
+	// nocategories) не работал бы на старых конфигах (золотой кейс 5
+	// phase-registry.md §9).
+	ps, err := ResolvePhases("nocategories", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Name != "nocategories" || len(ps.Disabled()) != 4 ||
+		!ps.Skip(PhaseCategoriesList) || !ps.Skip(PhaseCategorySellers) {
+		t.Errorf("builtin nocategories: %+v disabled=%v", ps, ps.Disabled())
+	}
+	ps, err = ResolvePhases("", "nofocus", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Name != "nofocus" || !ps.Skip(PhaseCategoryDaily) || ps.Skip(PhaseItems) {
+		t.Errorf("builtin nofocus через yaml default: %+v", ps)
+	}
+	// Yaml-набор расширяет зашитые имена (при совпадении приоритет у yaml).
+	sets := map[string][]string{"catchup": {"sellers"}}
+	ps, err = ResolvePhases("catchup", "", sets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps.Disabled()) != 1 || !ps.Skip(PhaseSellers) {
+		t.Errorf("yaml переопределение canonical имени: %+v", ps.Disabled())
+	}
+}

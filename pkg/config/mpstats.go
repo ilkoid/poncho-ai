@@ -24,8 +24,12 @@ package config
 //	  top_items: 500            # топ товаров предмета (потолок окна AG-Grid)
 //	  top_keywords: 1000        # топ фраз предмета по count (потолок 5000 = кап ручки)
 //	  subject_ttl_days: 7       # справочник предметов перекачивать раз в неделю
-//	  categories_enabled: true          # фаза C: категорийный rollup (P4, kb/48)
-//	  category_rollup_enabled: true     # C3: фокус-цикл by_date+sellers (без моста и словаря)
+//	  phases:                   # реестр фаз и наборы прогонов (P4.1, kb/49)
+//	    default: full           # набор для прогона без CLI-флага
+//	    sets:
+//	      catchup:      {skip: [subjects_by_date, items, sellers, keywords]}
+//	      nofocus:      {skip: [subject_categories, category_daily, category_sellers]}
+//	      nocategories: {skip: [categories_list, subject_categories, category_daily, category_sellers]}
 //	  max_categories: 200        # кап фокус-набора по весу Σrevenue связей
 //	  categories_ttl_days: 7     # справочник категорий раз в неделю
 //	  subject_categories_ttl_days: 7  # мост «предмет → категории» раз в неделю
@@ -70,14 +74,21 @@ type MpStatsConfig struct {
 	// SubjectTTLDays — частота перекачки справочника предметов.
 	SubjectTTLDays int `yaml:"subject_ttl_days"`
 
-	// CategoriesEnabled включает фазу C — категорийный rollup P4 (справочник
-	// /category/list + мост /subject/categories + фокус-цикл by_date/sellers;
-	// false = безопасный откат к поведению P1-P3 без redeploy). Nil = true
-	// (default; указатель отличает «не задано» от явного false).
+	// Phases — реестр фаз и наборы прогонов (P4.1, kb/49): Default — имя
+	// набора для прогона без CLI-флага, Sets — именованные skip-наборы.
+	// Nil = блока в yaml нет (полный набор; разрешён legacy-путь ниже).
+	// Разрешение набора — mpstats.ResolvePhases (CLI > phases.default >
+	// legacy; опечатка — fail-fast). Контракт имён — docs/mpstats_api/phase-registry.md.
+	Phases *PhasesConfig `yaml:"phases"`
+
+	// CategoriesEnabled — DEPRECATED (P4.1): заменён фазовым механизмом
+	// (набор nocategories). Поле оставлено только для чтения старых yaml:
+	// main.go до применения GetDefaults читает его legacy-адаптером.
+	// Новым конфигам использовать mpstats.phases.
 	CategoriesEnabled *bool `yaml:"categories_enabled"`
 
-	// CategoryRollupEnabled включает фокус-цикл C3 (by_date+sellers по
-	// ≤MaxCategories категориям); C1-C2 работают независимо. Nil = true.
+	// CategoryRollupEnabled — DEPRECATED (P4.1): заменён набором nofocus.
+	// Поле оставлено только для чтения старых yaml (см. CategoriesEnabled).
 	CategoryRollupEnabled *bool `yaml:"category_rollup_enabled"`
 
 	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей моста
@@ -94,6 +105,34 @@ type MpStatsConfig struct {
 	// SubjectOverrides решает коллизии матчинга «наш subject_name → id MPStats»
 	// (одно базовое имя в разных категориях MPStats).
 	SubjectOverrides map[string]int64 `yaml:"subject_overrides"`
+}
+
+// PhasesConfig — блок mpstats.phases: набор по умолчанию + именованные
+// skip-наборы (P4.1). «full» зашит в резолвере и в yaml не определяется.
+type PhasesConfig struct {
+	// Default — имя набора для прогона без CLI-флага --phases (пусто = full).
+	Default string `yaml:"default"`
+
+	// Sets — именованные наборы: имя → список skip-фаз.
+	Sets map[string]PhaseSetConfig `yaml:"sets"`
+}
+
+// PhaseSetConfig — один именованный набор: фазы реестра, которые пропускать.
+type PhaseSetConfig struct {
+	Skip []string `yaml:"skip"`
+}
+
+// PhaseSets конвертирует наборы yaml в карту «имя → skip-лист» для
+// mpstats.ResolvePhases (nil, если блока phases нет).
+func (c MpStatsConfig) PhaseSets() map[string][]string {
+	if c.Phases == nil {
+		return nil
+	}
+	sets := make(map[string][]string, len(c.Phases.Sets))
+	for name, ps := range c.Phases.Sets {
+		sets[name] = ps.Skip
+	}
+	return sets
 }
 
 // GetDefaults применяет дефолты к нулевым полям.
@@ -137,6 +176,8 @@ func (c MpStatsConfig) GetDefaults() MpStatsConfig {
 		r.SubjectTTLDays = 7
 	}
 	// Фаза C (P4): default true — через указатели (yaml «не задано» = включено).
+	// Поля DEPRECATED (P4.1): на дефолты влияют только сохранением «явное false
+	// остаётся false» — чтение для legacy-адаптера main.go идёт ДО GetDefaults.
 	if r.CategoriesEnabled == nil {
 		v := true
 		r.CategoriesEnabled = &v

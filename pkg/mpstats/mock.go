@@ -274,6 +274,10 @@ func (w *DiscardWriter) SaveCategoryAliases(_ context.Context, rows []CategoryAl
 	return len(rows), nil
 }
 
+// SaveRun — no-op: журнал прогонов не пишется (mock-safety: --mock не трогает
+// БД; счётчик вызовов не нужен — запись идёт ровно один раз за прогон).
+func (w *DiscardWriter) SaveRun(_ context.Context, _ RunLog) error { return nil }
+
 // MockSubjects — детерминированный справочник предметов: 3 матча к нашей
 // вселенной (Футболки — неоднозначно: мужское и женское), 1 unmatched.
 func MockSubjects() []SubjectRow {

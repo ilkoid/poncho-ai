@@ -71,23 +71,40 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 //		фаза B — по каждому сматченному предмету: by_date (окно 28д) + items
 //	          (топ-500) + sellers (топ-200 продавцов, кап ручки) + keywords
 //	          (топ-фразы по count, кап ручки 5000, локальная сортировка);
-//		фаза C — категорийный rollup (P4, categories_enabled): C1 справочник
-//	          /category/list (TTL) + перестройка промо-алиасов локально; C2 мост
-//	          /subject/categories по сматченным предметам (TTL, полный список,
-//	          история срезов); C3 фокус-цикл /category/by_date + /category/sellers
-//	          по ≤max_categories категориям с весом Σrevenue связей (флаг
-//	          category_rollup_enabled; фокус — из последнего среза моста в БД).
+//		фаза C — категорийный rollup (P4): C1 справочник /category/list (TTL)
+//	          + перестройка промо-алиасов локально; C2 мост /subject/categories
+//	          по сматченным предметам (TTL, полный список, история срезов);
+//	          C3 фокус-цикл /category/by_date + /category/sellers по
+//	          ≤max_categories категориям с весом Σrevenue связей (фокус — из
+//	          последнего среза моста в БД).
+//
+// Фазы B/C управляются реестром Phases (P4.1): гейт каждой фазы стоит ДО
+// первого HTTP-запроса фазы (экономия квоты — суть механизма). Фаза A —
+// не фаза, исполняется всегда. Итог прогона пишется в журнал mpstats_runs
+// (SaveRun; ошибка записи не роняет прогон).
 //
 // Ошибки отдельных предметов/категорий не роняют прогон (Errors++, продолжаем);
 // ErrQuotaExhausted — фатален (дневная квота). DryRun скачивает, но не пишет
-// (фокус C3 при DryRun пуст — мост не писался, справочник качается без записи).
+// (фокус C3 при DryRun пуст — мост не писался, справочник качается без записи;
+// журнал прогона при DryRun тоже не пишется).
 func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 	start := time.Now()
+	res, err := d.run(ctx)
+	res.Duration = time.Since(start)
+	d.saveRun(ctx, start, res, err)
+	return res, err
+}
+
+// run — тело прогона (без записи журнала; Run оборачивает).
+func (d *Downloader) run(ctx context.Context) (*DownloadResult, error) {
 	res := &DownloadResult{}
+	res.PhasesDisabled = d.opts.Phases.Disabled()
+	res.phases = d.opts.Phases.Label()
 
 	d2 := d.opts.Date
 	d1 := shiftDate(d2, -(d.opts.WindowDays - 1))
-	d.progress("📅 Окно среза: %s → %s (fbs=1, снапшот=%s)", d1, d2, d2)
+	res.windowD1, res.windowD2 = d1, d2
+	d.progress("📅 Окно среза: %s → %s (fbs=1, снапшот=%s, phases=%s)", d1, d2, d2, d.opts.Phases.Label())
 
 	// Фаза A: справочник.
 	subjects, fetched, fresh, err := d.ensureSubjects(ctx)
@@ -139,99 +156,115 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		d.progress("🔬 Смоук-режим: первые %d предметов из %d", d.opts.LimitSubjects, res.Matched)
 	}
 
+	// Вся четвёрка B-фаз скипнута набором — цикл по предметам не нужен вовсе
+	// (255 предметов × 0 ручек; C2 мост всё равно использует todo).
 	var fatalErr error
-	for i, m := range todo {
-		if ctx.Err() != nil {
-			res.Duration = time.Since(start)
-			return res, ctx.Err()
-		}
-		d.progress("📦 [%d/%d] %s → id=%d", i+1, len(todo), m.CardSubjectName, m.MpSubjectID)
+	bAllSkipped := d.opts.Phases.Skip(PhaseSubjectsByDate) && d.opts.Phases.Skip(PhaseItems) &&
+		d.opts.Phases.Skip(PhaseSellers) && d.opts.Phases.Skip(PhaseKeywords)
+	if bAllSkipped {
+		d.progress("📦 Фаза B пропущена целиком (набор %s: %s)",
+			d.opts.Phases.Label(), strings.Join(res.PhasesDisabled, ", "))
+	} else {
+		for i, m := range todo {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			d.progress("📦 [%d/%d] %s → id=%d", i+1, len(todo), m.CardSubjectName, m.MpSubjectID)
 
-		daily, err := d.source.SubjectByDate(ctx, m.MpSubjectID, d1, d2)
-		if err != nil {
-			res.Errors++
-			if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-				break
-			}
-			d.progress("   ❌ by_date: %v", err)
-			continue
-		}
-		if !d.opts.DryRun && len(daily) > 0 {
-			if _, err := d.writer.SaveSubjectDaily(ctx, daily); err != nil {
-				res.Errors++
-				d.progress("   ❌ save daily: %v", err)
-				if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-					break
+			if !d.opts.Phases.Skip(PhaseSubjectsByDate) {
+				daily, err := d.source.SubjectByDate(ctx, m.MpSubjectID, d1, d2)
+				if err != nil {
+					res.Errors++
+					if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+						break
+					}
+					d.progress("   ❌ by_date: %v", err)
+					continue
 				}
-				continue
+				if !d.opts.DryRun && len(daily) > 0 {
+					if _, err := d.writer.SaveSubjectDaily(ctx, daily); err != nil {
+						res.Errors++
+						d.progress("   ❌ save daily: %v", err)
+						if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+							break
+						}
+						continue
+					}
+				}
+				res.DailyRows += len(daily)
 			}
-		}
-		res.DailyRows += len(daily)
 
-		items, err := d.source.SubjectItems(ctx, m.MpSubjectID, d1, d2, d.opts.TopItems)
-		if err != nil {
-			res.Errors++
-			if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-				break
-			}
-			d.progress("   ❌ items: %v", err)
-			continue
-		}
-		if !d.opts.DryRun && len(items.Rows) > 0 {
-			if _, err := d.writer.SaveSubjectItems(ctx, items.Rows); err != nil {
-				res.Errors++
-				d.progress("   ❌ save items: %v", err)
-				if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-					break
+			if !d.opts.Phases.Skip(PhaseItems) {
+				items, err := d.source.SubjectItems(ctx, m.MpSubjectID, d1, d2, d.opts.TopItems)
+				if err != nil {
+					res.Errors++
+					if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+						break
+					}
+					d.progress("   ❌ items: %v", err)
+					continue
 				}
-				continue
+				if !d.opts.DryRun && len(items.Rows) > 0 {
+					if _, err := d.writer.SaveSubjectItems(ctx, items.Rows); err != nil {
+						res.Errors++
+						d.progress("   ❌ save items: %v", err)
+						if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+							break
+						}
+						continue
+					}
+				}
+				res.ItemRows += len(items.Rows)
 			}
-		}
-		res.ItemRows += len(items.Rows)
 
-		sellers, err := d.source.SubjectSellers(ctx, m.MpSubjectID, d1, d2)
-		if err != nil {
-			res.Errors++
-			if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-				break
-			}
-			d.progress("   ❌ sellers: %v", err)
-			continue
-		}
-		if !d.opts.DryRun && len(sellers) > 0 {
-			if _, err := d.writer.SaveSubjectSellers(ctx, sellers); err != nil {
-				res.Errors++
-				d.progress("   ❌ save sellers: %v", err)
-				if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-					break
+			if !d.opts.Phases.Skip(PhaseSellers) {
+				sellers, err := d.source.SubjectSellers(ctx, m.MpSubjectID, d1, d2)
+				if err != nil {
+					res.Errors++
+					if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+						break
+					}
+					d.progress("   ❌ sellers: %v", err)
+					continue
 				}
-				continue
+				if !d.opts.DryRun && len(sellers) > 0 {
+					if _, err := d.writer.SaveSubjectSellers(ctx, sellers); err != nil {
+						res.Errors++
+						d.progress("   ❌ save sellers: %v", err)
+						if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+							break
+						}
+						continue
+					}
+				}
+				res.SellerRows += len(sellers)
 			}
-		}
-		res.SellerRows += len(sellers)
 
-		keywords, err := d.source.SubjectKeywords(ctx, m.MpSubjectID, d1, d2)
-		if err != nil {
-			res.Errors++
-			if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-				break
-			}
-			d.progress("   ❌ keywords: %v", err)
-			continue
-		}
-		keywords = d.topKeywords(keywords)
-		d.progress("   🔑 keywords: %d фраз (топ-%d по count)", len(keywords), d.opts.TopKeywords)
-		if !d.opts.DryRun && len(keywords) > 0 {
-			if _, err := d.writer.SaveSubjectKeywords(ctx, keywords); err != nil {
-				res.Errors++
-				d.progress("   ❌ save keywords: %v", err)
-				if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
-					break
+			if !d.opts.Phases.Skip(PhaseKeywords) {
+				keywords, err := d.source.SubjectKeywords(ctx, m.MpSubjectID, d1, d2)
+				if err != nil {
+					res.Errors++
+					if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+						break
+					}
+					d.progress("   ❌ keywords: %v", err)
+					continue
 				}
-				continue
+				keywords = d.topKeywords(keywords)
+				d.progress("   🔑 keywords: %d фраз (топ-%d по count)", len(keywords), d.opts.TopKeywords)
+				if !d.opts.DryRun && len(keywords) > 0 {
+					if _, err := d.writer.SaveSubjectKeywords(ctx, keywords); err != nil {
+						res.Errors++
+						d.progress("   ❌ save keywords: %v", err)
+						if fatalErr = d.handleSubjectErr(err); fatalErr != nil {
+							break
+						}
+						continue
+					}
+				}
+				res.KeywordRows += len(keywords)
 			}
 		}
-		res.KeywordRows += len(keywords)
 	}
 
 	// Фаза C: категорийный rollup — только если фаза B не остановлена квотой.
@@ -241,7 +274,6 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		}
 	}
 
-	res.Duration = time.Since(start)
 	return res, fatalErr
 }
 
@@ -261,98 +293,115 @@ func (d *Downloader) topKeywords(rows []KeywordRow) []KeywordRow {
 // (локально, 0 запросов API); C2 — мост «предмет → его категории» (TTL,
 // полный список, история срезов); C3 — фокус-цикл by_date+sellers по
 // ≤max_categories категориям с весом Σrevenue связей последнего среза моста
-// (эвристика ВЫБОРА набора, не хранимая метрика — V3 аудита). Ошибки
-// отдельных предметов/категорий не роняют прогон (Errors++); квота фатальна.
+// (эвристика ВЫБОРА набора, не хранимая метрика — V3 аудита). Фазы
+// управляются реестром Phases (P4.1): categories_list / subject_categories /
+// category_daily / category_sellers — гейт ДО первого запроса фазы
+// (TTL-гейты внутри). Ошибки отдельных предметов/категорий не роняют прогон
+// (Errors++); квота фатальна.
 func (d *Downloader) runCategoryPhase(ctx context.Context, d1, d2 string, todo []SubjectMatch, res *DownloadResult) error {
-	if !d.opts.CategoriesEnabled {
-		d.progress("🗂 Фаза C пропущена (categories_enabled=false)")
-		return nil
-	}
-
 	// C1: справочник категорий.
-	freshSince := time.Now().Add(-time.Duration(d.opts.CategoriesTTLDays) * 24 * time.Hour)
-	fresh, err := d.writer.CategoriesFreshSince(ctx, freshSince)
-	if err != nil {
-		return fmt.Errorf("categories freshness: %w", err)
-	}
-	if fresh {
-		d.progress("🗂 C1: справочник категорий свеж (TTL %dд) — не перекачиваю", d.opts.CategoriesTTLDays)
+	if d.opts.Phases.Skip(PhaseCategoriesList) {
+		d.progress("🗂 C1 пропущен (фаза categories_list отключена набором)")
 	} else {
-		rows, err := d.source.CategoryList(ctx, d2)
+		freshSince := time.Now().Add(-time.Duration(d.opts.CategoriesTTLDays) * 24 * time.Hour)
+		fresh, err := d.writer.CategoriesFreshSince(ctx, freshSince)
 		if err != nil {
-			if fatal := d.handleSubjectErr(err); fatal != nil {
-				return fatal
-			}
-			res.Errors++
-			d.progress("   ❌ category/list: %v (C1 пропущен, алиасы не перестраиваю)", err)
-		} else {
-			d.progress("🗂 C1: справочник категорий: %d путей", len(rows))
-			if !d.opts.DryRun && len(rows) > 0 {
-				if _, err := d.writer.SaveCategories(ctx, rows); err != nil {
-					res.Errors++
-					d.progress("   ❌ save categories: %v", err)
-				} else {
-					res.CategoryRows += len(rows)
-					// Перестройка промо-алиасов после словаря (локально, 0 запросов).
-					aliases, aErr := d.deriveAliases(ctx)
-					if aErr != nil {
-						res.Errors++
-						d.progress("   ❌ derive aliases: %v", aErr)
-					} else if len(aliases) > 0 {
-						if _, err := d.writer.SaveCategoryAliases(ctx, aliases); err != nil {
-							res.Errors++
-							d.progress("   ❌ save aliases: %v", err)
-						} else {
-							res.CategoryAliasRows += len(aliases)
-							d.progress("🔀 C1: промо-алиасы: %d (суффикс-матч по словарю)", len(aliases))
-						}
-					}
-				}
-			} else if d.opts.DryRun {
-				res.CategoryRows += len(rows)
-			}
+			return fmt.Errorf("categories freshness: %w", err)
 		}
-	}
-
-	// C2: мост «предмет → его категории» (история срезов).
-	linkFreshSince := time.Now().Add(-time.Duration(d.opts.SubjectCategoriesTTLDays) * 24 * time.Hour)
-	linkFresh, err := d.writer.SubjectCategoriesFreshSince(ctx, linkFreshSince)
-	if err != nil {
-		return fmt.Errorf("subject_categories freshness: %w", err)
-	}
-	if linkFresh {
-		d.progress("🔗 C2: мост предмет→категории свеж (TTL %dд) — не перекачиваю", d.opts.SubjectCategoriesTTLDays)
-	} else {
-		for i, m := range todo {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			d.progress("🔗 C2: [%d/%d] %s → id=%d", i+1, len(todo), m.CardSubjectName, m.MpSubjectID)
-			rows, err := d.source.SubjectCategories(ctx, m.MpSubjectID, d1, d2)
+		if fresh {
+			res.PhasesTTLSkipped = append(res.PhasesTTLSkipped, string(PhaseCategoriesList))
+			d.progress("🗂 C1: справочник категорий свеж (TTL %dд) — не перекачиваю", d.opts.CategoriesTTLDays)
+		} else {
+			rows, err := d.source.CategoryList(ctx, d2)
 			if err != nil {
 				if fatal := d.handleSubjectErr(err); fatal != nil {
 					return fatal
 				}
 				res.Errors++
-				d.progress("   ❌ subject/categories: %v", err)
-				continue
-			}
-			rows = rankSubjectCategories(rows)
-			if !d.opts.DryRun && len(rows) > 0 {
-				if _, err := d.writer.SaveSubjectCategories(ctx, rows); err != nil {
-					res.Errors++
-					d.progress("   ❌ save subject_categories: %v", err)
-					continue
+				d.progress("   ❌ category/list: %v (C1 пропущен, алиасы не перестраиваю)", err)
+			} else {
+				d.progress("🗂 C1: справочник категорий: %d путей", len(rows))
+				if !d.opts.DryRun && len(rows) > 0 {
+					if _, err := d.writer.SaveCategories(ctx, rows); err != nil {
+						res.Errors++
+						d.progress("   ❌ save categories: %v", err)
+					} else {
+						res.CategoryRows += len(rows)
+						// Перестройка промо-алиасов после словаря (локально, 0 запросов).
+						aliases, aErr := d.deriveAliases(ctx)
+						if aErr != nil {
+							res.Errors++
+							d.progress("   ❌ derive aliases: %v", aErr)
+						} else if len(aliases) > 0 {
+							if _, err := d.writer.SaveCategoryAliases(ctx, aliases); err != nil {
+								res.Errors++
+								d.progress("   ❌ save aliases: %v", err)
+							} else {
+								res.CategoryAliasRows += len(aliases)
+								d.progress("🔀 C1: промо-алиасы: %d (суффикс-матч по словарю)", len(aliases))
+							}
+						}
+					}
+				} else if d.opts.DryRun {
+					res.CategoryRows += len(rows)
 				}
 			}
-			res.SubjectCategoryRows += len(rows)
 		}
 	}
 
-	// C3: фокус-цикл by_date + sellers.
-	if !d.opts.CategoryRollupEnabled {
-		d.progress("🗂 C3 пропущен (category_rollup_enabled=false; справочник и мост обновлены)")
+	// C2: мост «предмет → его категории» (история срезов).
+	if d.opts.Phases.Skip(PhaseSubjectCategories) {
+		d.progress("🔗 C2 пропущен (фаза subject_categories отключена набором)")
+	} else {
+		linkFreshSince := time.Now().Add(-time.Duration(d.opts.SubjectCategoriesTTLDays) * 24 * time.Hour)
+		linkFresh, err := d.writer.SubjectCategoriesFreshSince(ctx, linkFreshSince)
+		if err != nil {
+			return fmt.Errorf("subject_categories freshness: %w", err)
+		}
+		if linkFresh {
+			res.PhasesTTLSkipped = append(res.PhasesTTLSkipped, string(PhaseSubjectCategories))
+			d.progress("🔗 C2: мост предмет→категории свеж (TTL %dд) — не перекачиваю", d.opts.SubjectCategoriesTTLDays)
+		} else {
+			for i, m := range todo {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				d.progress("🔗 C2: [%d/%d] %s → id=%d", i+1, len(todo), m.CardSubjectName, m.MpSubjectID)
+				rows, err := d.source.SubjectCategories(ctx, m.MpSubjectID, d1, d2)
+				if err != nil {
+					if fatal := d.handleSubjectErr(err); fatal != nil {
+						return fatal
+					}
+					res.Errors++
+					d.progress("   ❌ subject/categories: %v", err)
+					continue
+				}
+				rows = rankSubjectCategories(rows)
+				if !d.opts.DryRun && len(rows) > 0 {
+					if _, err := d.writer.SaveSubjectCategories(ctx, rows); err != nil {
+						res.Errors++
+						d.progress("   ❌ save subject_categories: %v", err)
+						continue
+					}
+				}
+				res.SubjectCategoryRows += len(rows)
+			}
+		}
+	}
+
+	// C3: фокус-цикл by_date + sellers — независимые гейты category_daily и
+	// category_sellers (P4.1); обе скипнуты — цикл не нужен вовсе.
+	if d.opts.Phases.Skip(PhaseCategoryDaily) && d.opts.Phases.Skip(PhaseCategorySellers) {
+		d.progress("🗂 C3 пропущен (фазы category_daily и category_sellers отключены набором)")
 		return nil
+	}
+	// F1 (kb/49): числитель и знаменатель доли берутся из одного окна
+	// BETWEEN d2-27 AND d2; набор, разлучающий пару category_daily /
+	// category_sellers, оставляет долю неконсистентной — предупреждаем
+	// (золотой кейс 7 phase-registry.md).
+	if d.opts.Phases.Skip(PhaseCategoryDaily) != d.opts.Phases.Skip(PhaseCategorySellers) {
+		d.progress("⚠️ набор %s разлучает пару окна доли (category_daily=%v, category_sellers=%v): доля на этом срезе неконсистентна (F1, phase-registry.md §5)",
+			d.opts.Phases.Label(), d.opts.Phases.Skip(PhaseCategoryDaily), d.opts.Phases.Skip(PhaseCategorySellers))
 	}
 	focus, err := d.writer.LoadFocusCategories(ctx, d.opts.MaxCategories)
 	if err != nil {
@@ -369,43 +418,99 @@ func (d *Downloader) runCategoryPhase(ctx context.Context, d1, d2 string, todo [
 		}
 		d.progress("🗂 C3: [%d/%d] %s (вес Σrevenue связей=%.0f)", i+1, len(focus), f.Path, f.Weight)
 
-		daily, err := d.source.CategoryByDate(ctx, f.Path, d1, d2)
-		if err != nil {
-			if fatal := d.handleSubjectErr(err); fatal != nil {
-				return fatal
-			}
-			res.Errors++
-			d.progress("   ❌ category/by_date: %v", err)
-			continue
-		}
-		if !d.opts.DryRun && len(daily) > 0 {
-			if _, err := d.writer.SaveCategoryDaily(ctx, daily); err != nil {
+		if !d.opts.Phases.Skip(PhaseCategoryDaily) {
+			daily, err := d.source.CategoryByDate(ctx, f.Path, d1, d2)
+			if err != nil {
+				if fatal := d.handleSubjectErr(err); fatal != nil {
+					return fatal
+				}
 				res.Errors++
-				d.progress("   ❌ save category daily: %v", err)
+				d.progress("   ❌ category/by_date: %v", err)
 				continue
 			}
+			if !d.opts.DryRun && len(daily) > 0 {
+				if _, err := d.writer.SaveCategoryDaily(ctx, daily); err != nil {
+					res.Errors++
+					d.progress("   ❌ save category daily: %v", err)
+					continue
+				}
+			}
+			res.CategoryDailyRows += len(daily)
 		}
-		res.CategoryDailyRows += len(daily)
 
-		sellers, err := d.source.CategorySellers(ctx, f.Path, d1, d2)
-		if err != nil {
-			if fatal := d.handleSubjectErr(err); fatal != nil {
-				return fatal
-			}
-			res.Errors++
-			d.progress("   ❌ category/sellers: %v", err)
-			continue
-		}
-		if !d.opts.DryRun && len(sellers) > 0 {
-			if _, err := d.writer.SaveCategorySellers(ctx, sellers); err != nil {
+		if !d.opts.Phases.Skip(PhaseCategorySellers) {
+			sellers, err := d.source.CategorySellers(ctx, f.Path, d1, d2)
+			if err != nil {
+				if fatal := d.handleSubjectErr(err); fatal != nil {
+					return fatal
+				}
 				res.Errors++
-				d.progress("   ❌ save category sellers: %v", err)
+				d.progress("   ❌ category/sellers: %v", err)
 				continue
 			}
+			if !d.opts.DryRun && len(sellers) > 0 {
+				if _, err := d.writer.SaveCategorySellers(ctx, sellers); err != nil {
+					res.Errors++
+					d.progress("   ❌ save category sellers: %v", err)
+					continue
+				}
+			}
+			res.CategorySellerRows += len(sellers)
 		}
-		res.CategorySellerRows += len(sellers)
 	}
 	return nil
+}
+
+// saveRun пишет строку журнала mpstats_runs в конце прогона (любой исход;
+// DryRun не пишет). Контекст отвязан от родителя (context.WithoutCancel):
+// статус interrupted обязан попадать в журнал даже при отмене прогона
+// (ctrl-c/таймаут). Ошибка записи НЕ роняет прогон — только лог прогресса.
+func (d *Downloader) saveRun(parent context.Context, start time.Time, res *DownloadResult, runErr error) {
+	if d.opts.DryRun {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+	defer cancel()
+	if err := d.writer.SaveRun(ctx, runLogFrom(start, res, runErr)); err != nil {
+		d.progress("⚠️ журнал mpstats_runs не записан: %v", err)
+	}
+}
+
+// runLogFrom собирает RunLog из результата прогона. Статус: interrupted —
+// прогон отменён (ctx.Err), failed — фатальная ошибка (квота/сеть), errors —
+// были ошибки строк (прогон дошёл до конца), ok — чисто.
+func runLogFrom(start time.Time, res *DownloadResult, runErr error) RunLog {
+	status := "ok"
+	switch {
+	case runErr != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)):
+		status = "interrupted"
+	case runErr != nil:
+		status = "failed"
+	case res.Errors > 0:
+		status = "errors"
+	}
+	return RunLog{
+		StartedAt:        start,
+		FinishedAt:       time.Now(),
+		PhaseSet:         res.phases,
+		D1:               res.windowD1,
+		D2:               res.windowD2,
+		Status:           status,
+		Subjects:         res.SubjectsLoaded,
+		DailyRows:        res.DailyRows,
+		ItemRows:         res.ItemRows,
+		SellerRows:       res.SellerRows,
+		KeywordRows:      res.KeywordRows,
+		Categories:       res.CategoryRows,
+		SubjectsLink:     res.SubjectCategoryRows,
+		CatDaily:         res.CategoryDailyRows,
+		CatSellers:       res.CategorySellerRows,
+		Aliases:          res.CategoryAliasRows,
+		Errors:           res.Errors,
+		DurationSec:      int(res.Duration.Seconds()),
+		PhasesDisabled:   res.PhasesDisabled,
+		PhasesTTLSkipped: res.PhasesTTLSkipped,
+	}
 }
 
 // logFocusOutsideDict логирует фокус-пути, отсутствующие в справочнике
