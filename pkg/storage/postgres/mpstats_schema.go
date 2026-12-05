@@ -237,6 +237,161 @@ CREATE INDEX IF NOT EXISTS idx_mpstats_subject_keywords_kw
     ON mpstats_subject_keywords (keyword);
 `
 
+const mpstatsCategoriesTableSQL = `
+-- Справочник категорий WB (/category/list, include_promo=0; TTL-upsert
+-- «последний срез»). Ключ — category_path: числового ID у категорий НЕТ;
+-- переименование категории = новый ключ (дыра в серии; старая строка остаётся
+-- «мёртвой» — свежесть пути = snapshot_date).
+CREATE TABLE IF NOT EXISTS mpstats_categories (
+    category_path     TEXT PRIMARY KEY,
+    revenue           NUMERIC(20,2),
+    revenue_previous  NUMERIC(20,2),
+    sales             BIGINT,
+    sales_previous    BIGINT,
+    items             BIGINT,
+    items_previous    BIGINT,
+    items_with_sales  BIGINT,
+    brands            BIGINT,
+    sellers           BIGINT,
+    snapshot_date     DATE   NOT NULL,      -- дата среза (= d2 прогона)
+    raw               JSONB NOT NULL,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE mpstats_categories IS
+    'Справочник категорий WB (RAW, /category/list, include_promo=0): метрики — СНИМОК на snapshot_date во внутреннем окне MPStats (в спеке ручки НЕТ d1/d2 — окно не настраивается, документации нет; параметры date/currency/currency_rate не передаём: семантика date не документирована, currency = RUB по умолчанию — аудит kb/48/V1); revenue_previous — предыдущее внутреннее окно. Дерево категорий НЕ аддитивно: родитель меньше ребёнка («Женщинам» items=1382 < «Женщинам/Брюки/Брюки» items=9837, проба 05.12) — sum() и суммирование уровней ЗАПРЕЩЕНЫ. Справочник НЕ полная вселенная категорий: ~6-8% путей связок mpstats_subject_categories отсутствует в list (витрины «Сделано в России/...», «Новый год/...» — аудит V2 kb/48) — отсутствие пути в справочнике НЕ означает несуществующей категории. У категорий нет числового ID: category_path — единственный ключ; переименование = новая строка (мёртвые пути фильтровать по snapshot_date)';
+`
+
+const mpstatsSubjectCategoriesTableSQL = `
+-- Мост «предмет → его категории» (/subject/categories), ИСТОРИЯ СРЕЗОВ:
+-- новый срез = новая snapshot_date, история не затирается (Требование 1
+-- issue #1). ПОЛНЫЙ список связей (не топ-N — доля предмета в категориях
+-- мимо топа не должна теряться, критерий 4 issue #1); rank — наша локальная
+-- пересортировка revenue desc (порядок выдачи ручки не документирован).
+CREATE TABLE IF NOT EXISTS mpstats_subject_categories (
+    subject_id         BIGINT NOT NULL,
+    snapshot_date      DATE   NOT NULL,
+    category_path      TEXT   NOT NULL,
+    rank               INTEGER,          -- место по revenue среди связей предмета в срезе
+    period_start       DATE,             -- параметры вызова (окно метрик, у нас 28д)
+    period_end         DATE,
+    items              BIGINT,
+    items_with_sells   BIGINT,
+    items_with_sells_percent NUMERIC(8,2),
+    brands             BIGINT,
+    brands_with_sells  BIGINT,
+    brands_with_sells_percent NUMERIC(8,2),
+    sellers            BIGINT,
+    sellers_with_sells BIGINT,
+    sellers_with_sells_percent NUMERIC(8,2),
+    sales              BIGINT,
+    sales_estimated    BIGINT,
+    revenue            NUMERIC(20,2),
+    revenue_estimated  NUMERIC(20,2),
+    revenue_estimated_before_spp NUMERIC(20,2),
+    sales_per_items_average          NUMERIC(10,4),
+    sales_per_items_with_sells_average NUMERIC(10,4),
+    revenue_per_items_average        NUMERIC(14,2),
+    revenue_per_items_with_sells_average NUMERIC(14,2),
+    avg_price          NUMERIC(12,2),
+    rating             NUMERIC(4,2),
+    comments           NUMERIC(10,4),   -- дробное среднее, НЕ счётчик
+    raw                JSONB NOT NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (subject_id, snapshot_date, category_path)
+);
+
+COMMENT ON TABLE mpstats_subject_categories IS
+    'Мост «предмет → его категории» (RAW, /subject/categories, история срезов по snapshot_date): метрики строки — срез «предмет в категории» за ОКНО вызова (period_start..period_end, у нас 28д); семантика уровней дерева НЕ документирована (родитель меньше ребёнка — простое включение уровней опровергнуто, проба 05.12; трактовка «товары предмета в категории» — рабочая гипотеза); НЕ вся категория и НЕ весь предмет. Разные базы со словарём mpstats_categories (снимок на дату) и с mpstats_category_daily (поток по дням) — складывать нельзя (Требование 2 issue #1). Дерево не аддитивно — sum() по уровням и sum() метрик связок в рамках категории ЗАПРЕЩЁН (один предмет в сотнях категорий: 436 у предмета 11, из них 402 есть в словаре list — 34 витрины вне, аудит kb/48); доля «нашего предмета в категории» суммируется только по нашим предметам внутри ОДНОЙ категории, по разным категориям НЕ суммируется. Срез полный, не топ-N; rank — наша пересортировка revenue desc; мёртвые пути после переименования НЕ удаляются — фильтровать по последнему snapshot_date среза предмета';
+`
+
+const mpstatsCategoryDailyTableSQL = `
+-- Дневные тоталы категории (/category/by_date, groupBy=day). upsert по
+-- (category_path, period_date) идемпотентен — самолечение дыр перепрогонами.
+CREATE TABLE IF NOT EXISTS mpstats_category_daily (
+    category_path        TEXT NOT NULL,
+    period_date          DATE NOT NULL,
+    sales                BIGINT,
+    sales_estimated      BIGINT,
+    revenue              NUMERIC(20,2),
+    revenue_estimated    NUMERIC(20,2),
+    revenue_estimated_before_spp NUMERIC(20,2),
+    balance              BIGINT,
+    balance_price        NUMERIC(20,2),
+    avg_price            NUMERIC(12,2),
+    avg_sale_price       NUMERIC(12,2),
+    items                BIGINT,
+    items_with_sells     BIGINT,
+    brands               BIGINT,
+    brands_with_sells    BIGINT,
+    sellers              BIGINT,
+    sellers_with_sells   BIGINT,
+    comments             NUMERIC(10,4),  -- дробное среднее (33.34), НЕ счётчик
+    rating               NUMERIC(4,2),
+    raw                  JSONB NOT NULL,
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (category_path, period_date)
+);
+
+COMMENT ON TABLE mpstats_category_daily IS
+    'Дневные тоталы категории WB (RAW, /category/by_date): ЕДИНСТВЕННЫЙ честный rollup категории — суммирование предметов (mpstats_subject_*) или дочерних категорий ЗАПРЕЩЕНО (двойной счёт: один товар в нескольких нишах, issue #14; дерево не аддитивно — родитель меньше ребёнка). ПОТОКИ (можно суммировать по окну): sales, sales_estimated, revenue, revenue_estimated*; СНАПШОТ-на-день (НЕ суммировать): balance*, avg_price*, items*, brands*, sellers*, comments, rating. Последний день окна может отсутствовать до готовности MPStats; у свежих дней sales_estimated/revenue_estimated = 0 — это «оценка не готова», НЕ ноль-метрика (следующий прогон долечивает upsert-ом, kb/48)';
+`
+
+const mpstatsCategorySellersTableSQL = `
+-- Топ-200 продавцов категории (/category/sellers, sortModel revenue desc,
+-- окно 28д, кап ручки: total=200 у крупных категорий, у малых — фактическое
+-- число продавцов; пагинация мертва — 1 запрос). Клон mpstats_subject_sellers
+-- с category_path; seller_id = supplier_id WB (наш — 799).
+CREATE TABLE IF NOT EXISTS mpstats_category_sellers (
+    category_path             TEXT NOT NULL,
+    snapshot_date             DATE NOT NULL,
+    seller_id                 BIGINT NOT NULL,
+    position                  INTEGER,     -- ранг по revenue за окно среди топ-200
+    name                      TEXT,
+    inn                       TEXT,
+    items                     BIGINT,      -- скоуп категории, снапшот
+    items_with_sells          BIGINT,
+    items_with_sells_percent  NUMERIC(8,2),
+    brands                    BIGINT,      -- скоуп категории, снапшот
+    brands_with_sells         BIGINT,
+    brands_with_sells_percent NUMERIC(8,2),
+    sales                     BIGINT,      -- агрегаты окна 28д
+    sales_estimated           BIGINT,
+    revenue                   NUMERIC(20,2),
+    revenue_estimated         NUMERIC(20,2),
+    revenue_estimated_before_spp NUMERIC(20,2),
+    sales_per_items_average          NUMERIC(10,4),
+    sales_per_items_with_sells_average NUMERIC(10,4),
+    revenue_per_items_average        NUMERIC(14,2),
+    revenue_per_items_with_sells_average NUMERIC(14,2),
+    balance                   BIGINT,      -- снапшот остатков В КАТЕГОРИИ
+    balance_price             NUMERIC(20,2),
+    avg_price                 NUMERIC(12,2),
+    rating                    NUMERIC(4,2),
+    comments                  NUMERIC(10,4),
+    raw                       JSONB NOT NULL, -- graph_* продавца — только здесь
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (category_path, snapshot_date, seller_id)
+);
+
+COMMENT ON TABLE mpstats_category_sellers IS
+    'Продавцы категории (RAW, /category/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах категории; sum() по snapshot_date и суммирование одного продавца по категориям/предметам ЗАПРЕЩЕНЫ (окна перекрываются, товар в нескольких нишах). position — ранг по revenue за окно среди топ-200 (кап ручки для крупных категорий; у малых total = фактическое число продавцов); отсутствие строки = вне топ-200, фактический ранг не хранится и не выдумывается. «Доля продавца в категории» = seller.revenue / sum(mpstats_category_daily.revenue) ЗА ТО ЖЕ ОКНО (столбцов окна в таблице НЕТ — окно = конвенция вызова 28д: period_date BETWEEN snapshot_date - 27 AND snapshot_date) — делить на revenue ОДНОГО дня НЕЛЬЗЯ: числитель — 28д-агрегат (блокер B1 аудита kb/48; эталон — COMMENT mpstats_subject_sellers). Численность продавцов категории — mpstats_category_daily.sellers; summary ручки (графики категории, дубль by_date) не храним';
+`
+
+const mpstatsCategoryAliasesTableSQL = `
+-- Промо-алиасы — НАША локальная деривация (0 запросов API, Требование 3-б
+-- issue #1): наибольший суффикс промо-пути, присутствующий в словаре
+-- mpstats_categories. Пересчитывается в C1 после обновления словаря.
+CREATE TABLE IF NOT EXISTS mpstats_category_aliases (
+    promo_path  TEXT PRIMARY KEY,
+    clean_path  TEXT,                     -- NULL = чистого соответствия нет
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE mpstats_category_aliases IS
+    'Промо-алиасы категорий (наша деривация, НЕ данные API): clean_path = наибольший суффикс promo_path (по сегментам «/»), присутствующий в словаре mpstats_categories; NULL = промо-ветка без чистого соответствия. Источник promo_path — distinct mpstats_subject_items.raw->>''category'' (промо-разметка витрины «Акции/...» и т.п.); raw предметов НЕ изменяется (базовый вариант Требования 3-а сохранён). Пересчёт при каждом обновлении словаря (фаза C1 загрузчика, 0 запросов API); вес алиасов в аналитике = только нормализация, не метрика (план P4 kb/48)';
+`
+
 // initMpStatsSchema создаёт mpstats-таблицы. Каждый DDL — отдельный Exec
 // (паттерн fsa_schema.go; pgx не парсит multi-statement с выражениями).
 func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
@@ -253,6 +408,12 @@ func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"mpstats_subject_sellers", mpstatsSubjectSellersTableSQL},
 		{"mpstats_subject_keywords", mpstatsSubjectKeywordsTableSQL},
 		{"idx_mpstats_subject_keywords_kw", mpstatsSubjectKeywordsKwIndexSQL},
+		// Фаза C: категорийный rollup (P4, kb/48).
+		{"mpstats_categories", mpstatsCategoriesTableSQL},
+		{"mpstats_subject_categories", mpstatsSubjectCategoriesTableSQL},
+		{"mpstats_category_daily", mpstatsCategoryDailyTableSQL},
+		{"mpstats_category_sellers", mpstatsCategorySellersTableSQL},
+		{"mpstats_category_aliases", mpstatsCategoryAliasesTableSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
@@ -262,10 +423,12 @@ func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // grantMpStatsReadonly выдаёт read-only доступ к mpstats-таблицам, открытым
-// MCP-каналу сразу (планы P2/P3: sellers и keywords — GRANT SELECT mcp_ro).
-// Роли — те же, что для analytical (env ANALYTICAL_RO_ROLES, default mcp_ro;
-// пустое значение = гранты off; отсутствующие в pg_roles пропускаются).
-// USAGE на public уже есть у роли PUBLIC — хватает GRANT SELECT.
+// MCP-каналу сразу (P2/P3: sellers и keywords; P4 — все 5 категорийных
+// таблиц, kb/48: на корпбазе роль из env ANALYTICAL_RO_ROLES = arm_ai_ro,
+// критерий 1 issue #1). Роли — те же, что для analytical (env
+// ANALYTICAL_RO_ROLES, default mcp_ro; пустое значение = гранты off;
+// отсутствующие в pg_roles пропускаются). USAGE на public уже есть у роли
+// PUBLIC — хватает GRANT SELECT.
 func grantMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, role := range analyticalRORoles() {
 		var exists bool
@@ -277,7 +440,16 @@ func grantMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 		if !exists {
 			continue
 		}
-		for _, table := range []string{"mpstats_subject_sellers", "mpstats_subject_keywords"} {
+		for _, table := range []string{
+			"mpstats_subject_sellers",
+			"mpstats_subject_keywords",
+			// Фаза C (P4): категорийный rollup — гранты по issue #1 (критерий 1).
+			"mpstats_categories",
+			"mpstats_subject_categories",
+			"mpstats_category_daily",
+			"mpstats_category_sellers",
+			"mpstats_category_aliases",
+		} {
 			if _, err := pool.Exec(ctx,
 				fmt.Sprintf(`GRANT SELECT ON TABLE public.%s TO %s`, table, quoteIdent(role))); err != nil {
 				return fmt.Errorf("grant %s to %s: %w", table, role, err)

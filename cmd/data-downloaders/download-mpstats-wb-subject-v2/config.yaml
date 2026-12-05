@@ -15,6 +15,11 @@ mpstats:
   top_items: 500                  # потолок окна AG-Grid
   top_keywords: 1000              # топ фраз предмета по count (потолок 5000 = кап ручки; kb/47)
   subject_ttl_days: 7             # справочник раз в неделю (~15 запросов)
+  categories_enabled: true        # фаза C: категорийный rollup (P4, kb/48)
+  category_rollup_enabled: true   # C3: фокус-цикл by_date+sellers (≤max_categories)
+  max_categories: 200             # кап фокус-набора по весу Σrevenue связей моста
+  categories_ttl_days: 7          # справочник категорий раз в неделю
+  subject_categories_ttl_days: 7  # мост «предмет → категории» раз в неделю (полный срез)
   subject_overrides: {}           # наш subject_name → id MPStats (коллизии)
 
 storage:

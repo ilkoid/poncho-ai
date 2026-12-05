@@ -169,3 +169,110 @@ func (s *RESTSource) SubjectKeywords(ctx context.Context, subjectID int64, d1, d
 	}
 	return resp.Queries, nil
 }
+
+// CategoryList возвращает справочник ВСЕХ категорий WB одним запросом
+// (POST /category/list). Ответ — плоский список, отсортированный по выручке;
+// body/gridBody ручкой игнорируется (пробы 05.12: R1==R2 побайтно) —
+// пагинации нет. include_promo=0 явно (акционные категории — шум для
+// рыночного сравнения; мост промо-сегментов не содержит — план P4).
+// Метрики — внутреннее окно MPStats на дату вызова: параметры
+// date/currency/currency_rate осознанно не передаём (семантика date не
+// документирована, currency = RUB по умолчанию — V1 аудита kb/48).
+// Кириллица и слэши пути — в теле ответа, URL-кодирование не требуется.
+func (s *RESTSource) CategoryList(ctx context.Context, snapshotDate string) ([]CategoryRow, error) {
+	q := url.Values{
+		"fbs":           {"1"},
+		"include_promo": {"0"},
+	}
+	var rows []CategoryRow
+	if err := s.client.postJSON(ctx, "/category/list", q, struct{}{}, &rows); err != nil {
+		return nil, fmt.Errorf("category/list: %w", err)
+	}
+	for i := range rows {
+		rows[i].SnapshotDate = snapshotDate
+	}
+	return rows, nil
+}
+
+// SubjectCategories возвращает ПОЛНЫЙ список категорий предмета за [d1, d2]
+// (POST /subject/categories). path — ЦЕЛОЧИСЛЕННЫЙ id предмета (не имя!);
+// конверт плоский (без AG-Grid), body игнорируется — шлём пустой объект.
+// Порядок выдачи по живым пробам совпадает с revenue desc, но документации
+// нет — ранжирование делает Downloader локальной пересортировкой (Rank).
+func (s *RESTSource) SubjectCategories(ctx context.Context, subjectID int64, d1, d2 string) ([]SubjectCategoryRow, error) {
+	q := url.Values{
+		"path": {strconv.FormatInt(subjectID, 10)},
+		"d1":   {d1},
+		"d2":   {d2},
+		"fbs":  {"1"},
+	}
+	var rows []SubjectCategoryRow
+	if err := s.client.postJSON(ctx, "/subject/categories", q, struct{}{}, &rows); err != nil {
+		return nil, fmt.Errorf("subject/categories id=%d: %w", subjectID, err)
+	}
+	for i := range rows {
+		rows[i].SubjectID = subjectID
+		rows[i].SnapshotDate = d2
+		rows[i].PeriodStart = d1
+		rows[i].PeriodEnd = d2
+	}
+	return rows, nil
+}
+
+// CategoryByDate возвращает дневные тоталы категории за [d1, d2]
+// (POST /category/by_date, groupBy=day). Клон SubjectByDate: ответ — плоский
+// массив (без AG-Grid-обёртки), nil-body. path — строка-путь категории:
+// кириллица и слэши уходят через url.Values (Encode → %2F, percent-encoding).
+func (s *RESTSource) CategoryByDate(ctx context.Context, path, d1, d2 string) ([]CategoryDailyRow, error) {
+	q := url.Values{
+		"path":    {path},
+		"groupBy": {"day"},
+		"d1":      {d1},
+		"d2":      {d2},
+		"fbs":     {"1"},
+	}
+	var rows []CategoryDailyRow
+	if err := s.client.postJSON(ctx, "/category/by_date", q, nil, &rows); err != nil {
+		return nil, fmt.Errorf("category/by_date path=%s: %w", path, err)
+	}
+	for i := range rows {
+		rows[i].CategoryPath = path
+	}
+	return rows, nil
+}
+
+// CategorySellers возвращает топ-продавцов категории за [d1, d2]
+// (POST /category/sellers). Клон SubjectSellers: ручка сама зажимает выдачу
+// на топ-200 (total=200 у крупных категорий, у малых — фактическое число
+// продавцов; пагинация игнорируется — kb/48), поэтому окно AG-Grid задаём с
+// запасом (PageSizeMax) и делаем ровно один запрос. summary (графики
+// категории, дубль by_date) не декодируем; graph_* продавцов остаются в Raw.
+func (s *RESTSource) CategorySellers(ctx context.Context, path, d1, d2 string) ([]CategorySellerRow, error) {
+	q := url.Values{
+		"path": {path},
+		"d1":   {d1},
+		"d2":   {d2},
+		"fbs":  {"1"},
+	}
+	body := gridBody{
+		StartRow:  0,
+		EndRow:    PageSizeMax,
+		SortModel: []sortModel{{ColID: "revenue", Sort: "desc"}},
+	}
+	var env struct {
+		StartRow int                 `json:"startRow"`
+		EndRow   int                 `json:"endRow"`
+		Total    int                 `json:"total"`
+		Data     []CategorySellerRow `json:"data"`
+	}
+	if err := s.client.postJSON(ctx, "/category/sellers", q, body, &env); err != nil {
+		return nil, fmt.Errorf("category/sellers path=%s: %w", path, err)
+	}
+	for i := range env.Data {
+		env.Data[i].CategoryPath = path
+		env.Data[i].SnapshotDate = d2
+		env.Data[i].PeriodStart = d1
+		env.Data[i].PeriodEnd = d2
+	}
+	return env.Data, nil
+}

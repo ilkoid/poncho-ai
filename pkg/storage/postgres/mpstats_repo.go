@@ -236,6 +236,149 @@ ON CONFLICT (subject_id, snapshot_date, nm_id) DO UPDATE SET
     raw                       = EXCLUDED.raw,
     updated_at                = now()`
 	pgMpStatsItemsCols = 52
+
+	insertMpStatsCategoriesPrefixSQL = `INSERT INTO mpstats_categories (
+    category_path, revenue, revenue_previous, sales, sales_previous,
+    items, items_previous, items_with_sales, brands, sellers,
+    snapshot_date, raw
+) VALUES `
+	insertMpStatsCategoriesOnConflictSQL = `
+ON CONFLICT (category_path) DO UPDATE SET
+    revenue           = EXCLUDED.revenue,
+    revenue_previous  = EXCLUDED.revenue_previous,
+    sales             = EXCLUDED.sales,
+    sales_previous    = EXCLUDED.sales_previous,
+    items             = EXCLUDED.items,
+    items_previous    = EXCLUDED.items_previous,
+    items_with_sales  = EXCLUDED.items_with_sales,
+    brands            = EXCLUDED.brands,
+    sellers           = EXCLUDED.sellers,
+    snapshot_date     = EXCLUDED.snapshot_date,
+    raw               = EXCLUDED.raw,
+    updated_at        = now()`
+	pgMpStatsCategoriesCols  = 12
+	pgMpStatsCategoriesChunk = 500
+
+	insertMpStatsSubjectCategoriesPrefixSQL = `INSERT INTO mpstats_subject_categories (
+    subject_id, snapshot_date, category_path, rank, period_start, period_end,
+    items, items_with_sells, items_with_sells_percent,
+    brands, brands_with_sells, brands_with_sells_percent,
+    sellers, sellers_with_sells, sellers_with_sells_percent,
+    sales, sales_estimated, revenue, revenue_estimated, revenue_estimated_before_spp,
+    sales_per_items_average, sales_per_items_with_sells_average,
+    revenue_per_items_average, revenue_per_items_with_sells_average,
+    avg_price, rating, comments, raw
+) VALUES `
+	insertMpStatsSubjectCategoriesOnConflictSQL = `
+ON CONFLICT (subject_id, snapshot_date, category_path) DO UPDATE SET
+    rank                              = EXCLUDED.rank,
+    period_start                      = EXCLUDED.period_start,
+    period_end                        = EXCLUDED.period_end,
+    items                             = EXCLUDED.items,
+    items_with_sells                  = EXCLUDED.items_with_sells,
+    items_with_sells_percent          = EXCLUDED.items_with_sells_percent,
+    brands                            = EXCLUDED.brands,
+    brands_with_sells                 = EXCLUDED.brands_with_sells,
+    brands_with_sells_percent         = EXCLUDED.brands_with_sells_percent,
+    sellers                           = EXCLUDED.sellers,
+    sellers_with_sells                = EXCLUDED.sellers_with_sells,
+    sellers_with_sells_percent        = EXCLUDED.sellers_with_sells_percent,
+    sales                             = EXCLUDED.sales,
+    sales_estimated                   = EXCLUDED.sales_estimated,
+    revenue                           = EXCLUDED.revenue,
+    revenue_estimated                 = EXCLUDED.revenue_estimated,
+    revenue_estimated_before_spp      = EXCLUDED.revenue_estimated_before_spp,
+    sales_per_items_average           = EXCLUDED.sales_per_items_average,
+    sales_per_items_with_sells_average = EXCLUDED.sales_per_items_with_sells_average,
+    revenue_per_items_average         = EXCLUDED.revenue_per_items_average,
+    revenue_per_items_with_sells_average = EXCLUDED.revenue_per_items_with_sells_average,
+    avg_price                         = EXCLUDED.avg_price,
+    rating                            = EXCLUDED.rating,
+    comments                          = EXCLUDED.comments,
+    raw                               = EXCLUDED.raw,
+    updated_at                        = now()`
+	pgMpStatsSubjectCategoriesCols  = 28
+	pgMpStatsSubjectCategoriesChunk = 500
+
+	insertMpStatsCategoryDailyPrefixSQL = `INSERT INTO mpstats_category_daily (
+    category_path, period_date,
+    sales, sales_estimated, revenue, revenue_estimated, revenue_estimated_before_spp,
+    balance, balance_price, avg_price, avg_sale_price,
+    items, items_with_sells, brands, brands_with_sells,
+    sellers, sellers_with_sells, comments, rating, raw
+) VALUES `
+	insertMpStatsCategoryDailyOnConflictSQL = `
+ON CONFLICT (category_path, period_date) DO UPDATE SET
+    sales                        = EXCLUDED.sales,
+    sales_estimated              = EXCLUDED.sales_estimated,
+    revenue                      = EXCLUDED.revenue,
+    revenue_estimated            = EXCLUDED.revenue_estimated,
+    revenue_estimated_before_spp = EXCLUDED.revenue_estimated_before_spp,
+    balance                      = EXCLUDED.balance,
+    balance_price                = EXCLUDED.balance_price,
+    avg_price                    = EXCLUDED.avg_price,
+    avg_sale_price               = EXCLUDED.avg_sale_price,
+    items                        = EXCLUDED.items,
+    items_with_sells             = EXCLUDED.items_with_sells,
+    brands                       = EXCLUDED.brands,
+    brands_with_sells            = EXCLUDED.brands_with_sells,
+    sellers                      = EXCLUDED.sellers,
+    sellers_with_sells           = EXCLUDED.sellers_with_sells,
+    comments                     = EXCLUDED.comments,
+    rating                       = EXCLUDED.rating,
+    raw                          = EXCLUDED.raw,
+    updated_at                   = now()`
+	pgMpStatsCategoryDailyCols  = 20
+	pgMpStatsCategoryDailyChunk = 500
+
+	insertMpStatsCategorySellersPrefixSQL = `INSERT INTO mpstats_category_sellers (
+    category_path, snapshot_date, seller_id, position, name, inn,
+    items, items_with_sells, items_with_sells_percent,
+    brands, brands_with_sells, brands_with_sells_percent,
+    sales, sales_estimated, revenue, revenue_estimated, revenue_estimated_before_spp,
+    sales_per_items_average, sales_per_items_with_sells_average,
+    revenue_per_items_average, revenue_per_items_with_sells_average,
+    balance, balance_price, avg_price, rating, comments, raw
+) VALUES `
+	insertMpStatsCategorySellersOnConflictSQL = `
+ON CONFLICT (category_path, snapshot_date, seller_id) DO UPDATE SET
+    position                     = EXCLUDED.position,
+    name                         = EXCLUDED.name,
+    inn                          = EXCLUDED.inn,
+    items                        = EXCLUDED.items,
+    items_with_sells             = EXCLUDED.items_with_sells,
+    items_with_sells_percent     = EXCLUDED.items_with_sells_percent,
+    brands                       = EXCLUDED.brands,
+    brands_with_sells            = EXCLUDED.brands_with_sells,
+    brands_with_sells_percent    = EXCLUDED.brands_with_sells_percent,
+    sales                        = EXCLUDED.sales,
+    sales_estimated              = EXCLUDED.sales_estimated,
+    revenue                      = EXCLUDED.revenue,
+    revenue_estimated            = EXCLUDED.revenue_estimated,
+    revenue_estimated_before_spp = EXCLUDED.revenue_estimated_before_spp,
+    sales_per_items_average      = EXCLUDED.sales_per_items_average,
+    sales_per_items_with_sells_average = EXCLUDED.sales_per_items_with_sells_average,
+    revenue_per_items_average    = EXCLUDED.revenue_per_items_average,
+    revenue_per_items_with_sells_average = EXCLUDED.revenue_per_items_with_sells_average,
+    balance                      = EXCLUDED.balance,
+    balance_price                = EXCLUDED.balance_price,
+    avg_price                    = EXCLUDED.avg_price,
+    rating                       = EXCLUDED.rating,
+    comments                     = EXCLUDED.comments,
+    raw                          = EXCLUDED.raw,
+    updated_at                   = now()`
+	pgMpStatsCategorySellersCols  = 27
+	pgMpStatsCategorySellersChunk = 200 // широкие строки с raw (graph_*)
+
+	insertMpStatsAliasesPrefixSQL = `INSERT INTO mpstats_category_aliases (
+    promo_path, clean_path
+) VALUES `
+	insertMpStatsAliasesOnConflictSQL = `
+ON CONFLICT (promo_path) DO UPDATE SET
+    clean_path = EXCLUDED.clean_path,
+    updated_at = now()`
+	pgMpStatsAliasesCols  = 2
+	pgMpStatsAliasesChunk = 500
 )
 
 // SaveSubjects upsert-ит справочник предметов (чанки 500, дедуп по id —
@@ -538,6 +681,327 @@ func (r *PgMpStatsRepo) SaveSubjectKeywords(ctx context.Context, rows []mpstats.
 		tag, err := r.pool.Exec(ctx, query, args...)
 		if err != nil {
 			return saved, fmt.Errorf("upsert mpstats_subject_keywords chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// ============================================================================
+// Фаза C: категорийный rollup (P4, kb/48).
+// ============================================================================
+
+// SaveCategories upsert-ит справочник категорий (дедуп по category_path,
+// пустые пути пропускаем; чанк 500).
+func (r *PgMpStatsRepo) SaveCategories(ctx context.Context, rows []mpstats.CategoryRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.CategoryRow, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.Path) != "" {
+			dedup[row.Path] = row
+		}
+	}
+	uniq := make([]mpstats.CategoryRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsCategoriesChunk {
+		end := min(i+pgMpStatsCategoriesChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsCategoriesCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.Path,
+				row.Revenue.Float(), row.RevenuePrevious.Float(),
+				row.Sales.Int64(), row.SalesPrevious.Int64(),
+				row.Items.Int64(), row.ItemsPrevious.Int64(),
+				row.ItemsWithSales.Int64(), row.Brands.Int64(), row.Sellers.Int64(),
+				row.SnapshotDate,
+				string(row.Raw),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsCategoriesPrefixSQL, insertMpStatsCategoriesOnConflictSQL, len(chunk), pgMpStatsCategoriesCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_categories chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// CategoriesFreshSince — обновлялся ли справочник категорий после t.
+func (r *PgMpStatsRepo) CategoriesFreshSince(ctx context.Context, t time.Time) (bool, error) {
+	var fresh bool
+	err := r.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM mpstats_categories WHERE updated_at > $1)`, t).Scan(&fresh)
+	return fresh, err
+}
+
+// LoadCategoryPaths — словарь путей справочника (вход суффикс-матча алиасов
+// и сверки фокус-набора).
+func (r *PgMpStatsRepo) LoadCategoryPaths(ctx context.Context) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `SELECT category_path FROM mpstats_categories`)
+	if err != nil {
+		return nil, fmt.Errorf("load mpstats_categories paths: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("scan mpstats_categories path: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// SaveSubjectCategories пишет срез моста «предмет → категории» (дедуп по
+// (subject_id, snapshot_date, category_path); чанк 500; upsert идемпотентен
+// в пределах среза, новая snapshot_date = новая история).
+func (r *PgMpStatsRepo) SaveSubjectCategories(ctx context.Context, rows []mpstats.SubjectCategoryRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.SubjectCategoryRow, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.CategoryPath) != "" {
+			dedup[fmt.Sprintf("%d|%s|%s", row.SubjectID, row.SnapshotDate, row.CategoryPath)] = row
+		}
+	}
+	uniq := make([]mpstats.SubjectCategoryRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsSubjectCategoriesChunk {
+		end := min(i+pgMpStatsSubjectCategoriesChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsSubjectCategoriesCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.SubjectID, row.SnapshotDate, row.CategoryPath, row.Rank,
+				row.PeriodStart, row.PeriodEnd,
+				row.Items.Int64(), row.ItemsWithSells.Int64(), row.ItemsWithSellsPercent.Float(),
+				row.Brands.Int64(), row.BrandsWithSells.Int64(), row.BrandsWithSellsPercent.Float(),
+				row.Sellers.Int64(), row.SellersWithSells.Int64(), row.SellersWithSellsPercent.Float(),
+				row.Sales.Int64(), row.SalesEstimated.Int64(),
+				row.Revenue.Float(), row.RevenueEstimated.Float(), row.RevenueEstimatedBeforeSPP.Float(),
+				row.SalesPerItemsAverage.Float(), row.SalesPerItemsWithSellsAverage.Float(),
+				row.RevenuePerItemsAverage.Float(), row.RevenuePerItemsWithSellsAverage.Float(),
+				row.AvgPrice.Float(), row.Rating.Float(), row.Comments.Float(),
+				string(row.Raw),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsSubjectCategoriesPrefixSQL, insertMpStatsSubjectCategoriesOnConflictSQL, len(chunk), pgMpStatsSubjectCategoriesCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_subject_categories chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// SubjectCategoriesFreshSince — перекачивался ли мост после t.
+func (r *PgMpStatsRepo) SubjectCategoriesFreshSince(ctx context.Context, t time.Time) (bool, error) {
+	var fresh bool
+	err := r.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM mpstats_subject_categories WHERE updated_at > $1)`, t).Scan(&fresh)
+	return fresh, err
+}
+
+// LoadFocusCategories возвращает фокус-набор C3: per-subject ПОСЛЕДНИЙ срез
+// моста ЦЕЛИКОМ (MAX(snapshot_date) на предмет — мёртвые пути, выпавшие из
+// последнего среза, в фокус не попадают), Σrevenue связей по категории,
+// сортировка по весу desc, cap limit. Вес — эвристика ВЫБОРА набора, не
+// хранимая метрика (план P4/V3).
+func (r *PgMpStatsRepo) LoadFocusCategories(ctx context.Context, limit int) ([]mpstats.CategoryFocus, error) {
+	rows, err := r.pool.Query(ctx, `
+		WITH latest AS (
+		    SELECT subject_id, MAX(snapshot_date) AS snapshot_date
+		    FROM mpstats_subject_categories
+		    GROUP BY subject_id
+		)
+		SELECT sc.category_path, SUM(sc.revenue) AS weight
+		FROM mpstats_subject_categories sc
+		JOIN latest l USING (subject_id, snapshot_date)
+		GROUP BY sc.category_path
+		ORDER BY weight DESC, sc.category_path
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("load focus categories: %w", err)
+	}
+	defer rows.Close()
+	var out []mpstats.CategoryFocus
+	for rows.Next() {
+		var f mpstats.CategoryFocus
+		var weight *float64
+		if err := rows.Scan(&f.Path, &weight); err != nil {
+			return nil, fmt.Errorf("scan focus category: %w", err)
+		}
+		if weight != nil {
+			f.Weight = *weight
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// LoadPromoCategoryPaths — distinct промо-пути из raw товаров предметов
+// (вход деривации алиасов; 0 запросов API).
+func (r *PgMpStatsRepo) LoadPromoCategoryPaths(ctx context.Context) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT DISTINCT raw->>'category'
+		FROM mpstats_subject_items
+		WHERE raw->>'category' IS NOT NULL AND raw->>'category' <> ''`)
+	if err != nil {
+		return nil, fmt.Errorf("load promo category paths: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("scan promo category path: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// SaveCategoryDaily upsert-ит дневные тоталы категории (дедуп по
+// (category_path, period_date); чанк 500).
+func (r *PgMpStatsRepo) SaveCategoryDaily(ctx context.Context, rows []mpstats.CategoryDailyRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.CategoryDailyRow, len(rows))
+	for _, row := range rows {
+		dedup[row.CategoryPath+"|"+row.PeriodDate] = row
+	}
+	uniq := make([]mpstats.CategoryDailyRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsCategoryDailyChunk {
+		end := min(i+pgMpStatsCategoryDailyChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsCategoryDailyCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.CategoryPath, row.PeriodDate,
+				row.Sales.Int64(), row.SalesEstimated.Int64(),
+				row.Revenue.Float(), row.RevenueEstimated.Float(), row.RevenueEstimatedBeforeSPP.Float(),
+				row.Balance.Int64(), row.BalancePrice.Float(), row.AvgPrice.Float(), row.AvgSalePrice.Float(),
+				row.Items.Int64(), row.ItemsWithSells.Int64(), row.Brands.Int64(), row.BrandsWithSells.Int64(),
+				row.Sellers.Int64(), row.SellersWithSells.Int64(),
+				row.Comments.Float(), row.Rating.Float(),
+				string(row.Raw),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsCategoryDailyPrefixSQL, insertMpStatsCategoryDailyOnConflictSQL, len(chunk), pgMpStatsCategoryDailyCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_category_daily chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// SaveCategorySellers upsert-ит топ-200 продавцов категории (дедуп по
+// (category_path, snapshot_date, seller_id); чанк 200 — широкие строки с raw).
+func (r *PgMpStatsRepo) SaveCategorySellers(ctx context.Context, rows []mpstats.CategorySellerRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.CategorySellerRow, len(rows))
+	for _, row := range rows {
+		if row.SellerID > 0 {
+			dedup[fmt.Sprintf("%s|%s|%d", row.CategoryPath, row.SnapshotDate, row.SellerID)] = row
+		}
+	}
+	uniq := make([]mpstats.CategorySellerRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsCategorySellersChunk {
+		end := min(i+pgMpStatsCategorySellersChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsCategorySellersCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.CategoryPath, row.SnapshotDate, row.SellerID, row.Position, row.Name, row.INN,
+				row.Items.Int64(), row.ItemsWithSells.Int64(), row.ItemsWithSellsPercent.Float(),
+				row.Brands.Int64(), row.BrandsWithSells.Int64(), row.BrandsWithSellsPercent.Float(),
+				row.Sales.Int64(), row.SalesEstimated.Int64(),
+				row.Revenue.Float(), row.RevenueEstimated.Float(), row.RevenueEstimatedBeforeSPP.Float(),
+				row.SalesPerItemsAverage.Float(), row.SalesPerItemsWithSellsAverage.Float(),
+				row.RevenuePerItemsAverage.Float(), row.RevenuePerItemsWithSellsAverage.Float(),
+				row.Balance.Int64(), row.BalancePrice.Float(), row.AvgPrice.Float(),
+				row.Rating.Float(), row.Comments.Float(),
+				string(row.Raw),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsCategorySellersPrefixSQL, insertMpStatsCategorySellersOnConflictSQL, len(chunk), pgMpStatsCategorySellersCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_category_sellers chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// SaveCategoryAliases upsert-ит промо-алиасы (дедуп по promo_path; пустой
+// CleanPath пишется как NULL = чистого соответствия нет).
+func (r *PgMpStatsRepo) SaveCategoryAliases(ctx context.Context, rows []mpstats.CategoryAliasRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.CategoryAliasRow, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.PromoPath) != "" {
+			dedup[row.PromoPath] = row
+		}
+	}
+	uniq := make([]mpstats.CategoryAliasRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsAliasesChunk {
+		end := min(i+pgMpStatsAliasesChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsAliasesCols)
+		for _, row := range chunk {
+			clean := any(nil)
+			if row.CleanPath != "" {
+				clean = row.CleanPath
+			}
+			args = append(args, row.PromoPath, clean)
+		}
+		query := BuildMultiRowInsert(insertMpStatsAliasesPrefixSQL, insertMpStatsAliasesOnConflictSQL, len(chunk), pgMpStatsAliasesCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_category_aliases chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
 		}
 		saved += int(tag.RowsAffected())
 	}

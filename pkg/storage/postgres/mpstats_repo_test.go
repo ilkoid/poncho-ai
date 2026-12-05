@@ -59,6 +59,12 @@ func mpsTestCleanup(t *testing.T, pool *Pool) {
 		{`DELETE FROM mpstats_subject_items WHERE subject_id = $1`, []any{mpsTestSubjectID}},
 		{`DELETE FROM mpstats_subject_sellers WHERE subject_id = $1`, []any{mpsTestSubjectID}},
 		{`DELETE FROM mpstats_subject_keywords WHERE subject_id = $1`, []any{mpsTestSubjectID}},
+		// Фаза C (P4): категорийные таблицы, маркер TEST-MPS-CAT-*.
+		{`DELETE FROM mpstats_categories WHERE category_path LIKE 'TEST-MPS-CAT-%'`, nil},
+		{`DELETE FROM mpstats_subject_categories WHERE subject_id IN ($1, $2)`, []any{mpsTestSubjectID, mpsTestSubjectID + 1}},
+		{`DELETE FROM mpstats_category_daily WHERE category_path LIKE 'TEST-MPS-CAT-%'`, nil},
+		{`DELETE FROM mpstats_category_sellers WHERE category_path LIKE 'TEST-MPS-CAT-%'`, nil},
+		{`DELETE FROM mpstats_category_aliases WHERE promo_path LIKE 'TEST-MPS-CAT-A%'`, nil},
 	} {
 		if _, err := pool.DB().Exec(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Errorf("cleanup [%s]: %v", stmt.sql, err)
@@ -536,5 +542,355 @@ func TestPgMpStatsRepo_ListCardSubjects(t *testing.T) {
 	}
 	if len(names) == 0 {
 		t.Log("ListCardSubjects: пусто (на стенде нет карточек) — не ошибка")
+	}
+}
+
+// ============================================================================
+// Фаза C (P4): категорийный rollup — round-trip 5 таблиц, идемпотентность
+// upsert, TTL-флаги, фокус-набор per-subject последнего среза.
+// Маркеры: category_path/promo_path LIKE 'TEST-MPS-CAT-%', subject_id
+// 900000001/900000002; всё удаляется по завершении.
+// ============================================================================
+
+func mpsCatRow(path string, revenue float64) mpstats.CategoryRow {
+	raw, _ := json.Marshal(map[string]any{"name": path, "revenue": revenue})
+	return mpstats.CategoryRow{
+		Path: path, SnapshotDate: "2026-12-04",
+		Revenue: mpstats.NumOf(revenue), RevenuePrevious: mpstats.NumOf(revenue + 1),
+		Sales: 1000, SalesPrevious: 900,
+		Items: 500, ItemsPrevious: 480, ItemsWithSales: 300,
+		Brands: 100, Sellers: 90, Raw: raw,
+	}
+}
+
+func mpsLinkRow(subjectID int64, snapshot, path string, rank int, revenue float64) mpstats.SubjectCategoryRow {
+	raw, _ := json.Marshal(map[string]any{"name": path, "revenue": revenue})
+	return mpstats.SubjectCategoryRow{
+		SubjectID: subjectID, SnapshotDate: snapshot,
+		PeriodStart: "2026-11-07", PeriodEnd: "2026-12-04",
+		CategoryPath: path, Rank: rank,
+		Items: 100, ItemsWithSells: 90, ItemsWithSellsPercent: 90,
+		Brands: 50, BrandsWithSells: 40, BrandsWithSellsPercent: 80,
+		Sellers: 30, SellersWithSells: 20, SellersWithSellsPercent: 66.67,
+		Sales: 1000, SalesEstimated: 500,
+		Revenue: mpstats.NumOf(revenue), RevenueEstimated: mpstats.NumOf(revenue / 2), RevenueEstimatedBeforeSPP: mpstats.NumOf(revenue / 3),
+		SalesPerItemsAverage: 10.5, SalesPerItemsWithSellsAverage: 11.1,
+		RevenuePerItemsAverage: 123.45, RevenuePerItemsWithSellsAverage: 234.56,
+		AvgPrice: 1999.99, Rating: 4.95, Comments: 123.45, Raw: raw,
+	}
+}
+
+func TestPgMpStatsRepo_CategoriesRoundTrip(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	rows := []mpstats.CategoryRow{
+		mpsCatRow("TEST-MPS-CAT-Женщинам/Джинсы", 230820027905),
+		mpsCatRow("TEST-MPS-CAT-Дом/Досуг и творчество/Творчество и рукоделие/Аксессуары/Фурнитура", 1000000),
+	}
+	// Дубль пути в одном батче — дедуп перед вставкой.
+	rows = append(rows, rows[0])
+	n, err := repo.SaveCategories(ctx, rows)
+	if err != nil {
+		t.Fatalf("SaveCategories: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("SaveCategories (с дублем) = %d, want 2", n)
+	}
+	// Повторный upsert — идемпотентен (0 дубликатов PK).
+	if _, err := repo.SaveCategories(ctx, rows); err != nil {
+		t.Fatalf("SaveCategories re-run: %v", err)
+	}
+	var cnt int
+	if err := pool.DB().QueryRow(ctx,
+		`SELECT count(*) FROM mpstats_categories WHERE category_path LIKE 'TEST-MPS-CAT-%'`).
+		Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 2 {
+		t.Fatalf("после повторного upsert: %d строк, want 2", cnt)
+	}
+
+	// Round-trip полей (кириллица/слэши/глубина 4 в PK; снимковые метрики).
+	var rev, revPrev float64
+	var snapshot string
+	var rawJSON string
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT revenue, revenue_previous, snapshot_date::text, raw::text
+		FROM mpstats_categories WHERE category_path = $1`,
+		"TEST-MPS-CAT-Женщинам/Джинсы").Scan(&rev, &revPrev, &snapshot, &rawJSON); err != nil {
+		t.Fatal(err)
+	}
+	if rev != 230820027905 || revPrev != 230820027906 || snapshot != "2026-12-04" || rawJSON == "" {
+		t.Errorf("round-trip: rev=%v revPrev=%v snapshot=%s", rev, revPrev, snapshot)
+	}
+
+	// LoadCategoryPaths — словарь для суффикс-матча алиасов.
+	paths, err := repo.LoadCategoryPaths(ctx)
+	if err != nil {
+		t.Fatalf("LoadCategoryPaths: %v", err)
+	}
+	found := 0
+	for _, p := range paths {
+		if len(p) > 12 && p[:12] == "TEST-MPS-CAT" {
+			found++
+		}
+	}
+	if found != 2 {
+		t.Errorf("LoadCategoryPaths: тестовых путей %d, want 2", found)
+	}
+
+	// TTL: только что обновлён — свеж; из будущего порог — нет.
+	fresh, err := repo.CategoriesFreshSince(ctx, time.Now().Add(-time.Hour))
+	if err != nil || !fresh {
+		t.Errorf("CategoriesFreshSince(-1ч) = %v (err %v), want true", fresh, err)
+	}
+	stale, err := repo.CategoriesFreshSince(ctx, time.Now().Add(+time.Hour))
+	if err != nil || stale {
+		t.Errorf("CategoriesFreshSince(+1ч) = %v (err %v), want false", stale, err)
+	}
+
+	// Идемпотентность схемы (DDL + COMMENT + GRANT).
+	if err := repo.InitSchema(ctx); err != nil {
+		t.Errorf("InitSchema re-run: %v", err)
+	}
+}
+
+func TestPgMpStatsRepo_SubjectCategoriesAndFocus(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	s1, s2 := mpsTestSubjectID, mpsTestSubjectID+1
+	// Срез 1 (2026-12-03): оба предмета.
+	cut1 := []mpstats.SubjectCategoryRow{
+		mpsLinkRow(s1, "2026-12-03", "TEST-MPS-CAT-А", 1, 100),
+		mpsLinkRow(s1, "2026-12-03", "TEST-MPS-CAT-Б", 2, 50),
+		mpsLinkRow(s2, "2026-12-03", "TEST-MPS-CAT-А", 1, 700),
+		mpsLinkRow(s2, "2026-12-03", "TEST-MPS-CAT-В", 2, 60),
+	}
+	// Срез 2 (2026-12-04, «сегодня»): у s1 пропала «Б» (мёртвый путь в
+	// истории), «А» потяжелела; s2 НЕ перекачивался — его последний срез
+	// остался 2026-12-03 (per-subject свежесть).
+	cut2 := []mpstats.SubjectCategoryRow{
+		mpsLinkRow(s1, "2026-12-04", "TEST-MPS-CAT-А", 1, 200),
+	}
+	n1, err := repo.SaveSubjectCategories(ctx, cut1)
+	if err != nil {
+		t.Fatalf("SaveSubjectCategories cut1: %v", err)
+	}
+	if n1 != 4 {
+		t.Fatalf("SaveSubjectCategories cut1 = %d, want 4", n1)
+	}
+	if _, err := repo.SaveSubjectCategories(ctx, cut2); err != nil {
+		t.Fatalf("SaveSubjectCategories cut2: %v", err)
+	}
+	// Повторный upsert того же среза — идемпотентен.
+	if _, err := repo.SaveSubjectCategories(ctx, cut2); err != nil {
+		t.Fatalf("SaveSubjectCategories re-run: %v", err)
+	}
+	var cnt int
+	if err := pool.DB().QueryRow(ctx,
+		`SELECT count(*) FROM mpstats_subject_categories WHERE subject_id IN ($1, $2)`, s1, s2).
+		Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 5 {
+		t.Fatalf("строк моста %d, want 5 (история двух срезов: 4 + 1)", cnt)
+	}
+
+	// Round-trip: rank, дробные percent, кириллица пути.
+	var rank int
+	var percent, comments float64
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT rank, sellers_with_sells_percent, comments
+		FROM mpstats_subject_categories
+		WHERE subject_id = $1 AND snapshot_date = '2026-12-03' AND category_path = 'TEST-MPS-CAT-Б'`, s1).
+		Scan(&rank, &percent, &comments); err != nil {
+		t.Fatal(err)
+	}
+	if rank != 2 || percent != 66.67 || comments != 123.45 {
+		t.Errorf("round-trip: rank=%d percent=%v comments=%v", rank, percent, comments)
+	}
+
+	// Фокус: per-subject ПОСЛЕДНИЙ срез → Σrevenue:
+	//   А = 200 (s1, срез 2) + 700 (s2, срез 1) = 900 — топ;
+	//   В = 60 (s2); Б из последнего среза s1 выпала, у s2 её нет → вне фокуса.
+	focus, err := repo.LoadFocusCategories(ctx, 10)
+	if err != nil {
+		t.Fatalf("LoadFocusCategories: %v", err)
+	}
+	var testFocus []mpstats.CategoryFocus
+	for _, f := range focus {
+		if len(f.Path) > 12 && f.Path[:12] == "TEST-MPS-CAT" {
+			testFocus = append(testFocus, f)
+		}
+	}
+	if len(testFocus) != 2 {
+		t.Fatalf("фокус: %+v, want 2 категории (А и В)", testFocus)
+	}
+	if testFocus[0].Path != "TEST-MPS-CAT-А" || testFocus[0].Weight != 900 {
+		t.Errorf("топ фокуса: %+v, want TEST-MPS-CAT-А weight=900", testFocus[0])
+	}
+	if testFocus[1].Path != "TEST-MPS-CAT-В" || testFocus[1].Weight != 60 {
+		t.Errorf("второй фокуса: %+v, want TEST-MPS-CAT-В weight=60", testFocus[1])
+	}
+	// Cap: limit=1 оставляет только топ по весу.
+	focus1, err := repo.LoadFocusCategories(ctx, 1)
+	if err != nil {
+		t.Fatalf("LoadFocusCategories(1): %v", err)
+	}
+	if len(focus1) != 1 || focus1[0].Path != "TEST-MPS-CAT-А" {
+		t.Errorf("cap=1: %+v", focus1)
+	}
+
+	// TTL моста.
+	fresh, err := repo.SubjectCategoriesFreshSince(ctx, time.Now().Add(-time.Hour))
+	if err != nil || !fresh {
+		t.Errorf("SubjectCategoriesFreshSince(-1ч) = %v (err %v), want true", fresh, err)
+	}
+	stale, err := repo.SubjectCategoriesFreshSince(ctx, time.Now().Add(+time.Hour))
+	if err != nil || stale {
+		t.Errorf("SubjectCategoriesFreshSince(+1ч) = %v (err %v), want false", stale, err)
+	}
+}
+
+func TestPgMpStatsRepo_CategoryDailySellersAliasesRoundTrip(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	const catPath = "TEST-MPS-CAT-Женщинам/Джинсы"
+
+	// daily: 2 дня + дубль; round-trip sales_estimated (оценка не готова = 0
+	// у свежего дня — легальное значение, не NULL).
+	dailyRaw, _ := json.Marshal(map[string]any{"period": "2026-12-03", "sales": 100508, "sales_estimated": 0})
+	daily := []mpstats.CategoryDailyRow{
+		{CategoryPath: catPath, PeriodDate: "2026-12-03",
+			Sales: 100508, SalesEstimated: 0, Revenue: 287895826, RevenueEstimated: 0,
+			Balance: 3643952, BalancePrice: 12975989026, AvgPrice: 3381.2, AvgSalePrice: 2864.41,
+			Items: 19945, ItemsWithSells: 7775, Brands: 1737, BrandsWithSells: 854,
+			Sellers: 1690, SellersWithSells: 904, Comments: 3524.84, Rating: 4.92, Raw: dailyRaw},
+		{CategoryPath: catPath, PeriodDate: "2026-12-02",
+			Sales: 90000, SalesEstimated: 500, Revenue: 280000000, RevenueEstimated: 1000,
+			Sellers: 1680, Raw: dailyRaw},
+	}
+	daily = append(daily, daily[0])
+	n, err := repo.SaveCategoryDaily(ctx, daily)
+	if err != nil {
+		t.Fatalf("SaveCategoryDaily: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("SaveCategoryDaily (с дублем) = %d, want 2", n)
+	}
+	if _, err := repo.SaveCategoryDaily(ctx, daily); err != nil {
+		t.Fatalf("SaveCategoryDaily re-run: %v", err)
+	}
+	var dCnt int
+	var salesEst int64
+	var comments float64
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT count(*), min(sales_estimated), max(comments)
+		FROM mpstats_category_daily WHERE category_path = $1`, catPath).
+		Scan(&dCnt, &salesEst, &comments); err != nil {
+		t.Fatal(err)
+	}
+	if dCnt != 2 || salesEst != 0 || comments != 3524.84 {
+		t.Errorf("daily: cnt=%d min_sales_est=%v max_comments=%v", dCnt, salesEst, comments)
+	}
+
+	// sellers: 3 строки (включая нашего 799) + дубль; чанк 200.
+	sellerRaw, _ := json.Marshal(map[string]any{"id": 47181, "position": 1, "graph_sales": []int{1, 2}})
+	mkSeller := func(pos int64, id int64, name string) mpstats.CategorySellerRow {
+		return mpstats.CategorySellerRow{
+			CategoryPath: catPath, SnapshotDate: "2026-12-04",
+			PeriodStart: "2026-11-07", PeriodEnd: "2026-12-04",
+			Position: pos, SellerID: id, Name: name, INN: "7729722279",
+			Items: 226, ItemsWithSells: 226, ItemsWithSellsPercent: 100,
+			Brands: 1, BrandsWithSells: 1, BrandsWithSellsPercent: 100,
+			Sales: 413296, SalesEstimated: 74978,
+			Revenue: mpstats.NumOf(966803878 - float64(id)), RevenueEstimated: 173883020, RevenueEstimatedBeforeSPP: 224382761,
+			SalesPerItemsAverage: 1828.74, SalesPerItemsWithSellsAverage: 1828.74,
+			RevenuePerItemsAverage: 4277893.27, RevenuePerItemsWithSellsAverage: 4277893.27,
+			Balance: 0, BalancePrice: 0, AvgPrice: 2083.68,
+			Rating: 5, Comments: 100.5, Raw: sellerRaw,
+		}
+	}
+	sellers := []mpstats.CategorySellerRow{
+		mkSeller(1, 47181, "TEST-MPS-CAT-SLR-1"),
+		mkSeller(2, 60227, "TEST-MPS-CAT-SLR-2"),
+		mkSeller(3, 799, "TEST-MPS-CAT-SLR-nash"),
+	}
+	sellers = append(sellers, sellers[0])
+	ns, err := repo.SaveCategorySellers(ctx, sellers)
+	if err != nil {
+		t.Fatalf("SaveCategorySellers: %v", err)
+	}
+	if ns != 3 {
+		t.Fatalf("SaveCategorySellers (с дублем) = %d, want 3", ns)
+	}
+	if _, err := repo.SaveCategorySellers(ctx, sellers); err != nil {
+		t.Fatalf("SaveCategorySellers re-run: %v", err)
+	}
+	var sCnt int
+	var position int64
+	var rev float64
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT count(*), max(position), max(revenue)
+		FROM mpstats_category_sellers WHERE category_path = $1`, catPath).
+		Scan(&sCnt, &position, &rev); err != nil {
+		t.Fatal(err)
+	}
+	if sCnt != 3 || position != 3 {
+		t.Errorf("sellers: cnt=%d max_pos=%d, want 3/3", sCnt, position)
+	}
+	if rev != float64(966803878-799) {
+		t.Errorf("sellers: max_revenue=%v, want %d", rev, 966803878-799)
+	}
+
+	// aliases: 3 промо-пути (2 чистых + 1 NULL) + дубль.
+	aliases := []mpstats.CategoryAliasRow{
+		{PromoPath: "TEST-MPS-CAT-Aktsii/Женщинам/Джинсы", CleanPath: catPath},
+		{PromoPath: "TEST-MPS-CAT-Aktsii/Дом/Посуда", CleanPath: "TEST-MPS-CAT-Дом/Посуда"},
+		{PromoPath: "TEST-MPS-CAT-Aktsii/Без соответствия"}, // NULL
+	}
+	aliases = append(aliases, aliases[0])
+	na, err := repo.SaveCategoryAliases(ctx, aliases)
+	if err != nil {
+		t.Fatalf("SaveCategoryAliases: %v", err)
+	}
+	if na != 3 {
+		t.Fatalf("SaveCategoryAliases (с дублем) = %d, want 3", na)
+	}
+	if _, err := repo.SaveCategoryAliases(ctx, aliases); err != nil {
+		t.Fatalf("SaveCategoryAliases re-run: %v", err)
+	}
+	var aCnt int
+	if err := pool.DB().QueryRow(ctx,
+		`SELECT count(*) FROM mpstats_category_aliases WHERE promo_path LIKE 'TEST-MPS-CAT-A%'`).
+		Scan(&aCnt); err != nil {
+		t.Fatal(err)
+	}
+	if aCnt != 3 {
+		t.Fatalf("aliases после повторного upsert: %d, want 3", aCnt)
+	}
+	var clean *string
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT clean_path FROM mpstats_category_aliases
+		WHERE promo_path = 'TEST-MPS-CAT-Aktsii/Без соответствия'`).Scan(&clean); err != nil {
+		t.Fatal(err)
+	}
+	if clean != nil {
+		t.Errorf("clean_path без соответствия = %q, want NULL", *clean)
+	}
+	var clean2 string
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT clean_path FROM mpstats_category_aliases
+		WHERE promo_path = 'TEST-MPS-CAT-Aktsii/Женщинам/Джинсы'`).Scan(&clean2); err != nil {
+		t.Fatal(err)
+	}
+	if clean2 != catPath {
+		t.Errorf("clean_path = %q, want %q", clean2, catPath)
 	}
 }

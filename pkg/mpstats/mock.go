@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
 
 // DiscardWriter — no-op Writer для --mock: считает вызовы, никогда не трогает
-// БД (mock-safety: --mock не открывает соединений).
+// БД (mock-safety: --mock не открывает соединений). Для фазы C накапливает
+// справочник/мост/промо-пути, чтобы локальные деривации (алиасы, фокус-набор)
+// работали как на живой БД.
 type DiscardWriter struct {
 	mu           sync.Mutex
 	subjects     int
@@ -20,6 +23,17 @@ type DiscardWriter struct {
 	sellers      int
 	keywords     int
 	fresh        bool // SubjectsFreshSince → всегда «протух» (перекачиваем)
+
+	// Фаза C: CategoriesFresh/SubjectCategoriesFresh управляются тестами
+	// (false = «протух» → фазы C1/C2 перекачивают).
+	CategoriesFresh        bool
+	SubjectCategoriesFresh bool
+	categoryRows           []CategoryRow
+	subjectCategoryRows    []SubjectCategoryRow
+	categoryDaily          int
+	categorySellers        int
+	categoryAliases        []CategoryAliasRow
+	itemsRaw               [][]byte // raw товаров — источник промо-путей
 }
 
 // NewDiscardWriter создаёт no-op Writer.
@@ -49,6 +63,41 @@ func (w *DiscardWriter) SellersSaved() int { w.mu.Lock(); defer w.mu.Unlock(); r
 
 // KeywordsSaved — сколько строк поисковых фраз «сохранено».
 func (w *DiscardWriter) KeywordsSaved() int { w.mu.Lock(); defer w.mu.Unlock(); return w.keywords }
+
+// CategoriesSaved — сколько строк справочника категорий «сохранено».
+func (w *DiscardWriter) CategoriesSaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.categoryRows)
+}
+
+// SubjectCategoriesSaved — сколько строк моста «сохранено» (сумма по срезам).
+func (w *DiscardWriter) SubjectCategoriesSaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.subjectCategoryRows)
+}
+
+// CategoryDailySaved — сколько дневных строк категорий «сохранено».
+func (w *DiscardWriter) CategoryDailySaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.categoryDaily
+}
+
+// CategorySellersSaved — сколько строк продавцов категорий «сохранено».
+func (w *DiscardWriter) CategorySellersSaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.categorySellers
+}
+
+// CategoryAliasesSaved — какие промо-алиасы «сохранены».
+func (w *DiscardWriter) CategoryAliasesSaved() []CategoryAliasRow {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]CategoryAliasRow(nil), w.categoryAliases...)
+}
 
 func (w *DiscardWriter) SaveSubjects(_ context.Context, rows []SubjectRow) (int, error) {
 	w.mu.Lock()
@@ -88,6 +137,9 @@ func (w *DiscardWriter) SaveSubjectDaily(_ context.Context, rows []DailyRow) (in
 func (w *DiscardWriter) SaveSubjectItems(_ context.Context, rows []ItemRow) (int, error) {
 	w.mu.Lock()
 	w.items += len(rows)
+	for _, r := range rows {
+		w.itemsRaw = append(w.itemsRaw, append([]byte(nil), r.Raw...))
+	}
 	w.mu.Unlock()
 	return len(rows), nil
 }
@@ -102,6 +154,122 @@ func (w *DiscardWriter) SaveSubjectSellers(_ context.Context, rows []SellerRow) 
 func (w *DiscardWriter) SaveSubjectKeywords(_ context.Context, rows []KeywordRow) (int, error) {
 	w.mu.Lock()
 	w.keywords += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+func (w *DiscardWriter) SaveCategories(_ context.Context, rows []CategoryRow) (int, error) {
+	w.mu.Lock()
+	w.categoryRows = append(w.categoryRows, rows...)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+func (w *DiscardWriter) CategoriesFreshSince(_ context.Context, _ time.Time) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.CategoriesFresh, nil
+}
+
+// LoadCategoryPaths — словарь путей из накопленного справочника (мок БД).
+func (w *DiscardWriter) LoadCategoryPaths(_ context.Context) ([]string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]string, 0, len(w.categoryRows))
+	for _, r := range w.categoryRows {
+		out = append(out, r.Path)
+	}
+	return out, nil
+}
+
+func (w *DiscardWriter) SaveSubjectCategories(_ context.Context, rows []SubjectCategoryRow) (int, error) {
+	w.mu.Lock()
+	w.subjectCategoryRows = append(w.subjectCategoryRows, rows...)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+func (w *DiscardWriter) SubjectCategoriesFreshSince(_ context.Context, _ time.Time) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.SubjectCategoriesFresh, nil
+}
+
+// LoadFocusCategories — фокус-набор из накопленного моста: per-subject
+// ПОСЛЕДНИЙ срез ЦЕЛИКОМ (max snapshot_date на предмет; мёртвые пути,
+// выпавшие из последнего среза, не участвуют), Σrevenue по категориям,
+// сортировка по весу desc (равные — по пути, детерминизм), cap.
+// Клон SQL-логики PgMpStatsRepo (WITH latest + GROUP BY + ORDER BY + LIMIT).
+func (w *DiscardWriter) LoadFocusCategories(_ context.Context, limit int) ([]CategoryFocus, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lastSnapshot := make(map[int64]string) // subject → его последний срез
+	for _, r := range w.subjectCategoryRows {
+		if prev, ok := lastSnapshot[r.SubjectID]; !ok || r.SnapshotDate > prev {
+			lastSnapshot[r.SubjectID] = r.SnapshotDate
+		}
+	}
+	weight := make(map[string]float64)
+	for _, r := range w.subjectCategoryRows {
+		if r.SnapshotDate == lastSnapshot[r.SubjectID] {
+			weight[r.CategoryPath] += r.Revenue.Float()
+		}
+	}
+	focus := make([]CategoryFocus, 0, len(weight))
+	for p, wt := range weight {
+		focus = append(focus, CategoryFocus{Path: p, Weight: wt})
+	}
+	sort.Slice(focus, func(i, j int) bool {
+		if focus[i].Weight != focus[j].Weight {
+			return focus[i].Weight > focus[j].Weight
+		}
+		return focus[i].Path < focus[j].Path
+	})
+	if limit > 0 && len(focus) > limit {
+		focus = focus[:limit]
+	}
+	return focus, nil
+}
+
+// LoadPromoCategoryPaths — distinct raw->>'category' из накопленных товаров.
+func (w *DiscardWriter) LoadPromoCategoryPaths(_ context.Context) ([]string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	seen := make(map[string]struct{})
+	var out []string
+	for _, raw := range w.itemsRaw {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			continue
+		}
+		if s, ok := obj["category"].(string); ok && s != "" {
+			if _, dup := seen[s]; !dup {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (w *DiscardWriter) SaveCategoryDaily(_ context.Context, rows []CategoryDailyRow) (int, error) {
+	w.mu.Lock()
+	w.categoryDaily += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+func (w *DiscardWriter) SaveCategorySellers(_ context.Context, rows []CategorySellerRow) (int, error) {
+	w.mu.Lock()
+	w.categorySellers += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+func (w *DiscardWriter) SaveCategoryAliases(_ context.Context, rows []CategoryAliasRow) (int, error) {
+	w.mu.Lock()
+	w.categoryAliases = append(w.categoryAliases, rows...)
 	w.mu.Unlock()
 	return len(rows), nil
 }
@@ -134,11 +302,32 @@ type MockSource struct {
 	QuotaAtSellers  int64 // id предмета, чей sellers вернёт ErrQuotaExhausted
 	QuotaAtKeywords int64 // id предмета, чей keywords вернёт ErrQuotaExhausted
 
+	// Фаза C: сбои/квоты. Мост — по id предмета (FailCategoriesAt/QuotaAtCategoriesAt),
+	// C3 — по строке-пути категории; CategoryList — булевы флаги (ручка одна на прогон).
+	FailCategoryList      bool
+	QuotaAtCategoryList   bool
+	FailCategoriesAt      int64  // id предмета, чей subject/categories падает
+	QuotaAtCategoriesAt   int64  // id предмета, чей subject/categories вернёт квоту
+	FailCategoryByDateAt  string // путь категории, чей by_date падает ("")
+	QuotaAtCategoryByDate string // путь категории, чей by_date вернёт квоту
+	FailCategorySellersAt string // путь категории, чей sellers падает ("")
+
 	PagesServed   int
 	ByDateCalls   int
 	ItemsCalls    int
 	SellersCalls  int
 	KeywordsCalls int
+
+	CategoryListCalls      int
+	SubjectCategoriesCalls int
+	CategoryByDateCalls    int
+	CategorySellersCalls   int
+
+	// OpLog — последовательность операций (для тестов порядка фаз);
+	// CategoryByDatePaths — пути, пришедшие в CategoryByDate (фокус-набор).
+	mu                  sync.Mutex
+	OpLog               []string
+	CategoryByDatePaths []string
 }
 
 // NewMockSource создаёт источник по умолчанию.
@@ -208,7 +397,10 @@ func (m *MockSource) SubjectItems(_ context.Context, subjectID int64, d1, d2 str
 	rows := make([]ItemRow, 0, limit)
 	for i := 0; i < limit; i++ {
 		nm := int64(162000000 + subjectID*1000 + int64(i))
-		raw, _ := json.Marshal(map[string]any{"id": nm, "revenue": 50000 - i*100})
+		// category в raw — вход деривации промо-алиасов (фаза C1): три
+		// distinct промо-пути, из них два имеют чистый суффикс в словаре.
+		promo := []string{"Акции/Женщинам/Джинсы", "Акции/Дом/Посуда", "Хиты поспели/Нигде нет"}[i%3]
+		raw, _ := json.Marshal(map[string]any{"id": nm, "revenue": 50000 - i*100, "category": promo})
 		rows = append(rows, ItemRow{
 			SubjectID:    subjectID,
 			SnapshotDate: d2,
@@ -304,6 +496,187 @@ func (m *MockSource) SubjectKeywords(_ context.Context, subjectID int64, d1, d2 
 			Conversion:       num(21),
 			Subjectwithorder: num(17),
 			Raw:              raw,
+		})
+	}
+	return rows, nil
+}
+
+// ============================================================================
+// Фаза C: категорийный rollup (P4). Мок-справочник — 9 путей (включая
+// глубину 4 слэша — V4 аудита kb/48); мост — общие категории у всех предметов
+// + предметные, ПОРЯДОК НАМЕРЕННО ПЕРЕМЕШАН (пересортировка revenue desc и
+// Rank — задача Downloader, порядок выдачи ручки не документирован).
+// ============================================================================
+
+// mockCategoryDict — детерминированный справочник категорий мока.
+func mockCategoryDict() []string {
+	return []string{
+		"Женщинам/Джинсы",
+		"Женщинам/Брюки/Брюки",
+		"Мужчинам/Одежда/Футболки",
+		"Дом/Посуда",
+		"Детям/Игрушки",
+		"Спорт/Товары для спорта",
+		"Мужчинам/Одежда/Костюмы",
+		"Мужчинам/Одежда/Пиджаки",
+		"Дом/Досуг и творчество/Творчество и рукоделие/Аксессуары и материалы для рукоделия/Фурнитура",
+	}
+}
+
+// mockSubjectLinks — связки «предмет → категория»: 3 общие у всех предметов
+// (Σrevenue двух предметов выводит их в топ фокуса) + предметные. Витрина
+// «Сделано в России/Перчатки» (все, кроме 301) ОТСУТСТВУЕТ в справочнике
+// list — проверка аудита V2: путь не отбрасывается.
+func mockSubjectLinks(subjectID int64) map[string]float64 {
+	links := map[string]float64{
+		"Женщинам/Джинсы":          50_000_000,
+		"Женщинам/Брюки/Брюки":     30_000_000,
+		"Мужчинам/Одежда/Футболки": 20_000_000,
+	}
+	offset := float64(subjectID) * 1000 // предметный сдвиг весов
+	if subjectID == 301 {               // Брюки — свой набор
+		links["Дом/Посуда"] = 10_000_000 + offset
+		links["Детям/Игрушки"] = 5_000_000 + offset
+		links["Спорт/Товары для спорта"] = 1_000_000 + offset
+		return links
+	}
+	links["Мужчинам/Одежда/Костюмы"] = 8_000_000 + offset
+	links["Мужчинам/Одежда/Пиджаки"] = 4_000_000 + offset
+	links["Сделано в России/Перчатки"] = 2_000_000 + offset // вне словаря list (V2)
+	return links
+}
+
+// mockOrder — перемешанный порядок выдачи моста: отсортированный по пути
+// desc (противоположен revenue desc — сортировка Downloader обязательна).
+func mockOrder(links map[string]float64) []string {
+	paths := make([]string, 0, len(links))
+	for p := range links {
+		paths = append(paths, p)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(paths)))
+	return paths
+}
+
+func (m *MockSource) logOp(op string) {
+	m.mu.Lock()
+	m.OpLog = append(m.OpLog, op)
+	m.mu.Unlock()
+}
+
+// mockDateContract проверяет контракт дат (d2 не «сегодня», d1 < d2).
+func mockDateContract(d1, d2 string) error {
+	today := time.Now().In(timeMoscow()).Format("2006-01-02")
+	if d2 >= today || d1 >= d2 {
+		return fmt.Errorf("mock: нарушение контракта дат d1=%s d2=%s (сегодня=%s)", d1, d2, today)
+	}
+	return nil
+}
+
+// CategoryList отдаёт справочник из 9 путей; SnapshotDate = параметр вызова.
+func (m *MockSource) CategoryList(_ context.Context, snapshotDate string) ([]CategoryRow, error) {
+	m.logOp("category/list")
+	m.CategoryListCalls++
+	if m.FailCategoryList {
+		return nil, fmt.Errorf("mock: category/list failure")
+	}
+	if m.QuotaAtCategoryList {
+		return nil, fmt.Errorf("wrap: %w", ErrQuotaExhausted)
+	}
+	dict := mockCategoryDict()
+	rows := make([]CategoryRow, 0, len(dict))
+	for i, p := range dict {
+		raw, _ := json.Marshal(map[string]any{"name": p, "revenue": 230_000_000_000 - i})
+		rows = append(rows, CategoryRow{
+			Path: p, SnapshotDate: snapshotDate,
+			Revenue: num(230_000_000_000 - i), Sales: num(1_000_000 - i), Items: num(50_000 - i),
+			Brands: num(1000), Sellers: num(900), Raw: raw,
+		})
+	}
+	return rows, nil
+}
+
+// SubjectCategories отдаёт ПОЛНЫЙ список категорий предмета в перемешанном
+// порядке (пересортировка — задача Downloader); проверяет контракт дат.
+func (m *MockSource) SubjectCategories(_ context.Context, subjectID int64, d1, d2 string) ([]SubjectCategoryRow, error) {
+	m.logOp("subject/categories")
+	m.SubjectCategoriesCalls++
+	if subjectID == m.FailCategoriesAt {
+		return nil, fmt.Errorf("mock: subject/categories failure for subject %d", subjectID)
+	}
+	if subjectID == m.QuotaAtCategoriesAt {
+		return nil, fmt.Errorf("wrap: %w", ErrQuotaExhausted)
+	}
+	if err := mockDateContract(d1, d2); err != nil {
+		return nil, err
+	}
+	links := mockSubjectLinks(subjectID)
+	rows := make([]SubjectCategoryRow, 0, len(links))
+	for _, p := range mockOrder(links) {
+		rev := links[p]
+		raw, _ := json.Marshal(map[string]any{"name": p, "revenue": rev, "items": 100})
+		rows = append(rows, SubjectCategoryRow{
+			SubjectID: subjectID, SnapshotDate: d2, PeriodStart: d1, PeriodEnd: d2,
+			CategoryPath: p, Items: 100, ItemsWithSells: 90, ItemsWithSellsPercent: 90,
+			Brands: 50, Sellers: 40, Sales: 1000, Revenue: num(rev),
+			AvgPrice: 2000, Rating: 4.9, Comments: 100.5, Raw: raw,
+		})
+	}
+	return rows, nil
+}
+
+// CategoryByDate отдаёт 7 дневных строк категории; проверяет контракт дат.
+func (m *MockSource) CategoryByDate(_ context.Context, path, d1, d2 string) ([]CategoryDailyRow, error) {
+	m.logOp("category/by_date")
+	m.CategoryByDateCalls++
+	m.mu.Lock()
+	m.CategoryByDatePaths = append(m.CategoryByDatePaths, path)
+	m.mu.Unlock()
+	if path == m.FailCategoryByDateAt {
+		return nil, fmt.Errorf("mock: category/by_date failure for %q", path)
+	}
+	if path == m.QuotaAtCategoryByDate {
+		return nil, fmt.Errorf("wrap: %w", ErrQuotaExhausted)
+	}
+	if err := mockDateContract(d1, d2); err != nil {
+		return nil, err
+	}
+	rows := make([]CategoryDailyRow, 0, 7)
+	day, _ := time.Parse("2006-01-02", d2)
+	for i := 0; i < 7; i++ {
+		pd := day.AddDate(0, 0, -i).Format("2006-01-02")
+		raw, _ := json.Marshal(map[string]any{"period": pd, "sales": 500 - i, "sales_estimated": 0})
+		rows = append(rows, CategoryDailyRow{
+			CategoryPath: path, PeriodDate: pd,
+			Sales: num(500 - i), SalesEstimated: 0, // свежие дни: оценка не готова (план P4)
+			Revenue: num(20_000_000 - i*1000), Sellers: num(1900), Raw: raw,
+		})
+	}
+	return rows, nil
+}
+
+// CategorySellers отдаёт 5 продавцов категории (включая «нашего» 799).
+func (m *MockSource) CategorySellers(_ context.Context, path, d1, d2 string) ([]CategorySellerRow, error) {
+	m.logOp("category/sellers")
+	m.CategorySellersCalls++
+	if path == m.FailCategorySellersAt {
+		return nil, fmt.Errorf("mock: category/sellers failure for %q", path)
+	}
+	if err := mockDateContract(d1, d2); err != nil {
+		return nil, err
+	}
+	rows := make([]CategorySellerRow, 0, 5)
+	for i := 0; i < 5; i++ {
+		id := int64(260000000 + int64(i))
+		if i == 4 {
+			id = 799 // наш продавец (supplier_id 799) — для реализма мока
+		}
+		raw, _ := json.Marshal(map[string]any{"id": id, "position": i + 1, "revenue": 9000000 - i*1000})
+		rows = append(rows, CategorySellerRow{
+			CategoryPath: path, SnapshotDate: d2, PeriodStart: d1, PeriodEnd: d2,
+			Position: int64(i + 1), SellerID: id,
+			Name:  fmt.Sprintf("Mock category seller %d", id),
+			Items: num(800 - i*100), Revenue: num(9000000 - i*1000),
+			Rating: num(4.9 - float64(i)*0.1), Raw: raw,
 		})
 	}
 	return rows, nil

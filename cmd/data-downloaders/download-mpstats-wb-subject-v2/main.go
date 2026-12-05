@@ -52,7 +52,16 @@ func main() {
 	date := flag.String("date", "", "Snapshot date d2 YYYY-MM-DD (default: yesterday; «сегодня» сдвигается на вчера)")
 	limitSubjects := flag.Int("limit-subjects", 0, "Process only first N matched subjects (smoke; 0 = all)")
 	refreshSubjects := flag.Bool("refresh-subjects", false, "Force subject directory refresh (ignore TTL)")
+	// Фаза C (P4): bool-флаги перебивают yaml ТОЛЬКО при явном задании
+	// (default true берётся из конфига; flag.Visit фиксирует явность).
+	categoriesEnabled := flag.Bool("categories-enabled", true, "Category phase C: dictionary+bridge+focus loop (overrides config when set explicitly)")
+	categoryRollupEnabled := flag.Bool("category-rollup-enabled", true, "Focus loop C3: category by_date+sellers (overrides config when set explicitly)")
+	maxCategories := flag.Int("max-categories", 0, "Focus-set cap by Σrevenue weight (0 = config default 200)")
+	categoriesTTLDays := flag.Int("categories-ttl-days", 0, "Category dictionary TTL days (0 = config default 7)")
+	subjectCategoriesTTLDays := flag.Int("subject-categories-ttl-days", 0, "Subject→categories bridge TTL days (0 = config default 7)")
 	flag.Parse()
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -67,6 +76,22 @@ func main() {
 	if *pgDatabase != "" {
 		cfg.Storage.PgDatabase = *pgDatabase
 	}
+	// Фаза C: флаг перебивает yaml только при явном задании.
+	if explicitFlags["categories-enabled"] {
+		cfg.MpStats.CategoriesEnabled = categoriesEnabled
+	}
+	if explicitFlags["category-rollup-enabled"] {
+		cfg.MpStats.CategoryRollupEnabled = categoryRollupEnabled
+	}
+	if *maxCategories > 0 {
+		cfg.MpStats.MaxCategories = *maxCategories
+	}
+	if *categoriesTTLDays > 0 {
+		cfg.MpStats.CategoriesTTLDays = *categoriesTTLDays
+	}
+	if *subjectCategoriesTTLDays > 0 {
+		cfg.MpStats.SubjectCategoriesTTLDays = *subjectCategoriesTTLDays
+	}
 
 	mps := cfg.MpStats
 	dllog.PrintHeader("MPStats WB Subject Benchmark v2",
@@ -75,6 +100,9 @@ func main() {
 		dllog.HeaderField{Key: "Window", Value: fmt.Sprintf("%dd", mps.WindowDays)},
 		dllog.HeaderField{Key: "Top", Value: fmt.Sprintf("%d items · %d keywords", mps.TopItems, mps.TopKeywords)},
 		dllog.HeaderField{Key: "Rate", Value: fmt.Sprintf("%d/min", mps.RateLimitPerMin)},
+		dllog.HeaderField{Key: "Categories", Value: fmt.Sprintf("enabled=%v rollup=%v max=%d ttl=%d/%dd",
+			*mps.CategoriesEnabled, *mps.CategoryRollupEnabled, mps.MaxCategories,
+			mps.CategoriesTTLDays, mps.SubjectCategoriesTTLDays)},
 		dllog.HeaderField{Key: "Retry", Value: fmt.Sprintf("hint+eps %dms · attempts %d · quota-abort %dmin",
 			mps.RetryEpsilonMs, mps.RetryAttempts, mps.QuotaRetryAbortSec/60)},
 		dllog.HeaderField{Key: "Mock", Value: fmt.Sprintf("%v", *mockMode)},
@@ -133,6 +161,12 @@ func main() {
 		LimitSubjects:    *limitSubjects,
 		SubjectOverrides: mps.SubjectOverrides,
 		DryRun:           *dryRun,
+		// Фаза C (P4): категории.
+		CategoriesEnabled:        *mps.CategoriesEnabled,
+		CategoryRollupEnabled:    *mps.CategoryRollupEnabled,
+		MaxCategories:            mps.MaxCategories,
+		CategoriesTTLDays:        mps.CategoriesTTLDays,
+		SubjectCategoriesTTLDays: mps.SubjectCategoriesTTLDays,
 		OnProgress: func() func(string) {
 			var n int
 			start := time.Now()
@@ -150,9 +184,12 @@ func main() {
 	result, err := dl.Run(ctx)
 
 	dllog.Done(result.Duration,
-		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d keywords=%d errors=%d",
+		"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d keywords=%d "+
+			"categories=%d subjects_link=%d cat_daily=%d cat_sellers=%d aliases=%d errors=%d",
 		result.SubjectsLoaded, result.SubjectsFresh, result.Matched, result.Ambiguous,
-		result.Unmatched, result.DailyRows, result.ItemRows, result.SellerRows, result.KeywordRows, result.Errors)
+		result.Unmatched, result.DailyRows, result.ItemRows, result.SellerRows, result.KeywordRows,
+		result.CategoryRows, result.SubjectCategoryRows, result.CategoryDailyRows,
+		result.CategorySellerRows, result.CategoryAliasRows, result.Errors)
 
 	if err != nil {
 		log.Fatalf("download: %v", err)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -389,4 +390,450 @@ func TestMockSourceDateContract(t *testing.T) {
 	if _, err := src.SubjectByDate(context.Background(), 1, "2026-01-01", today); err == nil {
 		t.Error("d2=сегодня должен отклоняться источником")
 	}
+}
+
+// ============================================================================
+// Фаза C: категорийный rollup (P4, kb/48). Мок: 2 сматченных предмета
+// (Брюки 301, Костюмы 201), мост по 6 связок на предмет (3 общих + 3 своих,
+// у 201 — витрина вне словаря), фокус-union 9 путей, словарь 9 путей,
+// промо-пути товаров: 2 с чистым суффиксом + 1 без соответствия.
+// ============================================================================
+
+// catOpts — опции с включённой фазой C (default true приходит из конфига;
+// в тестах задаём явно).
+func catOpts() DownloadOptions {
+	return DownloadOptions{CategoriesEnabled: true, CategoryRollupEnabled: true}
+}
+
+func firstOpIndex(log []string, op string) int {
+	for i, s := range log {
+		if s == op {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestDownloaderCategoryHappyPath(t *testing.T) {
+	src := NewMockSource()
+	var progress []string
+	opts := catOpts()
+	opts.OnProgress = func(msg string) { progress = append(progress, msg) }
+	res, err := runMock(t, opts, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Фаза B прошла до C (2 предмета × 30 фраз).
+	if res.KeywordRows != 60 {
+		t.Fatalf("фаза B должна пройти до C: keywords=%d, want 60", res.KeywordRows)
+	}
+
+	// C1: справочник — весь словарь одним запросом.
+	if src.CategoryListCalls != 1 || res.CategoryRows != 9 {
+		t.Errorf("C1: list calls=%d rows=%d, want 1/9", src.CategoryListCalls, res.CategoryRows)
+	}
+	// C1: алиасы — 3 промо-пути (2 чистых + 1 NULL), перестроены локально.
+	if res.CategoryAliasRows != 3 {
+		t.Errorf("C1: aliases=%d, want 3", res.CategoryAliasRows)
+	}
+	// C2: мост — полный список по 2 предметам (6+6), БЕЗ среза топ-K.
+	if src.SubjectCategoriesCalls != 2 || res.SubjectCategoryRows != 12 {
+		t.Errorf("C2: bridge calls=%d rows=%d, want 2/12 (полный список)", src.SubjectCategoriesCalls, res.SubjectCategoryRows)
+	}
+	// C3: фокус — union 9 путей (cap 200 не режет), по каждому by_date(7)+sellers(5).
+	if src.CategoryByDateCalls != 9 || src.CategorySellersCalls != 9 {
+		t.Errorf("C3: bydate=%d sellers=%d, want 9/9", src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	if res.CategoryDailyRows != 63 || res.CategorySellerRows != 45 {
+		t.Errorf("C3: daily=%d sellers=%d, want 63/45", res.CategoryDailyRows, res.CategorySellerRows)
+	}
+	if res.Errors != 0 {
+		t.Errorf("errors=%d, want 0", res.Errors)
+	}
+
+	// Порядок фаз: C1 (list) → C2 (мост) → C3 (by_date → sellers).
+	il := firstOpIndex(src.OpLog, "category/list")
+	ib := firstOpIndex(src.OpLog, "subject/categories")
+	id := firstOpIndex(src.OpLog, "category/by_date")
+	is := firstOpIndex(src.OpLog, "category/sellers")
+	if il < 0 || ib < 0 || id < 0 || is < 0 {
+		t.Fatalf("OpLog неполон: %v", src.OpLog)
+	}
+	if !(il < ib && ib < id && id < is) {
+		t.Errorf("порядок фаз C нарушен: list=%d bridge=%d bydate=%d sellers=%d (%v)", il, ib, id, is, src.OpLog)
+	}
+
+	// Витрина вне справочника (аудит V2) НЕ отбрасывается: «Сделано в
+	// России/Перчатки» — в фокус-наборе; лог содержит предупреждение.
+	inFocus := false
+	for _, p := range src.CategoryByDatePaths {
+		if p == "Сделано в России/Перчатки" {
+			inFocus = true
+		}
+	}
+	if !inFocus {
+		t.Errorf("путь вне справочника выпал из фокуса: %v", src.CategoryByDatePaths)
+	}
+	warned := false
+	for _, m := range progress {
+		if strings.Contains(m, "вне справочника") && strings.Contains(m, "Сделано в России/Перчатки") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Error("нет dllog-предупреждения о путях вне справочника")
+	}
+}
+
+func TestDownloaderCategoryDisabledSkipsPhase(t *testing.T) {
+	src := NewMockSource()
+	res, err := runMock(t, DownloadOptions{CategoriesEnabled: false}, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.CategoryListCalls != 0 || src.SubjectCategoriesCalls != 0 ||
+		src.CategoryByDateCalls != 0 || src.CategorySellersCalls != 0 {
+		t.Errorf("фаза C должна быть пропущена целиком: list=%d bridge=%d bydate=%d sellers=%d",
+			src.CategoryListCalls, src.SubjectCategoriesCalls, src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	if res.CategoryRows != 0 || res.SubjectCategoryRows != 0 || res.CategoryDailyRows != 0 || res.CategorySellerRows != 0 {
+		t.Errorf("категорийные счётчики должны быть нулевыми: %+v", res)
+	}
+	// Поведение P1-P3 не меняется.
+	if res.DailyRows != 14 || res.KeywordRows != 60 {
+		t.Errorf("фаза B: daily=%d keywords=%d, want 14/60", res.DailyRows, res.KeywordRows)
+	}
+}
+
+func TestDownloaderCategoryRollupDisabledKeepsBridge(t *testing.T) {
+	src := NewMockSource()
+	opts := catOpts()
+	opts.CategoryRollupEnabled = false
+	res, err := runMock(t, opts, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// C1-C2 работают: справочник + мост + алиасы.
+	if src.CategoryListCalls != 1 || res.CategoryRows != 9 {
+		t.Errorf("C1 должен работать: list=%d rows=%d", src.CategoryListCalls, res.CategoryRows)
+	}
+	if src.SubjectCategoriesCalls != 2 || res.SubjectCategoryRows != 12 {
+		t.Errorf("C2 должен работать: bridge=%d rows=%d", src.SubjectCategoriesCalls, res.SubjectCategoryRows)
+	}
+	// C3 пропущен.
+	if src.CategoryByDateCalls != 0 || src.CategorySellersCalls != 0 {
+		t.Errorf("C3 должен быть пропущен: bydate=%d sellers=%d", src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	if res.CategoryDailyRows != 0 || res.CategorySellerRows != 0 {
+		t.Errorf("C3 пропущен, но счётчики ненулевые: daily=%d sellers=%d", res.CategoryDailyRows, res.CategorySellerRows)
+	}
+}
+
+func TestDownloaderCategoryCapByWeight(t *testing.T) {
+	// Мост мока: union 9 путей; cap=3 должен оставить ровно три ОБЩИЕ
+	// категории (Σrevenue двух предметов) в порядке веса desc.
+	src := NewMockSource()
+	opts := catOpts()
+	opts.MaxCategories = 3
+	res, err := runMock(t, opts, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.CategoryByDateCalls != 3 || src.CategorySellersCalls != 3 {
+		t.Fatalf("cap=3: bydate=%d sellers=%d, want 3/3", src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	want := []string{"Женщинам/Джинсы", "Женщинам/Брюки/Брюки", "Мужчинам/Одежда/Футболки"}
+	if len(src.CategoryByDatePaths) != 3 {
+		t.Fatalf("фокус-путей %d, want 3: %v", len(src.CategoryByDatePaths), src.CategoryByDatePaths)
+	}
+	for i, p := range src.CategoryByDatePaths {
+		if p != want[i] {
+			t.Errorf("фокус[%d]=%q, want %q (отбор по Σrevenue desc): %v", i, p, want[i], src.CategoryByDatePaths)
+		}
+	}
+	if res.CategoryDailyRows != 21 { // 3 категории × 7 дней
+		t.Errorf("daily=%d, want 21", res.CategoryDailyRows)
+	}
+}
+
+func TestDownloaderCategoryQuotaFatalOnBridge(t *testing.T) {
+	// Квота на мост первого предмета (Брюки 301 — первый по сортировке):
+	// фатал, C3 не стартует, фаза B отработала полностью.
+	src := NewMockSource()
+	src.QuotaAtCategoriesAt = 301
+	res, err := runMock(t, catOpts(), src)
+	if err == nil || !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("квота на мост должна быть фатальной, got err=%v", err)
+	}
+	if res.SubjectCategoryRows != 0 {
+		t.Errorf("после квоты мост не пишется: rows=%d", res.SubjectCategoryRows)
+	}
+	if src.CategoryByDateCalls != 0 || src.CategorySellersCalls != 0 {
+		t.Errorf("C3 после квоты моста не стартует: bydate=%d sellers=%d", src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	if res.KeywordRows != 60 {
+		t.Errorf("фаза B до квоты моста: keywords=%d, want 60", res.KeywordRows)
+	}
+}
+
+func TestDownloaderCategoryQuotaFatalOnByDate(t *testing.T) {
+	// Квота на by_date первой фокус-категории («Женщинам/Джинсы» — топ веса):
+	// daily не записан, фатал.
+	src := NewMockSource()
+	src.QuotaAtCategoryByDate = "Женщинам/Джинсы"
+	res, err := runMock(t, catOpts(), src)
+	if err == nil || !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("квота на category/by_date должна быть фатальной, got err=%v", err)
+	}
+	if res.CategoryDailyRows != 0 {
+		t.Errorf("после квоты daily не пишется: %d", res.CategoryDailyRows)
+	}
+	if res.SubjectCategoryRows != 12 {
+		t.Errorf("мост до квоты записан: %d, want 12", res.SubjectCategoryRows)
+	}
+}
+
+func TestDownloaderCategoryQuotaFatalOnList(t *testing.T) {
+	// Квота на справочник /category/list — фатал: C2/C3 не стартуют,
+	// фаза B отработала полностью.
+	src := NewMockSource()
+	src.QuotaAtCategoryList = true
+	res, err := runMock(t, catOpts(), src)
+	if err == nil || !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("квота на category/list должна быть фатальной, got err=%v", err)
+	}
+	if res.CategoryRows != 0 || res.SubjectCategoryRows != 0 {
+		t.Errorf("после квоты list ничего категорийного не пишется: cat=%d bridge=%d", res.CategoryRows, res.SubjectCategoryRows)
+	}
+	if src.SubjectCategoriesCalls != 0 || src.CategoryByDateCalls != 0 {
+		t.Errorf("C2/C3 после квоты list не стартуют: bridge=%d bydate=%d", src.SubjectCategoriesCalls, src.CategoryByDateCalls)
+	}
+	if res.KeywordRows != 60 {
+		t.Errorf("фаза B до квоты list: keywords=%d, want 60", res.KeywordRows)
+	}
+}
+
+func TestDownloaderCategoryListAndSellersErrors(t *testing.T) {
+	// Ошибка справочника — НЕ фатал: Errors++, алиасы не строятся, мост и
+	// C3 работают. Ошибка sellers одной категории — Errors++, daily этой
+	// категории записан, sellers — нет.
+	src := NewMockSource()
+	src.FailCategoryList = true
+	src.FailCategorySellersAt = "Женщинам/Джинсы"
+	res, err := runMock(t, catOpts(), src)
+	if err != nil {
+		t.Fatalf("ошибки list/sellers не должны ронять прогон: %v", err)
+	}
+	if res.Errors != 2 {
+		t.Errorf("errors=%d, want 2 (list + sellers Женщинам/Джинсы)", res.Errors)
+	}
+	if res.CategoryRows != 0 || res.CategoryAliasRows != 0 {
+		t.Errorf("упавший справочник не пишется: cat=%d aliases=%d", res.CategoryRows, res.CategoryAliasRows)
+	}
+	if res.SubjectCategoryRows != 12 {
+		t.Errorf("мост жив при упавшем list: rows=%d, want 12", res.SubjectCategoryRows)
+	}
+	if res.CategoryDailyRows != 63 {
+		t.Errorf("daily всех 9 категорий: %d, want 63", res.CategoryDailyRows)
+	}
+	if res.CategorySellerRows != 40 {
+		t.Errorf("sellers: %d, want 40 (45 − 5 упавшей категории)", res.CategorySellerRows)
+	}
+	if src.CategorySellersCalls != 9 {
+		t.Errorf("попытки sellers по всем категориям: %d, want 9", src.CategorySellersCalls)
+	}
+}
+
+func TestDownloaderCategoryErrorsContinue(t *testing.T) {
+	// Мост падает на Костюмах (201), Брюки (301) обрабатываются; ошибка
+	// категории не роняет прогон. C3: by_date падает на «Дом/Посуда»
+	// (уникальная Брюк) — Errors++ и цикл продолжается.
+	src := NewMockSource()
+	src.FailCategoriesAt = 201
+	src.FailCategoryByDateAt = "Дом/Посуда"
+	res, err := runMock(t, catOpts(), src)
+	if err != nil {
+		t.Fatalf("ошибка категории не должна ронять прогон: %v", err)
+	}
+	if res.Errors != 2 {
+		t.Errorf("errors=%d, want 2 (мост 201 + by_date Дом/Посуда)", res.Errors)
+	}
+	if res.SubjectCategoryRows != 6 {
+		t.Errorf("мост: rows=%d, want 6 (только Брюки)", res.SubjectCategoryRows)
+	}
+	// Фокус из одного предмета: 6 путей, один (Дом/Посуда) упал на by_date →
+	// sellers для него не качается.
+	if src.CategoryByDateCalls != 6 || src.CategorySellersCalls != 5 {
+		t.Errorf("C3: bydate=%d sellers=%d, want 6/5", src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+}
+
+func TestDownloaderCategoryRankResorted(t *testing.T) {
+	// Мок отдаёт мост в ПЕРЕМЕШАННОМ порядке (путь desc): Rank назначается
+	// после локальной пересортировки revenue desc, 1 = самая доходная.
+	w := &subCatCapture{DiscardWriter: NewDiscardWriter()}
+	dl, err := NewDownloader(NewMockSource(), w, catOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dl.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	bySubject := map[int64][]SubjectCategoryRow{}
+	for _, r := range w.saved {
+		bySubject[r.SubjectID] = append(bySubject[r.SubjectID], r)
+	}
+	if len(bySubject) != 2 {
+		t.Fatalf("срезы записаны для %d предметов, want 2", len(bySubject))
+	}
+	for sid, rows := range bySubject {
+		if len(rows) != 6 {
+			t.Fatalf("предмет %d: связок %d, want 6 (полный список)", sid, len(rows))
+		}
+		for i, r := range rows {
+			if r.Rank != i+1 {
+				t.Errorf("предмет %d строка %d: rank=%d, want %d", sid, i, r.Rank, i+1)
+			}
+			if i > 0 && rows[i-1].Revenue.Float() < r.Revenue.Float() {
+				t.Errorf("предмет %d: rank не по revenue desc: %v затем %v",
+					sid, rows[i-1].Revenue.Float(), r.Revenue.Float())
+			}
+		}
+	}
+}
+
+func TestDownloaderCategoryAliasesSuffixMatch(t *testing.T) {
+	// Полный прогон: алиасы из промо-путей raw товаров по словарю мока.
+	w := NewDiscardWriter()
+	dl, err := NewDownloader(NewMockSource(), w, catOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dl.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	aliases := w.CategoryAliasesSaved()
+	byPromo := map[string]string{}
+	for _, a := range aliases {
+		byPromo[a.PromoPath] = a.CleanPath
+	}
+	if len(aliases) != 3 {
+		t.Fatalf("алиасов %d, want 3: %+v", len(aliases), aliases)
+	}
+	// Наибольший суффикс из словаря.
+	if got := byPromo["Акции/Женщинам/Джинсы"]; got != "Женщинам/Джинсы" {
+		t.Errorf("алиас «Акции/Женщинам/Джинсы» = %q, want «Женщинам/Джинсы»", got)
+	}
+	if got := byPromo["Акции/Дом/Посуда"]; got != "Дом/Посуда" {
+		t.Errorf("алиас «Акции/Дом/Посуда» = %q, want «Дом/Посуда»", got)
+	}
+	if got, ok := byPromo["Хиты поспели/Нигде нет"]; !ok || got != "" {
+		t.Errorf("промо-ветка без соответствия должна дать NULL (пусто): got %q ok=%v", got, ok)
+	}
+}
+
+func TestMatchCategoryAliasPure(t *testing.T) {
+	// Чистая функция суффикс-матча: наибольший суффикс, по сегментам «/».
+	dict := map[string]struct{}{
+		"Женщинам/Джинсы":      {},
+		"Женщинам":             {},
+		"Дом/Посуда/Кружки":    {},
+		"Дом":                  {},
+		"Женщинам/Брюки/Брюки": {},
+	}
+	cases := []struct{ promo, want string }{
+		{"Акции/Женщинам/Джинсы", "Женщинам/Джинсы"},             // наибольший суффикс, не «Женщинам»
+		{"Хиты/Женщинам", "Женщинам"},                            // средний суффикс
+		{"Промо/Чего нет/В помине", ""},                          // NULL: соответствия нет
+		{"Женщинам/Джинсы", "Женщинам/Джинсы"},                   // уже чистый путь — сам себя
+		{"Промо/Глубоко/Дом/Посуда/Кружки", "Дом/Посуда/Кружки"}, // хвост глубокой ветки
+		{"Дом", "Дом"}, // одиночный сегмент
+		{"", ""},       // пустой путь — NULL
+	}
+	for _, c := range cases {
+		if got := matchCategoryAlias(c.promo, dict); got != c.want {
+			t.Errorf("matchCategoryAlias(%q) = %q, want %q", c.promo, got, c.want)
+		}
+	}
+}
+
+func TestDownloaderCategoryFreshTTLSecondRun(t *testing.T) {
+	// Прогон 1: всё протухло → C1+C2 качают, C3 работает (9 путей).
+	// Прогон 2 при СВЕЖИХ TTL: C1/C2 не делают ни одного запроса
+	// (справочник и мост из БД), C3 продолжает ежедневный цикл по фокусу
+	// из накопленного моста (план P4: TTL только у справочника и моста).
+	w := NewDiscardWriter()
+	src := NewMockSource()
+	dl, err := NewDownloader(src, w, catOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dl.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	listAfter1, bridgeAfter1, byDateAfter1 := src.CategoryListCalls, src.SubjectCategoriesCalls, src.CategoryByDateCalls
+
+	w.CategoriesFresh = true
+	w.SubjectCategoriesFresh = true
+	dl2, err := NewDownloader(src, w, catOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := dl2.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.CategoryListCalls != listAfter1 || src.SubjectCategoriesCalls != bridgeAfter1 {
+		t.Errorf("свежие TTL: лишние запросы C1/C2: list %d→%d, bridge %d→%d",
+			listAfter1, src.CategoryListCalls, bridgeAfter1, src.SubjectCategoriesCalls)
+	}
+	if src.CategoryByDateCalls != byDateAfter1+9 {
+		t.Errorf("C3 второго прогона: bydate=%d, want %d (ежедневный цикл)",
+			src.CategoryByDateCalls, byDateAfter1+9)
+	}
+	if res2.CategoryRows != 0 || res2.SubjectCategoryRows != 0 {
+		t.Errorf("второй прогон не должен перекачивать C1/C2: categories=%d bridge=%d",
+			res2.CategoryRows, res2.SubjectCategoryRows)
+	}
+	if res2.CategoryDailyRows != 63 || res2.CategorySellerRows != 45 {
+		t.Errorf("C3 второго прогона: daily=%d sellers=%d, want 63/45",
+			res2.CategoryDailyRows, res2.CategorySellerRows)
+	}
+}
+
+func TestDownloaderCategoryDryRun(t *testing.T) {
+	// DryRun качает, но не пишет: справочник скачан, ничего не сохранено;
+	// фокус пуст (мост не писался) — C3-цикл пропущен с логом.
+	w := NewDiscardWriter()
+	opts := catOpts()
+	opts.DryRun = true
+	dl, err := NewDownloader(NewMockSource(), w, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.CategoriesSaved() != 0 || w.SubjectCategoriesSaved() != 0 ||
+		w.CategoryDailySaved() != 0 || w.CategorySellersSaved() != 0 || len(w.CategoryAliasesSaved()) != 0 {
+		t.Error("dry-run не должен писать категорийные строки")
+	}
+	if res.CategoryRows != 9 || res.SubjectCategoryRows != 12 {
+		t.Errorf("dry-run должен скачивать: categories=%d bridge=%d, want 9/12",
+			res.CategoryRows, res.SubjectCategoryRows)
+	}
+}
+
+// subCatCapture — обёртка DiscardWriter, запоминающая строки моста
+// (проверка Rank после пересортировки).
+type subCatCapture struct {
+	*DiscardWriter
+	saved []SubjectCategoryRow
+}
+
+func (w *subCatCapture) SaveSubjectCategories(_ context.Context, rows []SubjectCategoryRow) (int, error) {
+	w.saved = append(w.saved, rows...)
+	return len(rows), nil
 }

@@ -193,6 +193,141 @@ func TestClientBodyQuerySplit(t *testing.T) {
 	}
 }
 
+// TestRESTSourceCategoryEndpoints — параметры категорийных ручек фазы C:
+// кириллица/слэши пути через url.Values (percent-encoding, сервер видит
+// исходный путь), include_promo=0 у /category/list, path=id предмета у
+// /subject/categories, gridBody у /category/sellers.
+func TestRESTSourceCategoryEndpoints(t *testing.T) {
+	const catPath = "Женщинам/Брюки/Брюки 0+ (до 13 кг)"
+	type captured struct {
+		endpoint string
+		query    url.Values
+		rawQuery string
+		body     map[string]any
+		hasBody  bool
+	}
+	var got []captured
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := captured{endpoint: r.URL.Path, query: r.URL.Query(), rawQuery: r.URL.RawQuery}
+		b, _ := io.ReadAll(r.Body)
+		if len(b) > 0 {
+			c.hasBody = true
+			json.Unmarshal(b, &c.body)
+		}
+		got = append(got, c)
+		if r.URL.Path == "/category/sellers" {
+			io.WriteString(w, `{"startRow":0,"endRow":0,"total":0,"data":[]}`) // AG-Grid конверт
+		} else {
+			io.WriteString(w, `[]`) // плоский массив для list/subject/categories/by_date
+		}
+	}))
+	defer srv.Close()
+
+	src := NewRESTSource(testClient(srv.URL, nil))
+	ctx := context.Background()
+	if _, err := src.CategoryList(ctx, "2026-12-04"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.SubjectCategories(ctx, 42, "2026-11-07", "2026-12-04"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.CategoryByDate(ctx, catPath, "2026-11-07", "2026-12-04"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.CategorySellers(ctx, catPath, "2026-11-07", "2026-12-04"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("запросов %d, want 4", len(got))
+	}
+
+	// /category/list: fbs=1, include_promo=0; body присутствует (план: body {}).
+	list := got[0]
+	if list.endpoint != "/category/list" {
+		t.Errorf("endpoint = %s", list.endpoint)
+	}
+	if list.query.Get("fbs") != "1" || list.query.Get("include_promo") != "0" {
+		t.Errorf("category/list query: %v", list.query)
+	}
+	if !list.hasBody {
+		t.Error("category/list должен идти с body (план: body {})")
+	}
+
+	// /subject/categories: path = ЦЕЛОЧИСЛЕННЫЙ id предмета, не имя.
+	bridge := got[1]
+	if bridge.endpoint != "/subject/categories" || bridge.query.Get("path") != "42" {
+		t.Errorf("subject/categories: endpoint=%s path=%q", bridge.endpoint, bridge.query.Get("path"))
+	}
+	if bridge.query.Get("d1") != "2026-11-07" || bridge.query.Get("d2") != "2026-12-04" || bridge.query.Get("fbs") != "1" {
+		t.Errorf("subject/categories query: %v", bridge.query)
+	}
+
+	// /category/by_date: кириллица и слэши пути корректно кодируются и
+	// декодируются сервером (url.Values.Encode → %2F + percent-encoding),
+	// groupBy=day, nil-body.
+	byDate := got[2]
+	if byDate.endpoint != "/category/by_date" {
+		t.Errorf("endpoint = %s", byDate.endpoint)
+	}
+	if got := byDate.query.Get("path"); got != catPath {
+		t.Errorf("path round-trip: %q, want %q", got, catPath)
+	}
+	if byDate.query.Get("groupBy") != "day" {
+		t.Errorf("groupBy = %q, want day", byDate.query.Get("groupBy"))
+	}
+	if !strings.Contains(byDate.rawQuery, "%2F") || !strings.Contains(byDate.rawQuery, "%D0") {
+		t.Errorf("слэши/кириллица не закодированы: %s", byDate.rawQuery)
+	}
+	if byDate.hasBody {
+		t.Error("category/by_date должен идти с nil-body (клон SubjectByDate)")
+	}
+
+	// /category/sellers: путь тоже кодируется; gridBody 0..PageSizeMax c
+	// sortModel revenue desc (клон SubjectSellers).
+	sellers := got[3]
+	if sellers.endpoint != "/category/sellers" {
+		t.Errorf("endpoint = %s", sellers.endpoint)
+	}
+	if sellers.query.Get("path") != catPath {
+		t.Errorf("sellers path round-trip: %q", sellers.query.Get("path"))
+	}
+	if sellers.body["startRow"] != float64(0) || sellers.body["endRow"] != float64(PageSizeMax) {
+		t.Errorf("gridBody: %v", sellers.body)
+	}
+	sm, _ := sellers.body["sortModel"].([]any)
+	if len(sm) != 1 || sm[0].(map[string]any)["colId"] != "revenue" || sm[0].(map[string]any)["sort"] != "desc" {
+		t.Errorf("sortModel: %v", sellers.body["sortModel"])
+	}
+}
+
+// TestRESTSourceCategoryListFillSnapshot — CategoryList проставляет
+// SnapshotDate=d2 и Source заполняет служебные поля строк.
+func TestRESTSourceCategoryListFillSnapshot(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[{"name":"Женщинам/Джинсы","revenue":230820027905,"revenue_previous":277532812575,"sales":116867424,"sales_previous":166202441,"items":4475491,"items_previous":4983124,"items_with_sales":1981861,"brands":127813,"sellers":117876}]`)
+	}))
+	defer srv.Close()
+
+	src := NewRESTSource(testClient(srv.URL, nil))
+	rows, err := src.CategoryList(context.Background(), "2026-12-04")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(rows))
+	}
+	r := rows[0]
+	if r.Path != "Женщинам/Джинсы" || r.SnapshotDate != "2026-12-04" {
+		t.Errorf("path=%q snapshot=%s", r.Path, r.SnapshotDate)
+	}
+	if r.Revenue.Float() != 230820027905 || r.RevenuePrevious.Float() != 277532812575 || r.ItemsWithSales.Int64() != 1981861 {
+		t.Errorf("поля справочника: %+v", r)
+	}
+	if len(r.Raw) == 0 {
+		t.Error("Raw пуст")
+	}
+}
+
 func TestClientListSubjectsPaginationViaSource(t *testing.T) {
 	// Справочник из 3 предметов, страница по 2 — проверяем обход до total.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

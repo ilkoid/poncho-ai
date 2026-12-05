@@ -22,6 +22,14 @@
 //     d2, окно d1 влияет только на items_count; count и wb_count — разные
 //     шкалы (внутренний индекс MPStats vs «частотность на WB»), conversion —
 //     самостоятельная метрика; sum() по snapshot_date запрещён (kb/47).
+//   - Фаза C (P4, категорийный rollup — kb/48): справочник категорий
+//     /category/list (TTL 7д, снимок на дату), мост «предмет → его
+//     категории» /subject/categories (TTL 7д, полный список, история срезов),
+//     дневные тоталы /category/by_date + топ-200 продавцов /category/sellers
+//     по фокус-набору ≤max_categories категорий с весом Σrevenue связей;
+//     rollup СУММИРОВАНИЕМ предметов запрещён (двойной счёт, issue #14);
+//     дерево категорий не аддитивно (родитель меньше ребёнка); промо-пути
+//     нормализуются локальными алиасами по наибольшему суффиксу из словаря.
 //   - Доля рынка = наш гросс-выкуп (public.sales) / total предмета
 //     (mpstats_subject_daily.revenue за окно), НЕ от топ-500.
 //
@@ -80,6 +88,10 @@ func (n num) Float() float64 { return float64(n) }
 
 // Int64 возвращает значение как int64 (обрезание дробной части — поля счётчиков).
 func (n num) Int64() int64 { return int64(n) }
+
+// NumOf конструирует num из float64 — для внешних пакетов (тесты репозиториев,
+// моки), которым поле num непрозрачно.
+func NumOf(f float64) num { return num(f) }
 
 // SubjectRow — строка справочника предметов (POST /subject/list).
 // Зерно: mpstats_subject_id (PK).
@@ -375,6 +387,226 @@ func (r *KeywordRow) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// CategoryRow — строка справочника категорий WB (POST /category/list).
+// Зерно: mpstats_categories (PK category_path).
+//
+// Справочник — СНИМОК на snapshot_date: метрики — внутреннее окно MPStats на
+// дату вызова (в спеке ручки нет d1/d2 — окно не настраивается; параметры
+// date/currency/currency_rate осознанно не передаём: семантика date не
+// документирована, currency по умолчанию RUB, include_promo=0 — стабильное
+// дерево; план P4/V1). Справочник НЕ полная вселенная категорий: ~6-8% путей
+// связок /subject/categories отсутствует в list (витрины «Сделано в
+// России/…», «Новый год/…» — аудит V2, kb/48) — отсутствие пути в list НЕ
+// означает несуществующей категории.
+type CategoryRow struct {
+	Path string `json:"name"` // путь «Женщинам/Джинсы» — единственный ключ (числового ID нет)
+
+	Revenue         num `json:"revenue"`
+	RevenuePrevious num `json:"revenue_previous"` // предыдущее внутреннее окно
+	Sales           num `json:"sales"`
+	SalesPrevious   num `json:"sales_previous"`
+	Items           num `json:"items"`
+	ItemsPrevious   num `json:"items_previous"`
+	ItemsWithSales  num `json:"items_with_sales"`
+	Brands          num `json:"brands"`
+	Sellers         num `json:"sellers"`
+
+	SnapshotDate string // YYYY-MM-DD (= d2 прогона)
+	Raw          []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует категорию и сохраняет исходный JSON в Raw.
+func (r *CategoryRow) UnmarshalJSON(b []byte) error {
+	type alias CategoryRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = CategoryRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// SubjectCategoryRow — связка «предмет → его категория» (POST
+// /subject/categories), срез за окно вызова [d1, d2]. Зерно:
+// mpstats_subject_categories (PK subject_id+snapshot_date+category_path,
+// история срезов — Требование 1 issue #1).
+//
+// Метрики строки — срез «предмет в категории» за ОКНО вызова; семантика
+// уровней дерева НЕ документирована (родитель меньше ребёнка — включение
+// уровней опровергнуто, kb/48); трактовка «товары предмета в категории» —
+// рабочая гипотеза. Rank назначаем сами после локальной пересортировки
+// revenue desc (порядок выдачи ручки не документирован). Список ПОЛНЫЙ,
+// без среза топ-K (доля предмета в категориях мимо топа не должна теряться
+// — критерий 4 issue #1).
+type SubjectCategoryRow struct {
+	SubjectID    int64
+	SnapshotDate string // YYYY-MM-DD (= d2)
+	PeriodStart  string // параметры вызова (окно метрик)
+	PeriodEnd    string
+
+	CategoryPath string `json:"name"` // путь категории (PK-часть)
+	Rank         int    // место по revenue среди связей предмета в срезе (наша пересортировка)
+
+	Items                   num `json:"items"` // скоуп «предмет в категории»
+	ItemsWithSells          num `json:"items_with_sells"`
+	ItemsWithSellsPercent   num `json:"items_with_sells_percent"` // дробная
+	Brands                  num `json:"brands"`
+	BrandsWithSells         num `json:"brands_with_sells"`
+	BrandsWithSellsPercent  num `json:"brands_with_sells_percent"` // дробная
+	Sellers                 num `json:"sellers"`
+	SellersWithSells        num `json:"sellers_with_sells"`
+	SellersWithSellsPercent num `json:"sellers_with_sells_percent"` // дробная
+
+	Sales                     num `json:"sales"` // агрегаты окна вызова
+	SalesEstimated            num `json:"sales_estimated"`
+	Revenue                   num `json:"revenue"`
+	RevenueEstimated          num `json:"revenue_estimated"`
+	RevenueEstimatedBeforeSPP num `json:"revenue_estimated_before_spp"`
+
+	SalesPerItemsAverage            num `json:"sales_per_items_average"`
+	SalesPerItemsWithSellsAverage   num `json:"sales_per_items_with_sells_average"`
+	RevenuePerItemsAverage          num `json:"revenue_per_items_average"`
+	RevenuePerItemsWithSellsAverage num `json:"revenue_per_items_with_sells_average"`
+
+	AvgPrice num `json:"avg_price"`
+	Rating   num `json:"rating"`
+	Comments num `json:"comments"` // дробное среднее, НЕ счётчик
+
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует связку и сохраняет исходный JSON в Raw.
+func (r *SubjectCategoryRow) UnmarshalJSON(b []byte) error {
+	type alias SubjectCategoryRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = SubjectCategoryRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// CategoryDailyRow — один день категории (POST /category/by_date,
+// groupBy=day). Зерно: (category_path, period_date); upsert идемпотентен,
+// самолечит дыры перепрогонами. Клон DailyRow + CategoryPath + SalesEstimated.
+//
+// ЕДИНСТВЕННЫЙ честный rollup категории (issue #14: сумма предметов — двойной
+// счёт). Потоки (суммировать по окну можно): Sales, SalesEstimated, Revenue,
+// RevenueEstimated*, у свежих дней estimated=0 = «оценка не готова», НЕ
+// ноль-метрика (следующий прогон долечивает upsert-ом).
+type CategoryDailyRow struct {
+	CategoryPath string
+	PeriodDate   string `json:"period"` // YYYY-MM-DD
+
+	Balance      num `json:"balance"`
+	BalancePrice num `json:"balance_price"`
+	AvgPrice     num `json:"avg_price"`
+	AvgSalePrice num `json:"avg_sale_price"`
+
+	Items            num `json:"items"`
+	ItemsWithSells   num `json:"items_with_sells"`
+	Brands           num `json:"brands"`
+	BrandsWithSells  num `json:"brands_with_sells"`
+	Sellers          num `json:"sellers"`
+	SellersWithSells num `json:"sellers_with_sells"`
+
+	Sales                     num `json:"sales"`
+	SalesEstimated            num `json:"sales_estimated"`
+	Revenue                   num `json:"revenue"`
+	RevenueEstimated          num `json:"revenue_estimated"`
+	RevenueEstimatedBeforeSPP num `json:"revenue_estimated_before_spp"`
+
+	Comments num `json:"comments"` // дробное среднее, НЕ счётчик
+	Rating   num `json:"rating"`
+
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует день и сохраняет исходный JSON в Raw.
+func (r *CategoryDailyRow) UnmarshalJSON(b []byte) error {
+	type alias CategoryDailyRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = CategoryDailyRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// CategorySellerRow — продавец из топа категории (POST /category/sellers),
+// 28д-агрегат «на snapshot_date». Зерно: (category_path, snapshot_date,
+// seller_id). Клон SellerRow с CategoryPath вместо SubjectID: состав полей
+// строки идентичен /subject/sellers 1:1 (аудит kb/48, Ж1).
+type CategorySellerRow struct {
+	CategoryPath string
+	SnapshotDate string // YYYY-MM-DD (= d2)
+	PeriodStart  string
+	PeriodEnd    string
+
+	Position int64  `json:"position"` // ранг по revenue за окно среди топ-200
+	SellerID int64  `json:"id"`       // = supplier_id WB (наш — 799)
+	Name     string `json:"name"`
+	INN      string `json:"inn"`
+
+	Items                  num `json:"items"`
+	ItemsWithSells         num `json:"items_with_sells"`
+	ItemsWithSellsPercent  num `json:"items_with_sells_percent"`
+	Brands                 num `json:"brands"`
+	BrandsWithSells        num `json:"brands_with_sells"`
+	BrandsWithSellsPercent num `json:"brands_with_sells_percent"`
+
+	Sales                     num `json:"sales"`
+	SalesEstimated            num `json:"sales_estimated"`
+	Revenue                   num `json:"revenue"`
+	RevenueEstimated          num `json:"revenue_estimated"`
+	RevenueEstimatedBeforeSPP num `json:"revenue_estimated_before_spp"`
+
+	SalesPerItemsAverage            num `json:"sales_per_items_average"`
+	SalesPerItemsWithSellsAverage   num `json:"sales_per_items_with_sells_average"`
+	RevenuePerItemsAverage          num `json:"revenue_per_items_average"`
+	RevenuePerItemsWithSellsAverage num `json:"revenue_per_items_with_sells_average"`
+
+	Balance      num `json:"balance"`       // снапшот остатков продавца В КАТЕГОРИИ
+	BalancePrice num `json:"balance_price"` // снапшот, в категории
+	AvgPrice     num `json:"avg_price"`
+	Rating       num `json:"rating"`   // 0 = нет данных
+	Comments     num `json:"comments"` // дробное среднее, НЕ счётчик
+
+	Raw []byte `json:"-"`
+}
+
+// UnmarshalJSON декодирует продавца и сохраняет его исходный JSON в Raw.
+func (r *CategorySellerRow) UnmarshalJSON(b []byte) error {
+	type alias CategorySellerRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = CategorySellerRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// CategoryAliasRow — наша локальная деривация промо-алиаса (0 запросов API,
+// Требование 3-б issue #1): наибольший суффикс промо-пути, присутствующий в
+// словаре mpstats_categories. CleanPath="" → NULL = чистого соответствия нет.
+// Raw предметов НЕ изменяется (базовый вариант 3-а сохранён).
+type CategoryAliasRow struct {
+	PromoPath string
+	CleanPath string // "" = писать NULL
+}
+
+// CategoryFocus — категория фокус-набора C3: путь + вес Σrevenue связей
+// последнего среза моста. Вес — ЭВРИСТИКА ВЫБОРА набора (кап max_categories),
+// НЕ хранимая метрика (план P4/V3).
+type CategoryFocus struct {
+	Path   string
+	Weight float64
+}
+
 // SubjectMatch — результат матчинга нашего subject_name ↔ предмет MPStats.
 // Пишется всегда, включая unmatched/ambiguous (прогон не падает —
 // обрабатываем сматченные; коллизии решает subject_overrides в конфиге).
@@ -433,6 +665,25 @@ type Source interface {
 	// SubjectKeywords возвращает поисковые запросы предмета за [d1, d2]
 	// (кап ручки KeywordsCap, порядок не частотный; words-блок не декодируется).
 	SubjectKeywords(ctx context.Context, subjectID int64, d1, d2 string) ([]KeywordRow, error)
+
+	// CategoryList возвращает справочник всех категорий WB одним запросом
+	// (include_promo=0; пагинации нет; метрики — внутреннее окно MPStats на
+	// дату вызова, окно не настраивается). SnapshotDate заполняется = d2.
+	CategoryList(ctx context.Context, snapshotDate string) ([]CategoryRow, error)
+
+	// SubjectCategories возвращает ПОЛНЫЙ список категорий предмета за
+	// [d1, d2] (конверт плоский). Порядок выдачи не документирован —
+	// Downloader пересортирует revenue desc и назначает Rank.
+	SubjectCategories(ctx context.Context, subjectID int64, d1, d2 string) ([]SubjectCategoryRow, error)
+
+	// CategoryByDate возвращает дневные тоталы категории за [d1, d2]
+	// (groupBy=day; единственный честный rollup категории — issue #14).
+	CategoryByDate(ctx context.Context, path, d1, d2 string) ([]CategoryDailyRow, error)
+
+	// CategorySellers возвращает топ-200 продавцов категории за [d1, d2]
+	// (кап ручки: total зажат на 200 у крупных, у малых — фактический;
+	// пагинация мертва — 1 запрос; summary не декодируется).
+	CategorySellers(ctx context.Context, path, d1, d2 string) ([]CategorySellerRow, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -466,6 +717,43 @@ type Writer interface {
 
 	// SaveSubjectKeywords upsert-ит топ-фразы предмета (идемпотентно по PK).
 	SaveSubjectKeywords(ctx context.Context, rows []KeywordRow) (int, error)
+
+	// SaveCategories upsert-ит справочник категорий (снимок «последний срез»).
+	SaveCategories(ctx context.Context, rows []CategoryRow) (int, error)
+
+	// CategoriesFreshSince сообщает, обновлялся ли справочник категорий
+	// после t (TTL фазы C1).
+	CategoriesFreshSince(ctx context.Context, t time.Time) (bool, error)
+
+	// LoadCategoryPaths возвращает словарь путей справочника (для суффикс-матча
+	// алиасов и сверки фокус-набора со справочником).
+	LoadCategoryPaths(ctx context.Context) ([]string, error)
+
+	// SaveSubjectCategories пишет срез моста «предмет → категории» (новый
+	// срез = новая snapshot_date; история не затирается).
+	SaveSubjectCategories(ctx context.Context, rows []SubjectCategoryRow) (int, error)
+
+	// SubjectCategoriesFreshSince сообщает, перекачивался ли мост после t
+	// (TTL фазы C2).
+	SubjectCategoriesFreshSince(ctx context.Context, t time.Time) (bool, error)
+
+	// LoadFocusCategories возвращает фокус-набор C3: union связок ПОСЛЕДНЕГО
+	// среза моста (per-subject) с весом Σrevenue связей, cap по весу desc.
+	LoadFocusCategories(ctx context.Context, limit int) ([]CategoryFocus, error)
+
+	// LoadPromoCategoryPaths возвращает distinct промо-пути из
+	// mpstats_subject_items.raw->>'category' (вход деривации алиасов).
+	LoadPromoCategoryPaths(ctx context.Context) ([]string, error)
+
+	// SaveCategoryDaily upsert-ит дневные тоталы категории (идемпотентно).
+	SaveCategoryDaily(ctx context.Context, rows []CategoryDailyRow) (int, error)
+
+	// SaveCategorySellers upsert-ит топ-200 продавцов категории (снапшот).
+	SaveCategorySellers(ctx context.Context, rows []CategorySellerRow) (int, error)
+
+	// SaveCategoryAliases upsert-ит промо-алиасы (локальная деривация);
+	// выпавшие promo_path НЕ удаляются — свежесть алиаса по updated_at.
+	SaveCategoryAliases(ctx context.Context, rows []CategoryAliasRow) (int, error)
 }
 
 // DownloadOptions настраивает прогон Downloader.
@@ -487,6 +775,25 @@ type DownloadOptions struct {
 
 	// SubjectTTLDays — перекачка справочника, если он старше (default 7).
 	SubjectTTLDays int
+
+	// CategoriesEnabled включает фазу C (справочник+мост+фокус-цикл, P4).
+	// Default true задаёт конфиг (MpStatsConfig.GetDefaults); здесь нулевое
+	// значение = выключено (безопасный откат к поведению P1-P3 без redeploy).
+	CategoriesEnabled bool
+
+	// CategoryRollupEnabled включает фокус-цикл C3 (by_date+sellers);
+	// C1-C2 (справочник+мост) работают независимо. Default true — из конфига.
+	CategoryRollupEnabled bool
+
+	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей (default 200).
+	MaxCategories int
+
+	// CategoriesTTLDays — перекачка справочника категорий (default 7).
+	CategoriesTTLDays int
+
+	// SubjectCategoriesTTLDays — перекачка моста «предмет → категории»
+	// (default 7).
+	SubjectCategoriesTTLDays int
 
 	// RefreshSubjects форсирует перекачку справочника независимо от TTL.
 	RefreshSubjects bool
@@ -515,6 +822,14 @@ type DownloadResult struct {
 	ItemRows       int
 	SellerRows     int
 	KeywordRows    int
-	Errors         int // ошибки предметов (прогон продолжается)
-	Duration       time.Duration
+
+	// Фаза C (P4): 0 = не перекачивали/пропущено.
+	CategoryRows        int // строк справочника категорий (C1)
+	CategoryAliasRows   int // промо-алиасов перестроено (C1, локально)
+	SubjectCategoryRows int // строк моста «предмет → категории» (C2)
+	CategoryDailyRows   int // дневных тоталов категорий (C3)
+	CategorySellerRows  int // строк топ-200 продавцов категорий (C3)
+
+	Errors   int // ошибки предметов/категорий (прогон продолжается)
+	Duration time.Duration
 }

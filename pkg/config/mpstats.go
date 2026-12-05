@@ -24,6 +24,11 @@ package config
 //	  top_items: 500            # топ товаров предмета (потолок окна AG-Grid)
 //	  top_keywords: 1000        # топ фраз предмета по count (потолок 5000 = кап ручки)
 //	  subject_ttl_days: 7       # справочник предметов перекачивать раз в неделю
+//	  categories_enabled: true          # фаза C: категорийный rollup (P4, kb/48)
+//	  category_rollup_enabled: true     # C3: фокус-цикл by_date+sellers (без моста и словаря)
+//	  max_categories: 200        # кап фокус-набора по весу Σrevenue связей
+//	  categories_ttl_days: 7     # справочник категорий раз в неделю
+//	  subject_categories_ttl_days: 7  # мост «предмет → категории» раз в неделю
 //	  subject_overrides:        # наш subject_name → id предмета MPStats (решение коллизий)
 //	    "Футболки": 247
 type MpStatsConfig struct {
@@ -64,6 +69,27 @@ type MpStatsConfig struct {
 
 	// SubjectTTLDays — частота перекачки справочника предметов.
 	SubjectTTLDays int `yaml:"subject_ttl_days"`
+
+	// CategoriesEnabled включает фазу C — категорийный rollup P4 (справочник
+	// /category/list + мост /subject/categories + фокус-цикл by_date/sellers;
+	// false = безопасный откат к поведению P1-P3 без redeploy). Nil = true
+	// (default; указатель отличает «не задано» от явного false).
+	CategoriesEnabled *bool `yaml:"categories_enabled"`
+
+	// CategoryRollupEnabled включает фокус-цикл C3 (by_date+sellers по
+	// ≤MaxCategories категориям); C1-C2 работают независимо. Nil = true.
+	CategoryRollupEnabled *bool `yaml:"category_rollup_enabled"`
+
+	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей моста
+	// (default 200; +2 запроса/день на категорию).
+	MaxCategories int `yaml:"max_categories"`
+
+	// CategoriesTTLDays — частота перекачки справочника категорий (default 7).
+	CategoriesTTLDays int `yaml:"categories_ttl_days"`
+
+	// SubjectCategoriesTTLDays — частота перекачки моста «предмет → категории»
+	// (default 7; полный список, история срезов).
+	SubjectCategoriesTTLDays int `yaml:"subject_categories_ttl_days"`
 
 	// SubjectOverrides решает коллизии матчинга «наш subject_name → id MPStats»
 	// (одно базовое имя в разных категориях MPStats).
@@ -109,6 +135,24 @@ func (c MpStatsConfig) GetDefaults() MpStatsConfig {
 	}
 	if r.SubjectTTLDays <= 0 {
 		r.SubjectTTLDays = 7
+	}
+	// Фаза C (P4): default true — через указатели (yaml «не задано» = включено).
+	if r.CategoriesEnabled == nil {
+		v := true
+		r.CategoriesEnabled = &v
+	}
+	if r.CategoryRollupEnabled == nil {
+		v := true
+		r.CategoryRollupEnabled = &v
+	}
+	if r.MaxCategories <= 0 {
+		r.MaxCategories = 200
+	}
+	if r.CategoriesTTLDays <= 0 {
+		r.CategoriesTTLDays = 7
+	}
+	if r.SubjectCategoriesTTLDays <= 0 {
+		r.SubjectCategoriesTTLDays = 7
 	}
 	return r
 }

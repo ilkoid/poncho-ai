@@ -37,6 +37,15 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 	if opts.SubjectTTLDays <= 0 {
 		opts.SubjectTTLDays = 7
 	}
+	if opts.MaxCategories <= 0 {
+		opts.MaxCategories = 200
+	}
+	if opts.CategoriesTTLDays <= 0 {
+		opts.CategoriesTTLDays = 7
+	}
+	if opts.SubjectCategoriesTTLDays <= 0 {
+		opts.SubjectCategoriesTTLDays = 7
+	}
 
 	// Дата снапшота: пусто или сегодня → вчера («сегодня» у MPStats не готово).
 	today := time.Now().In(timeMoscow()).Format("2006-01-02")
@@ -61,10 +70,17 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 //	          решает subject_overrides);
 //		фаза B — по каждому сматченному предмету: by_date (окно 28д) + items
 //	          (топ-500) + sellers (топ-200 продавцов, кап ручки) + keywords
-//	          (топ-фразы по count, кап ручки 5000, локальная сортировка).
+//	          (топ-фразы по count, кап ручки 5000, локальная сортировка);
+//		фаза C — категорийный rollup (P4, categories_enabled): C1 справочник
+//	          /category/list (TTL) + перестройка промо-алиасов локально; C2 мост
+//	          /subject/categories по сматченным предметам (TTL, полный список,
+//	          история срезов); C3 фокус-цикл /category/by_date + /category/sellers
+//	          по ≤max_categories категориям с весом Σrevenue связей (флаг
+//	          category_rollup_enabled; фокус — из последнего среза моста в БД).
 //
-// Ошибки отдельных предметов не роняют прогон (Errors++, продолжаем);
-// ErrQuotaExhausted — фатален (дневная квота). DryRun скачивает, но не пишет.
+// Ошибки отдельных предметов/категорий не роняют прогон (Errors++, продолжаем);
+// ErrQuotaExhausted — фатален (дневная квота). DryRun скачивает, но не пишет
+// (фокус C3 при DryRun пуст — мост не писался, справочник качается без записи).
 func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 	start := time.Now()
 	res := &DownloadResult{}
@@ -218,6 +234,13 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		res.KeywordRows += len(keywords)
 	}
 
+	// Фаза C: категорийный rollup — только если фаза B не остановлена квотой.
+	if fatalErr == nil {
+		if cErr := d.runCategoryPhase(ctx, d1, d2, todo, res); cErr != nil {
+			fatalErr = cErr
+		}
+	}
+
 	res.Duration = time.Since(start)
 	return res, fatalErr
 }
@@ -231,6 +254,237 @@ func (d *Downloader) topKeywords(rows []KeywordRow) []KeywordRow {
 		rows = rows[:d.opts.TopKeywords]
 	}
 	return rows
+}
+
+// runCategoryPhase — фаза C (P4, категорийный rollup, kb/48): после цикла
+// предметов. C1 — справочник категорий (TTL) + перестройка промо-алиасов
+// (локально, 0 запросов API); C2 — мост «предмет → его категории» (TTL,
+// полный список, история срезов); C3 — фокус-цикл by_date+sellers по
+// ≤max_categories категориям с весом Σrevenue связей последнего среза моста
+// (эвристика ВЫБОРА набора, не хранимая метрика — V3 аудита). Ошибки
+// отдельных предметов/категорий не роняют прогон (Errors++); квота фатальна.
+func (d *Downloader) runCategoryPhase(ctx context.Context, d1, d2 string, todo []SubjectMatch, res *DownloadResult) error {
+	if !d.opts.CategoriesEnabled {
+		d.progress("🗂 Фаза C пропущена (categories_enabled=false)")
+		return nil
+	}
+
+	// C1: справочник категорий.
+	freshSince := time.Now().Add(-time.Duration(d.opts.CategoriesTTLDays) * 24 * time.Hour)
+	fresh, err := d.writer.CategoriesFreshSince(ctx, freshSince)
+	if err != nil {
+		return fmt.Errorf("categories freshness: %w", err)
+	}
+	if fresh {
+		d.progress("🗂 C1: справочник категорий свеж (TTL %dд) — не перекачиваю", d.opts.CategoriesTTLDays)
+	} else {
+		rows, err := d.source.CategoryList(ctx, d2)
+		if err != nil {
+			if fatal := d.handleSubjectErr(err); fatal != nil {
+				return fatal
+			}
+			res.Errors++
+			d.progress("   ❌ category/list: %v (C1 пропущен, алиасы не перестраиваю)", err)
+		} else {
+			d.progress("🗂 C1: справочник категорий: %d путей", len(rows))
+			if !d.opts.DryRun && len(rows) > 0 {
+				if _, err := d.writer.SaveCategories(ctx, rows); err != nil {
+					res.Errors++
+					d.progress("   ❌ save categories: %v", err)
+				} else {
+					res.CategoryRows += len(rows)
+					// Перестройка промо-алиасов после словаря (локально, 0 запросов).
+					aliases, aErr := d.deriveAliases(ctx)
+					if aErr != nil {
+						res.Errors++
+						d.progress("   ❌ derive aliases: %v", aErr)
+					} else if len(aliases) > 0 {
+						if _, err := d.writer.SaveCategoryAliases(ctx, aliases); err != nil {
+							res.Errors++
+							d.progress("   ❌ save aliases: %v", err)
+						} else {
+							res.CategoryAliasRows += len(aliases)
+							d.progress("🔀 C1: промо-алиасы: %d (суффикс-матч по словарю)", len(aliases))
+						}
+					}
+				}
+			} else if d.opts.DryRun {
+				res.CategoryRows += len(rows)
+			}
+		}
+	}
+
+	// C2: мост «предмет → его категории» (история срезов).
+	linkFreshSince := time.Now().Add(-time.Duration(d.opts.SubjectCategoriesTTLDays) * 24 * time.Hour)
+	linkFresh, err := d.writer.SubjectCategoriesFreshSince(ctx, linkFreshSince)
+	if err != nil {
+		return fmt.Errorf("subject_categories freshness: %w", err)
+	}
+	if linkFresh {
+		d.progress("🔗 C2: мост предмет→категории свеж (TTL %dд) — не перекачиваю", d.opts.SubjectCategoriesTTLDays)
+	} else {
+		for i, m := range todo {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			d.progress("🔗 C2: [%d/%d] %s → id=%d", i+1, len(todo), m.CardSubjectName, m.MpSubjectID)
+			rows, err := d.source.SubjectCategories(ctx, m.MpSubjectID, d1, d2)
+			if err != nil {
+				if fatal := d.handleSubjectErr(err); fatal != nil {
+					return fatal
+				}
+				res.Errors++
+				d.progress("   ❌ subject/categories: %v", err)
+				continue
+			}
+			rows = rankSubjectCategories(rows)
+			if !d.opts.DryRun && len(rows) > 0 {
+				if _, err := d.writer.SaveSubjectCategories(ctx, rows); err != nil {
+					res.Errors++
+					d.progress("   ❌ save subject_categories: %v", err)
+					continue
+				}
+			}
+			res.SubjectCategoryRows += len(rows)
+		}
+	}
+
+	// C3: фокус-цикл by_date + sellers.
+	if !d.opts.CategoryRollupEnabled {
+		d.progress("🗂 C3 пропущен (category_rollup_enabled=false; справочник и мост обновлены)")
+		return nil
+	}
+	focus, err := d.writer.LoadFocusCategories(ctx, d.opts.MaxCategories)
+	if err != nil {
+		return fmt.Errorf("focus categories: %w", err)
+	}
+	if len(focus) == 0 {
+		d.progress("🗂 C3: фокус-набор пуст (мост ещё не заполнен) — цикл пропущен")
+		return nil
+	}
+	d.logFocusOutsideDict(ctx, focus)
+	for i, f := range focus {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		d.progress("🗂 C3: [%d/%d] %s (вес Σrevenue связей=%.0f)", i+1, len(focus), f.Path, f.Weight)
+
+		daily, err := d.source.CategoryByDate(ctx, f.Path, d1, d2)
+		if err != nil {
+			if fatal := d.handleSubjectErr(err); fatal != nil {
+				return fatal
+			}
+			res.Errors++
+			d.progress("   ❌ category/by_date: %v", err)
+			continue
+		}
+		if !d.opts.DryRun && len(daily) > 0 {
+			if _, err := d.writer.SaveCategoryDaily(ctx, daily); err != nil {
+				res.Errors++
+				d.progress("   ❌ save category daily: %v", err)
+				continue
+			}
+		}
+		res.CategoryDailyRows += len(daily)
+
+		sellers, err := d.source.CategorySellers(ctx, f.Path, d1, d2)
+		if err != nil {
+			if fatal := d.handleSubjectErr(err); fatal != nil {
+				return fatal
+			}
+			res.Errors++
+			d.progress("   ❌ category/sellers: %v", err)
+			continue
+		}
+		if !d.opts.DryRun && len(sellers) > 0 {
+			if _, err := d.writer.SaveCategorySellers(ctx, sellers); err != nil {
+				res.Errors++
+				d.progress("   ❌ save category sellers: %v", err)
+				continue
+			}
+		}
+		res.CategorySellerRows += len(sellers)
+	}
+	return nil
+}
+
+// logFocusOutsideDict логирует фокус-пути, отсутствующие в справочнике
+// /category/list: ~6-8% путей связок — витрины вне товарного дерева (аудит
+// V2, kb/48). Пути НЕ отбрасываются — категория может жить в by_date/sellers.
+func (d *Downloader) logFocusOutsideDict(ctx context.Context, focus []CategoryFocus) {
+	paths, err := d.writer.LoadCategoryPaths(ctx)
+	if err != nil {
+		d.progress("⚠️ C3: справочник не прочитан для сверки фокуса: %v", err)
+		return
+	}
+	dict := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		dict[p] = struct{}{}
+	}
+	var outside []string
+	for _, f := range focus {
+		if _, ok := dict[f.Path]; !ok {
+			outside = append(outside, f.Path)
+		}
+	}
+	if len(outside) > 0 {
+		d.progress("⚠️ C3: %d/%d фокус-путей вне справочника /category/list (витрины, аудит V2) — НЕ отбрасываю: %s",
+			len(outside), len(focus), strings.Join(outside, ", "))
+	}
+}
+
+// rankSubjectCategories пересортирует связки предмета по revenue desc и
+// назначает Rank (1 = самая доходная). Порядок выдачи /subject/categories не
+// документирован (по пробам совпадает с revenue desc — не полагаемся).
+func rankSubjectCategories(rows []SubjectCategoryRow) []SubjectCategoryRow {
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Revenue > rows[j].Revenue })
+	for i := range rows {
+		rows[i].Rank = i + 1
+	}
+	return rows
+}
+
+// deriveAliases перестраивает промо-алиасы: наибольший суффикс каждого
+// distinct промо-пути из mpstats_subject_items.raw->>'category',
+// присутствующий в словаре mpstats_categories (Требование 3-б issue #1).
+// Чисто локально, 0 запросов API; raw предметов не меняется.
+func (d *Downloader) deriveAliases(ctx context.Context) ([]CategoryAliasRow, error) {
+	promo, err := d.writer.LoadPromoCategoryPaths(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load promo paths: %w", err)
+	}
+	if len(promo) == 0 {
+		return nil, nil
+	}
+	paths, err := d.writer.LoadCategoryPaths(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load category dict: %w", err)
+	}
+	dict := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		dict[p] = struct{}{}
+	}
+	sort.Strings(promo) // детерминированный порядок
+	rows := make([]CategoryAliasRow, 0, len(promo))
+	for _, p := range promo {
+		rows = append(rows, CategoryAliasRow{PromoPath: p, CleanPath: matchCategoryAlias(p, dict)})
+	}
+	return rows, nil
+}
+
+// matchCategoryAlias возвращает наибольший суффикс промо-пути, присутствующий
+// в словаре категорий (по сегментам «/», от полного пути к последнему
+// сегменту), или "" — чистого соответствия нет (в БД пишется NULL).
+// «Акции/Женщинам/Джинсы» → «Женщинам/Джинсы»; путь уже из словаря → сам себя.
+func matchCategoryAlias(promoPath string, dict map[string]struct{}) string {
+	segments := strings.Split(promoPath, "/")
+	for i := 0; i < len(segments); i++ {
+		cand := strings.Join(segments[i:], "/")
+		if _, ok := dict[cand]; ok {
+			return cand
+		}
+	}
+	return ""
 }
 
 // ensureSubjects возвращает справочник для матчинга: перекачивает, если
