@@ -22,7 +22,7 @@
 | `items` | B | `subject/items` | 255 | `mpstats_subject_items` |
 | `sellers` | B | `subject/sellers` | 255 | `mpstats_subject_sellers` |
 | `keywords` | B | `subject/keywords` | 255 | `mpstats_subject_keywords` |
-| `categories_list` | C1 | `/categories` | 1 | `mpstats_categories` |
+| `categories_list` | C1 | `/category/list` | 1 | `mpstats_categories` |
 | `subject_categories` | C2 | `subject/categories` | 255 | `mpstats_subject_categories` (мост) |
 | `category_daily` | C3 | `category/by_date` | 200 | `mpstats_category_daily` |
 | `category_sellers` | C3 | `category/sellers` | 200 | `mpstats_category_sellers` |
