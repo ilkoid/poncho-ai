@@ -127,6 +127,55 @@ func TestResolvePhasesFullRedefinitionRejected(t *testing.T) {
 	}
 }
 
+func TestResolvePhasesSplitPairRejected(t *testing.T) {
+	// P4.2, F1 kb/49: набор, разлучающий пару окна доли {category_daily,
+	// category_sellers} ровно одним skip'ом, — ошибка запуска (раньше warn).
+	// Проверяем обе стороны разлуки; canonical-наборы пару не разлучают.
+	for _, skip := range [][]string{
+		{"category_daily"},            // скипнут только знаменатель доли
+		{"category_sellers"},          // скипнут только числитель доли
+		{"items", "category_sellers"}, // разлука среди посторонних фаз
+		{"subject_categories", "category_daily"},
+	} {
+		sets := map[string][]string{"split": skip}
+		_, err := ResolvePhases("split", "", sets)
+		if err == nil {
+			t.Errorf("разлука пары skip=%v должна давать ошибку", skip)
+			continue
+		}
+		for _, want := range []string{"разлучает пару окна доли", "category_daily", "category_sellers"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("ошибка должна содержать %q: %v", want, err)
+			}
+		}
+	}
+}
+
+func TestResolvePhasesBothCategoryPhasesSkippedOk(t *testing.T) {
+	// Обе фазы пары скипнуты — законный набор (полное отключение C3-цикла,
+	// как в nofocus/nocategories); ни одной — тоже (canonical-наборы ниже
+	// и TestResolvePhasesNamedSet не регрессируют).
+	sets := map[string][]string{"bothoff": {"category_daily", "category_sellers"}}
+	ps, err := ResolvePhases("bothoff", "", sets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ps.Skip(PhaseCategoryDaily) || !ps.Skip(PhaseCategorySellers) {
+		t.Errorf("обе фазы должны быть скипнуты: %v", ps.Disabled())
+	}
+	if ps.Skip(PhaseItems) || ps.Skip(PhaseCategoriesList) {
+		t.Errorf("лишние скипы: %v", ps.Disabled())
+	}
+	// Ни одной: catchup включает обе фазы C3 — не регрессия.
+	ps, err = ResolvePhases("catchup", "", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps.Skip(PhaseCategoryDaily) || ps.Skip(PhaseCategorySellers) {
+		t.Errorf("catchup не должен трогать пару C3: %v", ps.Disabled())
+	}
+}
+
 func TestResolvePhasesBuiltinWithoutYaml(t *testing.T) {
 	// Канонические наборы зашиты в резолвере: резолвятся и в конфиге БЕЗ
 	// блока phases — иначе legacy-адаптер (categories_enabled=false →

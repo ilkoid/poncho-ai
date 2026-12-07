@@ -31,6 +31,8 @@ package config
 //	      nofocus:      {skip: [subject_categories, category_daily, category_sellers]}
 //	      nocategories: {skip: [categories_list, subject_categories, category_daily, category_sellers]}
 //	  max_categories: 200        # кап фокус-набора по весу Σrevenue связей
+//	  category_allowlist:        # доп. категории фокуса C3 поверх топа (P4.2)
+//	    - "Аксессуары/Перчатки и варежки"
 //	  categories_ttl_days: 7     # справочник категорий раз в неделю
 //	  subject_categories_ttl_days: 7  # мост «предмет → категории» раз в неделю
 //	  subject_overrides:        # наш subject_name → id предмета MPStats (решение коллизий)
@@ -94,6 +96,13 @@ type MpStatsConfig struct {
 	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей моста
 	// (default 200; +2 запроса/день на категорию).
 	MaxCategories int `yaml:"max_categories"`
+
+	// CategoryAllowlist — дополнительные категории фокуса C3 поверх топа
+	// max_categories (P4.2): union, пути качаются обеими ручками C3 с
+	// Weight=0. Дефолта НЕТ (пусто = только топ; в коде не задаём — стартовое
+	// наполнение в yaml-конфигах репо). CLI --allow-category ДОБАВЛЯЕТ к
+	// этому списку. Опечатка пути не фатальна: 2 запроса + warn.
+	CategoryAllowlist []string `yaml:"category_allowlist"`
 
 	// CategoriesTTLDays — частота перекачки справочника категорий (default 7).
 	CategoriesTTLDays int `yaml:"categories_ttl_days"`

@@ -278,6 +278,12 @@ func (w *DiscardWriter) SaveCategoryAliases(_ context.Context, rows []CategoryAl
 // БД; счётчик вызовов не нужен — запись идёт ровно один раз за прогон).
 func (w *DiscardWriter) SaveRun(_ context.Context, _ RunLog) error { return nil }
 
+// LoadPhaseSnapshots — no-op: срезы фаз не собираются (mock-safety: --mock
+// не читает БД; nil-карта = колонка phase_snapshots осталась бы NULL).
+func (w *DiscardWriter) LoadPhaseSnapshots(_ context.Context) (map[string]string, error) {
+	return nil, nil
+}
+
 // MockSubjects — детерминированный справочник предметов: 3 матча к нашей
 // вселенной (Футболки — неоднозначно: мужское и женское), 1 unmatched.
 func MockSubjects() []SubjectRow {

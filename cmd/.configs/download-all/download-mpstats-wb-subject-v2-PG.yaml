@@ -25,6 +25,14 @@ mpstats:
       nofocus:      {skip: [subject_categories, category_daily, category_sellers]}  # ≈1023: B + C1 (справочник обновляем, rollup нет)
       nocategories: {skip: [categories_list, subject_categories, category_daily, category_sellers]} # только B
   max_categories: 200             # кап фокус-набора по весу Σrevenue связей моста
+  # Allow-list фокуса C3 (P4.2): доп. категории поверх топа max_categories —
+  # СИЗ-ниши 799 вне топа-200 (проверено пробами 07.12, kb/51). +2 запроса/день
+  # на путь; опечатка не фатальна (2 запроса + warn). CLI --allow-category добавляет.
+  category_allowlist:
+    - "Аксессуары/Перчатки и варежки"
+    - "Аксессуары/Перчатки и варежки/Перчатки"
+    - "Аксессуары/Перчатки и варежки/Варежки"
+    - "Детям/Подарки детям/Аксессуары/Варежки"
   categories_ttl_days: 7          # справочник категорий раз в неделю
   subject_categories_ttl_days: 7  # мост «предмет → категории» раз в неделю (полный срез ~656 запросов при первом прогоне — тайминг см. план P4)
   subject_overrides: {}           # наш subject_name → id MPStats (решение ambiguous)

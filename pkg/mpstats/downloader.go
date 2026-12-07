@@ -390,25 +390,35 @@ func (d *Downloader) runCategoryPhase(ctx context.Context, d1, d2 string, todo [
 	}
 
 	// C3: фокус-цикл by_date + sellers — независимые гейты category_daily и
-	// category_sellers (P4.1); обе скипнуты — цикл не нужен вовсе.
+	// category_sellers (P4.1); обе скипнуты — цикл не нужен вовсе. Разлучить
+	// пару одним skip'ом нельзя — резолвер отвергает такой набор fail-fast
+	// (P4.2, F1 kb/49).
 	if d.opts.Phases.Skip(PhaseCategoryDaily) && d.opts.Phases.Skip(PhaseCategorySellers) {
 		d.progress("🗂 C3 пропущен (фазы category_daily и category_sellers отключены набором)")
+		// Allow-list без C3 не применяется — молча съесть его нельзя
+		// (аудит kb/51 N2): владелец должен видеть, что пути проигнорированы.
+		if len(d.opts.CategoryAllowlist) > 0 {
+			d.progress("⚠️ allow-list не применяется: C3 скипнут набором (%d путей проигнорировано)", len(d.opts.CategoryAllowlist))
+		}
 		return nil
-	}
-	// F1 (kb/49): числитель и знаменатель доли берутся из одного окна
-	// BETWEEN d2-27 AND d2; набор, разлучающий пару category_daily /
-	// category_sellers, оставляет долю неконсистентной — предупреждаем
-	// (золотой кейс 7 phase-registry.md).
-	if d.opts.Phases.Skip(PhaseCategoryDaily) != d.opts.Phases.Skip(PhaseCategorySellers) {
-		d.progress("⚠️ набор %s разлучает пару окна доли (category_daily=%v, category_sellers=%v): доля на этом срезе неконсистентна (F1, phase-registry.md §5)",
-			d.opts.Phases.Label(), d.opts.Phases.Skip(PhaseCategoryDaily), d.opts.Phases.Skip(PhaseCategorySellers))
 	}
 	focus, err := d.writer.LoadFocusCategories(ctx, d.opts.MaxCategories)
 	if err != nil {
 		return fmt.Errorf("focus categories: %w", err)
 	}
+	// Allow-list (P4.2): фокус C3 = топ-N ∪ allow-list. Пути allow-list'а,
+	// не вошедшие в топ по весу моста, добавляются В КОНЕЦ с Weight=0 —
+	// качаются теми же ручками в том же окне d1-d2 (спаренность F1
+	// сохраняется автоматически). Дедуп: внутри allow-list'а и против топа.
+	// Опечатка пути — НЕ ошибка: качаются 2 запроса, logFocusOutsideDict
+	// предупредит о пути вне словаря (см. ниже).
+	var allowlistAdded int
+	focus, allowlistAdded = appendAllowlist(focus, d.opts.CategoryAllowlist)
+	if allowlistAdded > 0 {
+		d.progress("🗂 C3: allow-list +%d категорий сверх топ-%d (Weight=0, P4.2)", allowlistAdded, len(focus)-allowlistAdded)
+	}
 	if len(focus) == 0 {
-		d.progress("🗂 C3: фокус-набор пуст (мост ещё не заполнен) — цикл пропущен")
+		d.progress("🗂 C3: фокус-набор пуст (мост не заполнен и allow-list не задан) — цикл пропущен")
 		return nil
 	}
 	d.logFocusOutsideDict(ctx, focus)
@@ -416,7 +426,11 @@ func (d *Downloader) runCategoryPhase(ctx context.Context, d1, d2 string, todo [
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		d.progress("🗂 C3: [%d/%d] %s (вес Σrevenue связей=%.0f)", i+1, len(focus), f.Path, f.Weight)
+		if f.FromAllowlist {
+			d.progress("🗂 C3: [%d/%d] %s (allow-list, Weight=0)", i+1, len(focus), f.Path)
+		} else {
+			d.progress("🗂 C3: [%d/%d] %s (вес Σrevenue связей=%.0f)", i+1, len(focus), f.Path, f.Weight)
+		}
 
 		if !d.opts.Phases.Skip(PhaseCategoryDaily) {
 			daily, err := d.source.CategoryByDate(ctx, f.Path, d1, d2)
@@ -465,15 +479,52 @@ func (d *Downloader) runCategoryPhase(ctx context.Context, d1, d2 string, todo [
 // DryRun не пишет). Контекст отвязан от родителя (context.WithoutCancel):
 // статус interrupted обязан попадать в журнал даже при отмене прогона
 // (ctrl-c/таймаут). Ошибка записи НЕ роняет прогон — только лог прогресса.
+// Срезы фаз (P4.2) собираются ДО SaveRun в том же ctx — попадают в ту же
+// строку; ошибка сбора тоже не фатальна (журнал пишется без срезов).
 func (d *Downloader) saveRun(parent context.Context, start time.Time, res *DownloadResult, runErr error) {
 	if d.opts.DryRun {
 		return
 	}
+	log := runLogFrom(start, res, runErr)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
 	defer cancel()
-	if err := d.writer.SaveRun(ctx, runLogFrom(start, res, runErr)); err != nil {
+	if snaps, err := d.writer.LoadPhaseSnapshots(ctx); err != nil {
+		d.progress("⚠️ срезы фаз не собраны (журнал без phase_snapshots): %v", err)
+	} else if len(snaps) > 0 {
+		log.PhaseSnapshots = snaps
+	}
+	if err := d.writer.SaveRun(ctx, log); err != nil {
 		d.progress("⚠️ журнал mpstats_runs не записан: %v", err)
 	}
+}
+
+// appendAllowlist расширяет фокус-набор C3 путями allow-list'а (P4.2): пути,
+// отсутствующие в топе по весу моста, добавляются В КОНЕЦ с Weight=0 и
+// FromAllowlist=true — качаются теми же ручками в том же окне (F1 цел).
+// Возвращает расширенный набор и число добавленных категорий. Дедуп —
+// внутри allow-list'а и против топа; пустые/пробельные пути игнорируются.
+func appendAllowlist(focus []CategoryFocus, allowlist []string) ([]CategoryFocus, int) {
+	if len(allowlist) == 0 {
+		return focus, 0
+	}
+	seen := make(map[string]struct{}, len(focus)+len(allowlist))
+	for _, f := range focus {
+		seen[f.Path] = struct{}{}
+	}
+	added := 0
+	for _, p := range allowlist {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		focus = append(focus, CategoryFocus{Path: p, FromAllowlist: true})
+		added++
+	}
+	return focus, added
 }
 
 // runLogFrom собирает RunLog из результата прогона. Статус: interrupted —

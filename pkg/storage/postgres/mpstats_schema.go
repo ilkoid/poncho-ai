@@ -417,13 +417,25 @@ CREATE TABLE IF NOT EXISTS mpstats_runs (
     errors INT,
     duration_sec INT,
     phases_disabled TEXT[],
-    phases_ttl_skipped TEXT[]
+    phases_ttl_skipped TEXT[],
+    phase_snapshots JSONB          -- срезы фаз на момент записи (P4.2); прод-таблица получает через ALTER ниже
 );
 `
 
 const mpstatsRunsCommentSQL = `
 COMMENT ON TABLE mpstats_runs IS
     'журнал прогонов загрузчика: один прогон = одна строка; статус ok|errors|failed|interrupted (failed — фатальная квота/сеть, interrupted — отмена); phases_disabled — фазы, скипнутые набором --phases, phases_ttl_skipped — скипнутые TTL-гейтами свежести (фаза включена, но не перекачивалась); реестр фаз и инварианты — docs/mpstats_api/phase-registry.md (P4.1, kb/49)'
+`
+
+// Срезы фаз (P4.2): прод-таблица уже существует с данными — только
+// идемпотентный ALTER, НЕ пересоздание. Каждый DDL — отдельный Exec (канон).
+const mpstatsRunsPhaseSnapshotsColumnSQL = `
+ALTER TABLE mpstats_runs ADD COLUMN IF NOT EXISTS phase_snapshots JSONB;
+`
+
+const mpstatsRunsPhaseSnapshotsCommentSQL = `
+COMMENT ON COLUMN mpstats_runs.phase_snapshots IS
+    'фактический срез фаз на момент записи: {фаза: ''YYYY-MM-DD''} по MAX(snapshot_date/period_date) таблиц фазы; ключ subjects = справочник (фаза A, по MAX(updated_at) МСК); пустая таблица фазы → ключа нет; NULL = колонка до P4.2, срезы не собраны (ошибка) или таблицы фаз пусты; MAX — верхняя граница свежести, не гарантия полноты окна (P4.2, kb/51)'
 `
 
 // initMpStatsSchema создаёт mpstats-таблицы. Каждый DDL — отдельный Exec
@@ -451,6 +463,9 @@ func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		// Журнал прогонов (P4.1, kb/49): полнота срезов — машинно проверяемая.
 		{"mpstats_runs", mpstatsRunsTableSQL},
 		{"mpstats_runs_comment", mpstatsRunsCommentSQL},
+		// Срезы фаз (P4.2): идемпотентный ALTER живой таблицы + комментарий.
+		{"mpstats_runs_phase_snapshots", mpstatsRunsPhaseSnapshotsColumnSQL},
+		{"mpstats_runs_phase_snapshots_comment", mpstatsRunsPhaseSnapshotsCommentSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)

@@ -57,6 +57,10 @@ func main() {
 	// > legacy-ключи yaml (categories_enabled/category_rollup_enabled, deprecated).
 	phasesName := flag.String("phases", "", "Phase set name (full|catchup|positions|nofocus|nocategories or from yaml; default: mpstats.phases.default)")
 	maxCategories := flag.Int("max-categories", 0, "Focus-set cap by Σrevenue weight (0 = config default 200)")
+	// Allow-list фокуса C3 (P4.2): повторяемый флаг, значения ДОБАВЛЯЮТСЯ к
+	// yaml-набору mpstats.category_allowlist (не заменяют его).
+	var allowCategories repeatableFlag
+	flag.Var(&allowCategories, "allow-category", "Extra C3 focus category path, repeatable (appends to mpstats.category_allowlist)")
 	categoriesTTLDays := flag.Int("categories-ttl-days", 0, "Category dictionary TTL days (0 = config default 7)")
 	subjectCategoriesTTLDays := flag.Int("subject-categories-ttl-days", 0, "Subject→categories bridge TTL days (0 = config default 7)")
 	flag.Parse()
@@ -81,6 +85,8 @@ func main() {
 	if *maxCategories > 0 {
 		cfg.MpStats.MaxCategories = *maxCategories
 	}
+	// CLI --allow-category ДОБАВЛЯЕТ пути к yaml category_allowlist (P4.2).
+	cfg.MpStats.CategoryAllowlist = append(cfg.MpStats.CategoryAllowlist, allowCategories...)
 	if *categoriesTTLDays > 0 {
 		cfg.MpStats.CategoriesTTLDays = *categoriesTTLDays
 	}
@@ -186,6 +192,7 @@ func main() {
 		// Фазы (P4.1): набор из резолвера (CLI > yaml > legacy).
 		Phases:                   phaseSet,
 		MaxCategories:            mps.MaxCategories,
+		CategoryAllowlist:        mps.CategoryAllowlist,
 		CategoriesTTLDays:        mps.CategoriesTTLDays,
 		SubjectCategoriesTTLDays: mps.SubjectCategoriesTTLDays,
 		OnProgress: func() func(string) {
@@ -230,4 +237,16 @@ func loadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// repeatableFlag — повторяемый строковый флаг: каждое вхождение добавляет
+// значение (--allow-category a --allow-category b → [a, b]). flag.FlagSet
+// повторные -x не аккумулирует сам — только через flag.Var.
+type repeatableFlag []string
+
+func (f *repeatableFlag) String() string { return strings.Join(*f, ", ") }
+
+func (f *repeatableFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
 }

@@ -37,15 +37,39 @@
 
 Наборы и `phases.default` настраиваются в yaml (`mpstats.phases.sets.<имя>.skip`);
 опечатка в имени набора или фазы — ошибка запуска ДО первого запроса.
+Разлучить пару окна доли одним skip'ом нельзя: ровно одна из фаз
+`category_daily`/`category_sellers` в skip-листе — ошибка запуска
+«скипайте обе или ни одну» (F1, P4.2).
 Приоритет: CLI `--phases` > `phases.default` > legacy-флаги (депрекированы,
 только чтение старых конфигов; см. таблицу миграции в phase-registry.md).
+
+## Allow-list фокуса C3 (P4.2)
+
+Фокус C3 = топ `max_categories` по весу Σrevenue моста **∪ allow-list** —
+фиксированные пути, которые надо качать даже вне топа:
+
+```yaml
+mpstats:
+  category_allowlist:
+    - "Аксессуары/Перчатки и варежки"
+```
+
+CLI: `--allow-category <path>` — повторяемый, значения ДОБАВЛЯЮТСЯ к yaml-набору.
+Allow-пути вне топа добавляются в конец фокуса с Weight=0 и качаются обеими
+ручками C3 в том же окне (+2 запроса/день на путь); путь, уже в топе, не
+дублируется. Опечатка пути — не ошибка: 2 запроса + warn (витрины не
+отбрасываем), прогон продолжается.
 
 ## Журнал прогонов `mpstats_runs`
 
 Один прогон = одна строка: phase_set, окно d1/d2, статус
 (`ok|errors|failed|interrupted`), счётчики строк по фазам, `phases_disabled`
-(скип набором) и `phases_ttl_skipped` (скип гейтами свежести). Пишется всегда,
-включая падения. Гранты read-only: `mcp_ro`, `arm_ai_ro`.
+(скип набором), `phases_ttl_skipped` (скип гейтами свежести) и
+`phase_snapshots` JSONB (P4.2: фактический срез каждой фазы на момент записи,
+`{фаза: 'YYYY-MM-DD'}`; NULL — строка до P4.2, срезы не собраны или таблицы
+фаз пусты; MAX — верхняя граница свежести, не гарантия полноты окна —
+детали в phase-registry.md §8). Пишется всегда, включая падения; ретенция
+не ограничена (≈1 строка/день). Гранты read-only: `mcp_ro`, `arm_ai_ro`.
 
 ## Доля продавца (конвенция, доказано пробами 05.12)
 
@@ -66,11 +90,14 @@ bash run-mpstats-wb-subject-v2.sh --phases catchup   # догон C-блока
 
 # напрямую:
 go run ./cmd/data-downloaders/download-mpstats-wb-subject-v2 \
-  --config cmd/.configs/download-all/download-mpstats-wb-subject-v2-PG.yaml [--phases <имя>] [--mock] [--dry-run]
+  --config cmd/.configs/download-all/download-mpstats-wb-subject-v2-PG.yaml \
+  [--phases <имя>] [--allow-category <путь>]... [--mock] [--dry-run]
 ```
 
 Флаги: `--config`, `--phases`, `--date` (дата снапшота d2, YYYY-MM-DD;
 default вчера), `--limit-subjects N` (смоук), `--refresh-subjects`,
-`--max-categories`, `--categories-ttl-days`, `--subject-categories-ttl-days`,
+`--max-categories`, `--allow-category <path>` (повторяемый; доп. категория
+фокуса C3 поверх топа, добавляется к yaml `category_allowlist`),
+`--categories-ttl-days`, `--subject-categories-ttl-days`,
 `--pg-database`, `--mock`, `--dry-run`. Секрет: `MPSTATS_TOKEN` из `.env`
 (никогда не в argv). Пейсер 30 req/min, ретраи 429 по канону загрузчиков.

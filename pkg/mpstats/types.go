@@ -605,6 +605,11 @@ type CategoryAliasRow struct {
 type CategoryFocus struct {
 	Path   string
 	Weight float64
+
+	// FromAllowlist — категория добавлена allow-list'ом (P4.2), а не вошла в
+	// топ по весу моста: Weight=0, качается теми же ручками C3. Только для
+	// логов/прогресса, не пишется в БД.
+	FromAllowlist bool
 }
 
 // SubjectMatch — результат матчинга нашего subject_name ↔ предмет MPStats.
@@ -759,6 +764,13 @@ type Writer interface {
 	// строка, в конце прогона в любом исходе; P4.1). Ошибка записи НЕ роняет
 	// прогон — Downloader только логирует.
 	SaveRun(ctx context.Context, r RunLog) error
+
+	// LoadPhaseSnapshots возвращает фактические срезы фаз на момент вызова
+	// (P4.2): {фаза: 'YYYY-MM-DD'} по MAX(snapshot_date/period_date) таблиц
+	// фазы; ключ subjects — справочник (фаза A, по updated_at). Пустая таблица
+	// → ключа в карте нет. Идёт в mpstats_runs.phase_snapshots; ошибка сбора
+	// не роняет журнал (Downloader предупреждает и пишет без срезов).
+	LoadPhaseSnapshots(ctx context.Context) (map[string]string, error)
 }
 
 // DownloadOptions настраивает прогон Downloader.
@@ -791,6 +803,15 @@ type DownloadOptions struct {
 
 	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей (default 200).
 	MaxCategories int
+
+	// CategoryAllowlist — дополнительные категории фокуса C3 поверх топа
+	// MaxCategories (P4.2): пути, которые надо качать обеими ручками C3 даже
+	// вне топа по весу моста (Weight=0, FromAllowlist=true). Источник — yaml
+	// mpstats.category_allowlist + повторяемый CLI-флаг --allow-category
+	// (CLI ДОБАВЛЯЕТ к yaml). Дефолта нет: пусто = только топ. Опечатка пути
+	// НЕ ошибка: качаются 2 запроса + warn (витрины не отбрасываем,
+	// logFocusOutsideDict).
+	CategoryAllowlist []string
 
 	// CategoriesTTLDays — перекачка справочника категорий (default 7).
 	CategoriesTTLDays int
@@ -874,4 +895,10 @@ type RunLog struct {
 
 	PhasesDisabled   []string
 	PhasesTTLSkipped []string
+
+	// PhaseSnapshots — фактические срезы фаз на момент записи строки журнала
+	// (P4.2): {фаза: 'YYYY-MM-DD'}, ключ subjects = справочник (фаза A).
+	// nil/пустая → NULL в колонке phase_snapshots. Собирается ДО SaveRun,
+	// чтобы попасть в ту же строку.
+	PhaseSnapshots map[string]string
 }

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -1011,7 +1012,9 @@ func (r *PgMpStatsRepo) SaveCategoryAliases(ctx context.Context, rows []mpstats.
 // SaveRun пишет строку журнала прогонов mpstats_runs (P4.1): один прогон =
 // одна строка, чанков не нужно. TEXT[] — pgx v5 кодирует []string нативно;
 // nil-списки нормализуются в пустой массив (не NULL), чтобы фильтры вида
-// `'x' = ANY(phases_disabled)` не спотыкались о NULL.
+// `'x' = ANY(phases_disabled)` не спотыкались о NULL. phase_snapshots (P4.2)
+// — наоборот, JSONB: nil/пустая карта → NULL (не '{}') — «срезы не собраны»
+// отличимо от «таблицы фаз пусты».
 func (r *PgMpStatsRepo) SaveRun(ctx context.Context, run mpstats.RunLog) error {
 	disabled := run.PhasesDisabled
 	if disabled == nil {
@@ -1021,20 +1024,75 @@ func (r *PgMpStatsRepo) SaveRun(ctx context.Context, run mpstats.RunLog) error {
 	if ttlSkipped == nil {
 		ttlSkipped = []string{}
 	}
+	// JSONB-срез фаз: json.Marshal сортирует ключи map — детерминизм.
+	// nil-байты → NULL (пустая карта тоже NULL: без срезов и без данных
+	// неразличимы для потребителя, оба означают «нет карты фаз»).
+	var snapshots []byte
+	if len(run.PhaseSnapshots) > 0 {
+		var err error
+		if snapshots, err = json.Marshal(run.PhaseSnapshots); err != nil {
+			return fmt.Errorf("marshal phase_snapshots: %w", err)
+		}
+	}
 	_, err := r.pool.Exec(ctx, `
 INSERT INTO mpstats_runs (
     started_at, finished_at, phase_set, d1, d2, status,
     subjects, daily_rows, item_rows, seller_rows, keyword_rows,
     categories, subjects_link, cat_daily, cat_sellers, aliases,
-    errors, duration_sec, phases_disabled, phases_ttl_skipped
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+    errors, duration_sec, phases_disabled, phases_ttl_skipped, phase_snapshots
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
 		run.StartedAt, run.FinishedAt, run.PhaseSet, run.D1, run.D2, run.Status,
 		run.Subjects, run.DailyRows, run.ItemRows, run.SellerRows, run.KeywordRows,
 		run.Categories, run.SubjectsLink, run.CatDaily, run.CatSellers, run.Aliases,
 		run.Errors, run.DurationSec,
-		disabled, ttlSkipped)
+		disabled, ttlSkipped, snapshots)
 	if err != nil {
 		return fmt.Errorf("insert mpstats_runs: %w", err)
 	}
 	return nil
+}
+
+// LoadPhaseSnapshots возвращает фактические срезы фаз (P4.2): один SELECT из
+// 9 подзапросов MAX по колонке среза таблицы фазы. Ключи — имена фаз реестра
+// P4.1 + subjects (фаза A, справочник). Фактические колонки: у *_daily-таблиц
+// это period_date (поток по дням), у снапшотных таблиц — snapshot_date;
+// mpstats_subjects даты среза НЕ имеет — берём дату MAX(updated_at) по МСК
+// (конвейер работает в Europe/Moscow). MAX по пустой таблице = NULL → ключ
+// из карты опускается (сканируем в *string).
+func (r *PgMpStatsRepo) LoadPhaseSnapshots(ctx context.Context) (map[string]string, error) {
+	var subjects, subjectsByDate, items, sellers, keywords,
+		categoriesList, subjectCategories, categoryDaily, categorySellers *string
+	err := r.pool.QueryRow(ctx, `
+SELECT
+    (SELECT (MAX(updated_at) AT TIME ZONE 'Europe/Moscow')::date::text FROM mpstats_subjects)          AS subjects,
+    (SELECT MAX(period_date)::text   FROM mpstats_subject_daily)      AS subjects_by_date,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_subject_items)     AS items,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_subject_sellers)   AS sellers,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_subject_keywords)  AS keywords,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_categories)        AS categories_list,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_subject_categories) AS subject_categories,
+    (SELECT MAX(period_date)::text    FROM mpstats_category_daily)    AS category_daily,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_category_sellers)  AS category_sellers`,
+	).Scan(&subjects, &subjectsByDate, &items, &sellers, &keywords,
+		&categoriesList, &subjectCategories, &categoryDaily, &categorySellers)
+	if err != nil {
+		return nil, fmt.Errorf("load phase snapshots: %w", err)
+	}
+	out := make(map[string]string, 9)
+	for k, v := range map[string]*string{
+		"subjects":           subjects,
+		"subjects_by_date":   subjectsByDate,
+		"items":              items,
+		"sellers":            sellers,
+		"keywords":           keywords,
+		"categories_list":    categoriesList,
+		"subject_categories": subjectCategories,
+		"category_daily":     categoryDaily,
+		"category_sellers":   categorySellers,
+	} {
+		if v != nil && *v != "" {
+			out[k] = *v
+		}
+	}
+	return out, nil
 }

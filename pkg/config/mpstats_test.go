@@ -76,6 +76,42 @@ mpstats:
 	}
 }
 
+func TestMpStatsCategoryAllowlistYAML(t *testing.T) {
+	// category_allowlist (P4.2): доп. категории фокуса C3 поверх топа
+	// max_categories. Дефолта нет — GetDefaults список не трогает.
+	path := writeMpStatsCfg(t, `
+mpstats:
+  max_categories: 200
+  category_allowlist:
+    - "Аксессуары/Перчатки и варежки"
+    - "Аксессуары/Перчатки и варежки/Перчатки"
+`)
+	var cfg struct {
+		MpStats MpStatsConfig `yaml:"mpstats"`
+	}
+	if err := LoadYAML(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.MpStats.CategoryAllowlist; len(got) != 2 ||
+		got[0] != "Аксессуары/Перчатки и варежки" || got[1] != "Аксессуары/Перчатки и варежки/Перчатки" {
+		t.Errorf("category_allowlist = %v", got)
+	}
+	// Блока нет → nil; GetDefaults не подставляет дефолт (пусто = только топ).
+	path = writeMpStatsCfg(t, "mpstats:\n  window_days: 28\n")
+	var cfg2 struct {
+		MpStats MpStatsConfig `yaml:"mpstats"`
+	}
+	if err := LoadYAML(path, &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.MpStats.CategoryAllowlist != nil {
+		t.Errorf("без блока category_allowlist должен быть nil: %v", cfg2.MpStats.CategoryAllowlist)
+	}
+	if def := cfg2.MpStats.GetDefaults(); def.CategoryAllowlist != nil {
+		t.Errorf("GetDefaults не должен задавать category_allowlist: %v", def.CategoryAllowlist)
+	}
+}
+
 func TestMpStatsLegacyFlagsBeforeDefaults(t *testing.T) {
 	// Legacy-поля читаются из yaml указателями: «явно false» обязан быть
 	// отличим от «не задано» ДО GetDefaults (и сохраниться ПОСЛЕ).

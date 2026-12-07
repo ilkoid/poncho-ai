@@ -65,6 +65,8 @@ func mpsTestCleanup(t *testing.T, pool *Pool) {
 		{`DELETE FROM mpstats_category_daily WHERE category_path LIKE 'TEST-MPS-CAT-%'`, nil},
 		{`DELETE FROM mpstats_category_sellers WHERE category_path LIKE 'TEST-MPS-CAT-%'`, nil},
 		{`DELETE FROM mpstats_category_aliases WHERE promo_path LIKE 'TEST-MPS-CAT-A%'`, nil},
+		// Журнал прогонов (P4.2-тест): строки с тестовым маркером набора.
+		{`DELETE FROM mpstats_runs WHERE phase_set = 'TEST-MPS-P42'`, nil},
 	} {
 		if _, err := pool.DB().Exec(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Errorf("cleanup [%s]: %v", stmt.sql, err)
@@ -892,5 +894,92 @@ func TestPgMpStatsRepo_CategoryDailySellersAliasesRoundTrip(t *testing.T) {
 	}
 	if clean2 != catPath {
 		t.Errorf("clean_path = %q, want %q", clean2, catPath)
+	}
+}
+
+// TestPgMpStatsRepo_PhaseSnapshotsAndRunColumn (P4.2): LoadPhaseSnapshots
+// собирает фактические срезы фаз (MAX по колонке среза таблиц), SaveRun
+// пишет их в JSONB-колонку phase_snapshots; nil-карта → NULL.
+func TestPgMpStatsRepo_PhaseSnapshotsAndRunColumn(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	// Живая тест-БД может содержать строки прошлых смоуков вне маркера
+	// TEST-MPS — «таблицы фаз пусты» тут не гарантировать. Проверяем
+	// инварианты карты, не зависящие от содержимого: ключи — из реестра
+	// фаз P4.1 + subjects, все значения — даты YYYY-MM-DD (не пустые).
+	snaps, err := repo.LoadPhaseSnapshots(ctx)
+	if err != nil {
+		t.Fatalf("LoadPhaseSnapshots: %v", err)
+	}
+	validKeys := map[string]bool{
+		"subjects": true, "subjects_by_date": true, "items": true, "sellers": true,
+		"keywords": true, "categories_list": true, "subject_categories": true,
+		"category_daily": true, "category_sellers": true,
+	}
+	for k, v := range snaps {
+		if !validKeys[k] {
+			t.Errorf("неизвестный ключ среза %q: %v", k, snaps)
+		}
+		if _, err := time.Parse("2006-01-02", v); err != nil {
+			t.Errorf("значение среза %q не похоже на дату YYYY-MM-DD: %q", k, v)
+		}
+	}
+
+	// Строка daily с датой в будущем (смоуки будущее не пишут) → срез
+	// subjects_by_date становится этой датой: MAX по всей таблице видит её
+	// поверх любых строк прошлых смоуков. Raw обязателен — JSONB-колонка.
+	dailyAt := time.Now().In(time.FixedZone("MSK", 3*3600)).AddDate(0, 0, 2).Format("2006-01-02")
+	raw, _ := json.Marshal(map[string]any{"period": dailyAt})
+	if _, err := repo.SaveSubjectDaily(ctx, []mpstats.DailyRow{
+		{SubjectID: mpsTestSubjectID, PeriodDate: dailyAt, Raw: raw},
+	}); err != nil {
+		t.Fatalf("SaveSubjectDaily: %v", err)
+	}
+	snaps, err = repo.LoadPhaseSnapshots(ctx)
+	if err != nil {
+		t.Fatalf("LoadPhaseSnapshots: %v", err)
+	}
+	if got := snaps["subjects_by_date"]; got != dailyAt {
+		t.Errorf("subjects_by_date = %q, want %q (карта: %v)", got, dailyAt, snaps)
+	}
+
+	// SaveRun с картой срезов → JSONB-колонка; nil → NULL.
+	run := mpstats.RunLog{
+		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(),
+		PhaseSet: "TEST-MPS-P42", D1: "2026-11-09", D2: dailyAt, Status: "ok",
+		PhaseSnapshots: map[string]string{"subjects_by_date": dailyAt, "sellers": dailyAt},
+	}
+	if err := repo.SaveRun(ctx, run); err != nil {
+		t.Fatalf("SaveRun со срезами: %v", err)
+	}
+	run.PhaseSnapshots = nil
+	if err := repo.SaveRun(ctx, run); err != nil {
+		t.Fatalf("SaveRun без срезов: %v", err)
+	}
+	var withSnaps, withoutSnaps int
+	var snapsJSON map[string]string
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE phase_snapshots IS NOT NULL),
+		       count(*) FILTER (WHERE phase_snapshots IS NULL)
+		FROM mpstats_runs WHERE phase_set = 'TEST-MPS-P42'`).Scan(&withSnaps, &withoutSnaps); err != nil {
+		t.Fatal(err)
+	}
+	if withSnaps != 1 || withoutSnaps != 1 {
+		t.Errorf("phase_snapshots: not-null=%d null=%d, want 1/1", withSnaps, withoutSnaps)
+	}
+	var snapsRaw []byte
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT phase_snapshots::text
+		FROM mpstats_runs WHERE phase_set = 'TEST-MPS-P42' AND phase_snapshots IS NOT NULL`).
+		Scan(&snapsRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(snapsRaw, &snapsJSON); err != nil {
+		t.Fatalf("phase_snapshots не JSON-объект: %v (%s)", err, snapsRaw)
+	}
+	if len(snapsJSON) != 2 || snapsJSON["subjects_by_date"] != dailyAt || snapsJSON["sellers"] != dailyAt {
+		t.Errorf("phase_snapshots = %v, want {subjects_by_date,sellers}=%s", snapsJSON, dailyAt)
 	}
 }

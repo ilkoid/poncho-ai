@@ -601,13 +601,11 @@ func TestDownloaderPhasesCustomSetRollupOffKeepsBridge(t *testing.T) {
 
 func TestDownloaderPhasesSplitCategoryDailyOnly(t *testing.T) {
 	// Разлучение пары окна (F1, kb/49): только category_sellers без
-	// category_daily — технически возможно (рыхлый набор), sellers качается,
-	// daily нет. Журнал прогонов это видит (PhasesDisabled).
-	sets := map[string][]string{"dailyoff": {"category_daily"}}
-	ps, err := ResolvePhases("dailyoff", "", sets)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// category_daily. С P4.2 такой набор НЕ собирается через резолвер
+	// (fail-fast, см. phases_test) — здесь строим PhaseSet напрямую, чтобы
+	// держать покрытие гейтов downloader: independent-гейты C3 работают
+	// каждый сам по себе, sellers качается, daily нет.
+	ps := PhaseSet{Name: "dailyoff", disabled: map[Phase]bool{PhaseCategoryDaily: true}}
 	src := NewMockSource()
 	res, err := runMock(t, DownloadOptions{Phases: ps}, src)
 	if err != nil {
@@ -645,6 +643,70 @@ func TestDownloaderCategoryCapByWeight(t *testing.T) {
 	}
 	if res.CategoryDailyRows != 21 { // 3 категории × 7 дней
 		t.Errorf("daily=%d, want 21", res.CategoryDailyRows)
+	}
+}
+
+func TestDownloaderCategoryAllowlistAddsFocus(t *testing.T) {
+	// Allow-list фокуса C3 (P4.2): путь вне топа добавляется В КОНЕЦ фокуса
+	// (Weight=0, FromAllowlist), качается обеими ручками в том же окне.
+	// Дубликат внутри списка и пустой путь игнорируются.
+	src := NewMockSource()
+	opts := catOpts()
+	opts.CategoryAllowlist = []string{
+		"СИЗ/Перчатки защитные", // вне топа мока (9 путей моста)
+		"СИЗ/Перчатки защитные", // дубль внутри allow-list'а
+		"   ", // пустой — игнор
+	}
+	res, err := runMock(t, opts, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 9 топ-путей + 1 allow-путь = 10 циклов по 2 ручки.
+	if src.CategoryByDateCalls != 10 || src.CategorySellersCalls != 10 {
+		t.Fatalf("allow-list: bydate=%d sellers=%d, want 10/10", src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	if len(src.CategoryByDatePaths) != 10 || src.CategoryByDatePaths[9] != "СИЗ/Перчатки защитные" {
+		t.Fatalf("allow-путь должен быть последним в фокусе: %v", src.CategoryByDatePaths)
+	}
+	count := 0
+	for _, p := range src.CategoryByDatePaths {
+		if p == "СИЗ/Перчатки защитные" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("дубликаты внутри allow-list'а не дедупятся: %v", src.CategoryByDatePaths)
+	}
+	// Мок отдаёт 7 daily + 5 sellers на любой путь: 10×7 / 10×5.
+	if res.CategoryDailyRows != 70 || res.CategorySellerRows != 50 {
+		t.Errorf("счётчики C3: daily=%d sellers=%d, want 70/50", res.CategoryDailyRows, res.CategorySellerRows)
+	}
+}
+
+func TestDownloaderCategoryAllowlistNoDupForTopPath(t *testing.T) {
+	// Allow-путь, уже попавший в топ по весу моста, НЕ дублируется:
+	// фокус остаётся 9 путей, вхождение ровно одно.
+	src := NewMockSource()
+	opts := catOpts()
+	opts.CategoryAllowlist = []string{"Женщинам/Джинсы"} // топ-1 веса в моке
+	res, err := runMock(t, opts, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.CategoryByDateCalls != 9 || src.CategorySellersCalls != 9 {
+		t.Fatalf("дубль топ-пути не должен расширять цикл: bydate=%d sellers=%d", src.CategoryByDateCalls, src.CategorySellersCalls)
+	}
+	count := 0
+	for _, p := range src.CategoryByDatePaths {
+		if p == "Женщинам/Джинсы" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("топ-путь в allow-list'е не дедупится: %v", src.CategoryByDatePaths)
+	}
+	if res.CategoryDailyRows != 63 || res.CategorySellerRows != 45 {
+		t.Errorf("счётчики C3 без расширения: daily=%d sellers=%d, want 63/45", res.CategoryDailyRows, res.CategorySellerRows)
 	}
 }
 
@@ -945,11 +1007,19 @@ func (w *subCatCapture) SaveSubjectCategories(_ context.Context, rows []SubjectC
 type runCapture struct {
 	*DiscardWriter
 	runs []RunLog
+	// phaseSnaps/phaseSnapsErr (P4.2) — что отвечает LoadPhaseSnapshots
+	// (nil,nil = как DiscardWriter: срезы не собраны).
+	phaseSnaps    map[string]string
+	phaseSnapsErr error
 }
 
 func (w *runCapture) SaveRun(_ context.Context, r RunLog) error {
 	w.runs = append(w.runs, r)
 	return nil
+}
+
+func (w *runCapture) LoadPhaseSnapshots(_ context.Context) (map[string]string, error) {
+	return w.phaseSnaps, w.phaseSnapsErr
 }
 
 // runWithCapture прогоняет Downloader с перехватом SaveRun.
@@ -1072,5 +1142,52 @@ func TestDownloaderRunLogPhaseSetNamed(t *testing.T) {
 	}
 	if len(r.PhasesDisabled) != 4 || r.PhasesDisabled[3] != "keywords" {
 		t.Errorf("phases_disabled = %v", r.PhasesDisabled)
+	}
+}
+
+func TestDownloaderRunLogPhaseSnapshots(t *testing.T) {
+	// Срезы фаз (P4.2): LoadPhaseSnapshots собирается ДО SaveRun и попадает
+	// в ту же строку журнала.
+	w := &runCapture{DiscardWriter: NewDiscardWriter()}
+	w.phaseSnaps = map[string]string{
+		"subjects":       "2026-12-06",
+		"category_daily": "2026-12-06",
+	}
+	dl, err := NewDownloader(NewMockSource(), w, catOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dl.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.runs) != 1 {
+		t.Fatalf("записей журнала = %d, want 1", len(w.runs))
+	}
+	got := w.runs[0].PhaseSnapshots
+	if len(got) != 2 || got["subjects"] != "2026-12-06" || got["category_daily"] != "2026-12-06" {
+		t.Errorf("phase_snapshots = %v, want subjects/category_daily=2026-12-06", got)
+	}
+}
+
+func TestDownloaderRunLogPhaseSnapshotsErrorNotFatal(t *testing.T) {
+	// Ошибка сбора срезов — НЕ фатальна: журнал пишется без срезов
+	// (PhaseSnapshots nil → NULL в колонке).
+	w := &runCapture{DiscardWriter: NewDiscardWriter()}
+	w.phaseSnapsErr = errors.New("boom")
+	dl, err := NewDownloader(NewMockSource(), w, catOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dl.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.runs) != 1 {
+		t.Fatalf("журнал обязан писаться и без срезов: %d записей", len(w.runs))
+	}
+	if w.runs[0].PhaseSnapshots != nil {
+		t.Errorf("при ошибке сбора срезы не подставляются: %v", w.runs[0].PhaseSnapshots)
+	}
+	if w.runs[0].Status != "ok" {
+		t.Errorf("ошибка срезов не портит статус прогона: %q", w.runs[0].Status)
 	}
 }

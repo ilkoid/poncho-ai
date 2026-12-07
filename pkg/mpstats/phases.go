@@ -91,8 +91,9 @@ func (ps PhaseSet) Label() string {
 // имя — полный прогон (full, зашит). Наборы ищутся сначала в yaml
 // (mpstats.phases.sets), затем среди зашитых canonical (catchup/positions/
 // nofocus/nocategories — для конфигов без блока phases). Опечатка в имени
-// набора или фазы в skip-листе — ошибка со списком допустимых значений
-// (fail-fast до любых HTTP-запросов).
+// набора или фазы в skip-листе — ошибка со списком допустимых значений;
+// разлука пары окна доли {category_daily, category_sellers} ровно одним
+// skip'ом — тоже ошибка (F1, P4.2). Всё — fail-fast до любых HTTP-запросов.
 func ResolvePhases(cliName, yamlDefault string, sets map[string][]string) (PhaseSet, error) {
 	// full зашит: переопределение в yaml — конфликт с гарантированной
 	// семантикой «полный прогон», отвергаем сразу.
@@ -136,6 +137,16 @@ func ResolvePhases(cliName, yamlDefault string, sets map[string][]string) (Phase
 			return PhaseSet{}, fmt.Errorf("неизвестная фаза %q в наборе %q; допустимы: %s", s, name, strings.Join(names, ", "))
 		}
 		disabled[p] = true
+	}
+	// F1 (kb/49, P4.2): числитель и знаменатель доли категории приходят
+	// парой category_daily + category_sellers одного окна d1-d2; набор,
+	// разлучающий пару, молча оставляет долю неконсистентной (знаменатель
+	// неполный → доля завышена без ошибки). Разлучение запрещено на уровне
+	// резолвера: скипайте обе или ни одну (раньше был warn в прогонах —
+	// золотой кейс 7 phase-registry.md §9).
+	if disabled[PhaseCategoryDaily] != disabled[PhaseCategorySellers] {
+		return PhaseSet{}, fmt.Errorf(
+			"набор %q разлучает пару окна доли (F1): category_daily и category_sellers скипайте обе или ни одну", name)
 	}
 	return PhaseSet{Name: name, disabled: disabled}, nil
 }
