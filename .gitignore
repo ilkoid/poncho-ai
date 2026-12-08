@@ -75,6 +75,8 @@ Thumbs.db
 !docs/ozon_api_swagger/ozon_api.json
 # Test fixtures: live WB API responses (no secrets) for pkg/wb tests
 !pkg/wb/testdata/*.json
+# Test fixtures: live MPStats API responses (no secrets), план P5 kb/54 (R2 schema drift)
+!pkg/mpstats/testdata/*.json
 
 # Temporary files
 tmp/

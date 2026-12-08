@@ -46,6 +46,25 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 	if opts.SubjectCategoriesTTLDays <= 0 {
 		opts.SubjectCategoriesTTLDays = 7
 	}
+	// Блок D (P5): дефолты из плана §5.
+	if opts.KeywordSeedTopPerSubject <= 0 {
+		opts.KeywordSeedTopPerSubject = 3
+	}
+	if opts.KeywordsMaxWords <= 0 {
+		opts.KeywordsMaxWords = 600
+	}
+	if opts.KeywordFrequencyTTLDays <= 0 {
+		opts.KeywordFrequencyTTLDays = 7
+	}
+	if opts.ItemKeywordsTopSKUs <= 0 {
+		opts.ItemKeywordsTopSKUs = 200
+	}
+	if opts.ItemKeywordsMaxPages <= 0 {
+		opts.ItemKeywordsMaxPages = 2
+	}
+	if opts.ItemKeywordsTTLDays <= 0 {
+		opts.ItemKeywordsTTLDays = 7
+	}
 
 	// Дата снапшота: пусто или сегодня → вчера («сегодня» у MPStats не готово).
 	today := time.Now().In(timeMoscow()).Format("2006-01-02")
@@ -76,7 +95,11 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 //	          по сматченным предметам (TTL, полный список, история срезов);
 //	          C3 фокус-цикл /category/by_date + /category/sellers по
 //	          ≤max_categories категориям с весом Σrevenue связей (фокус — из
-//	          последнего среза моста в БД).
+//	          последнего среза моста в БД);
+//		фаза D — семантика поиска (P5, kb/54): D1 /keywords/frequency по seed'у
+//	          watchlist ∪ топ-K слов предметов (TTL per word); D2 /items/{nmId}/
+//	          keywords по фокус-SKU топ-Σfor_pay (operational_sales) ∪ allow-list
+//	          (TTL per SKU, страницы ≤max_pages по 500).
 //
 // Фазы B/C управляются реестром Phases (P4.1): гейт каждой фазы стоит ДО
 // первого HTTP-запроса фазы (экономия квоты — суть механизма). Фаза A —
@@ -271,6 +294,20 @@ func (d *Downloader) run(ctx context.Context) (*DownloadResult, error) {
 	if fatalErr == nil {
 		if cErr := d.runCategoryPhase(ctx, d1, d2, todo, res); cErr != nil {
 			fatalErr = cErr
+		}
+	}
+
+	// Фазы D (P5, kb/54): семантика поиска — частотность слов (D1) и
+	// запросы/позиции фокус-SKU (D2). Только если прогон не упал квотой/сетью
+	// выше — новые фазы не тащатся в падающий прогон (план §1).
+	if fatalErr == nil {
+		if dErr := d.runKeywordFrequencyPhase(ctx, res); dErr != nil {
+			fatalErr = dErr
+		}
+	}
+	if fatalErr == nil {
+		if dErr := d.runItemKeywordsPhase(ctx, d1, d2, res); dErr != nil {
+			fatalErr = dErr
 		}
 	}
 
@@ -475,6 +512,366 @@ func (d *Downloader) runCategoryPhase(ctx context.Context, d1, d2 string, todo [
 	return nil
 }
 
+// ============================================================================
+// Фазы D (P5, kb/54): семантика поиска.
+// ============================================================================
+
+// runKeywordFrequencyPhase — фаза D1 keyword_frequency (план §2): ряд
+// частотности слов. Seed = watchlist ∪ топ-K слов предметов из свежайшего
+// снапшота P3 (round-robin кап — ниши не выкидываются); TTL per word ДО
+// запросов; 1 запрос на слово. Ошибки отдельных слов не роняют прогон
+// (Errors++), квота фатальна.
+func (d *Downloader) runKeywordFrequencyPhase(ctx context.Context, res *DownloadResult) error {
+	if d.opts.Phases.Skip(PhaseKeywordFrequency) {
+		d.progress("🔤 D1 пропущена (фаза keyword_frequency отключена набором)")
+		// Watchlist без фазы не применяется — молча съесть нельзя (паттерн
+		// N2 аудита kb/51 у allow-list C3, план §4 кейс 11).
+		if len(d.opts.KeywordsWatchlist) > 0 {
+			d.progress("⚠️ keywords_watchlist/--allow-keyword не применяется: D1 скипнута набором (%d слов проигнорировано)",
+				len(d.opts.KeywordsWatchlist))
+		}
+		return nil
+	}
+
+	seed, err := d.writer.LoadFrequencySeed(ctx, d.opts.KeywordSeedTopPerSubject)
+	if err != nil {
+		return fmt.Errorf("frequency seed: %w", err)
+	}
+	words := buildWordSeed(d.opts.KeywordsWatchlist, seed, d.opts.KeywordsMaxWords)
+	if len(words) == 0 {
+		d.progress("🔤 D1: seed пуст (нет снапшотов P3 и watchlist не задан) — фаза пропущена")
+		return nil
+	}
+
+	// TTL per word: слово качается, если нет строки или MAX(fetched_at) < cutoff.
+	cutoff := time.Now().Add(-time.Duration(d.opts.KeywordFrequencyTTLDays) * 24 * time.Hour)
+	stale, err := d.writer.KeywordFrequencyStaleSince(ctx, words, cutoff)
+	if err != nil {
+		return fmt.Errorf("keyword frequency staleness: %w", err)
+	}
+	staleSet := make(map[string]bool, len(stale))
+	for _, w := range stale {
+		staleSet[w] = true
+	}
+	d.progress("🔤 D1: %d слов seed'а (топ-%d на предмет + watchlist), протухло по TTL %dд: %d",
+		len(words), d.opts.KeywordSeedTopPerSubject, d.opts.KeywordFrequencyTTLDays, len(stale))
+
+	done := 0 // числитель — обработанные протухшие слова (TTL-скипы не считаются)
+	for _, w := range words {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !staleSet[w] {
+			continue
+		}
+		done++
+		d.progress("🔤 D1: [%d/%d] %q", done, len(stale), w)
+		rows, err := d.source.KeywordFrequency(ctx, w)
+		if err != nil {
+			if fatal := d.handleSubjectErr(err); fatal != nil {
+				return fatal
+			}
+			res.Errors++
+			d.progress("   ❌ keywords/frequency: %v", err)
+			continue
+		}
+		if !d.opts.DryRun && len(rows) > 0 {
+			if _, err := d.writer.SaveKeywordFrequency(ctx, w, rows); err != nil {
+				res.Errors++
+				d.progress("   ❌ save keyword frequency: %v", err)
+				continue
+			}
+		}
+		res.KeywordWords++
+		res.KeywordFreqRows += len(rows)
+	}
+	if res.KeywordWords > 0 {
+		d.progress("🔤 D1: %d слов перекачано, %d точек ряда", res.KeywordWords, res.KeywordFreqRows)
+	}
+	return nil
+}
+
+// buildWordSeed собирает слова фазы D1 (план §2): watchlist (yaml ∪ CLI,
+// дедуп) первыми, затем автотопы предметов — round-robin по одному лучшему
+// слову предмета за проход (ранг 1 всех предметов, потом ранг 2…), чтобы кап
+// не выкинул целые ниши. Итог капится keywordsMaxWords ГЛОБАЛЬНО (watchlist
+// входит в кап; дедуп — общий). Чистая функция (тестируется напрямую).
+func buildWordSeed(watchlist []string, seed []FrequencySeed, keywordsMaxWords int) []string {
+	if keywordsMaxWords <= 0 {
+		keywordsMaxWords = 600
+	}
+	out := make([]string, 0, len(watchlist)+len(seed))
+	seen := make(map[string]bool, len(watchlist)+len(seed))
+	add := func(w string) bool {
+		if seen[w] {
+			return false
+		}
+		seen[w] = true
+		out = append(out, w)
+		return true
+	}
+
+	for _, w := range watchlist {
+		w = strings.TrimSpace(w)
+		if w == "" {
+			continue
+		}
+		if add(w) && len(out) >= keywordsMaxWords {
+			return out
+		}
+	}
+
+	// Автотопы по предметам: seed приходит отсортированным (subject_id, rn) —
+	// группируем в списки «слово по рангу» на предмет, затем ходим по рангам.
+	type subjWords struct {
+		subjectID int64
+		words     []string
+	}
+	bySubject := make([]subjWords, 0, 8)
+	idx := map[int64]int{}
+	for _, s := range seed {
+		w := strings.TrimSpace(s.Word)
+		if w == "" {
+			continue
+		}
+		i, ok := idx[s.SubjectID]
+		if !ok {
+			i = len(bySubject)
+			idx[s.SubjectID] = i
+			bySubject = append(bySubject, subjWords{subjectID: s.SubjectID})
+		}
+		bySubject[i].words = append(bySubject[i].words, w)
+	}
+	// Round-robin: ранг r = «r-е по count слово каждого предмета». Ранг с
+	// одними дублями НЕ завершает обход (дубли молча пропускаются) — цикл
+	// идёт до исчерпания рангов всех предметов или капа.
+	maxRanks := 0
+	for i := range bySubject {
+		if len(bySubject[i].words) > maxRanks {
+			maxRanks = len(bySubject[i].words)
+		}
+	}
+	for rank := 1; rank <= maxRanks; rank++ {
+		for i := range bySubject {
+			if rank > len(bySubject[i].words) {
+				continue
+			}
+			if add(bySubject[i].words[rank-1]) && len(out) >= keywordsMaxWords {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// runItemKeywordsPhase — фаза D2 item_keywords (план §3): запросы и позиции
+// фокус-SKU. Фокус = топ item_keywords_top_skus по Σ(for_pay) окна из
+// public.operational_sales (настоящее нетто, kb/54 N2) ∪ allow-list (в конец,
+// Weight=0); TTL per SKU ДО запросов; страницы по 500 ≤ max_pages (скоуп
+// «топ-1000 слов SKU»); SKU-поток dates сохраняется только с последней
+// страницы. Ошибки SKU не роняют прогон, квота фатальна.
+func (d *Downloader) runItemKeywordsPhase(ctx context.Context, d1, d2 string, res *DownloadResult) error {
+	if d.opts.Phases.Skip(PhaseItemKeywords) {
+		d.progress("🛒 D2 пропущена (фаза item_keywords отключена набором)")
+		if len(d.opts.ItemKeywordsSKUAllowlist) > 0 {
+			d.progress("⚠️ item_keywords_sku_allowlist/--allow-sku не применяется: D2 скипнута набором (%d SKU проигнорировано)",
+				len(d.opts.ItemKeywordsSKUAllowlist))
+		}
+		return nil
+	}
+
+	focus, err := d.writer.LoadFocusSKUs(ctx, d.opts.ItemKeywordsTopSKUs, d1, d2)
+	if err != nil {
+		return fmt.Errorf("focus skus: %w", err)
+	}
+	var allowlistAdded int
+	focus, allowlistAdded = appendSKUAllowlist(focus, d.opts.ItemKeywordsSKUAllowlist)
+	if allowlistAdded > 0 {
+		d.progress("🛒 D2: allow-list +%d SKU сверх топ-%d (Weight=0)", allowlistAdded, len(focus)-allowlistAdded)
+	}
+	if len(focus) == 0 {
+		d.progress("🛒 D2: фокус-набор пуст (operational_sales пуст и allow-list не задан) — фаза пропущена")
+		return nil
+	}
+
+	// TTL per SKU: SKU качается, если нет снапшота или MAX(snapshot_date) < cutoff.
+	ids := make([]int64, len(focus))
+	for i, f := range focus {
+		ids[i] = f.NmID
+	}
+	cutoff := time.Now().Add(-time.Duration(d.opts.ItemKeywordsTTLDays) * 24 * time.Hour)
+	stale, err := d.writer.ItemKeywordsStaleSince(ctx, ids, cutoff)
+	if err != nil {
+		return fmt.Errorf("item keywords staleness: %w", err)
+	}
+	staleSet := make(map[int64]bool, len(stale))
+	for _, id := range stale {
+		staleSet[id] = true
+	}
+	d.progress("🛒 D2: фокус %d SKU (топ-%d по Σfor_pay окна + allow-list), протухло по TTL %dд: %d",
+		len(focus), d.opts.ItemKeywordsTopSKUs, d.opts.ItemKeywordsTTLDays, len(stale))
+
+	n := 0
+	for _, f := range focus {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !staleSet[f.NmID] {
+			continue
+		}
+		n++
+		if f.FromAllowlist {
+			d.progress("🛒 D2: [%d] nm=%d (allow-list, Weight=0)", n, f.NmID)
+		} else {
+			d.progress("🛒 D2: [%d] nm=%d (вес Σfor_pay=%.0f)", n, f.NmID, f.Weight)
+		}
+
+		// Цикл страниц: до startRow ≥ total, но не более max_pages (кап окна
+		// AG-Grid 500; echo зажимает endRow к total). Слова/позиции страниц
+		// копятся и пишутся одним батчем (PagesFetched/WordsTotal — фиксация
+		// скоупа); dates SKU-потока — только с последней страницы (план §3:
+		// каждая страница несёт поток повторно, дедуп по (nm_id, date) — не
+		// сохраняем промежуточные вовсе).
+		var (
+			words     []ItemKeywordRow
+			lastDates []ItemVisibilityRow
+			total     int
+			pages     int
+		)
+		for startRow := 0; pages < d.opts.ItemKeywordsMaxPages; startRow += PageSizeMax {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			page, err := d.source.ItemKeywords(ctx, f.NmID, d1, d2, startRow, startRow+PageSizeMax)
+			if err != nil {
+				if fatal := d.handleSubjectErr(err); fatal != nil {
+					return fatal
+				}
+				res.Errors++
+				d.progress("   ❌ items/keywords: %v", err)
+				break
+			}
+			pages++
+			total = page.Total
+			words = append(words, page.Words...)
+			lastDates = page.Dates
+			if startRow+PageSizeMax >= page.Total || len(page.Words) == 0 {
+				break
+			}
+		}
+		if pages == 0 {
+			continue // первый же запрос упал — к следующему SKU
+		}
+		for i := range words {
+			words[i].WordsTotal = total
+			words[i].PagesFetched = pages
+		}
+		if !d.opts.DryRun {
+			if len(words) > 0 {
+				if _, err := d.writer.SaveItemKeywords(ctx, words); err != nil {
+					res.Errors++
+					d.progress("   ❌ save item keywords: %v", err)
+				} else {
+					res.ItemKeywordRows += len(words)
+				}
+			}
+			if len(lastDates) > 0 {
+				if _, err := d.writer.SaveItemVisibilityDaily(ctx, lastDates); err != nil {
+					res.Errors++
+					d.progress("   ❌ save item visibility: %v", err)
+				} else {
+					res.ItemVisibilityRows += len(lastDates)
+				}
+			}
+		} else {
+			res.ItemKeywordRows += len(words)
+			res.ItemVisibilityRows += len(lastDates)
+		}
+		var positions []ItemKeywordPositionRow
+		if len(words) > 0 {
+			positions = itemKeywordPositionRows(words)
+			if !d.opts.DryRun && len(positions) > 0 {
+				if _, err := d.writer.SaveItemKeywordPositions(ctx, positions); err != nil {
+					res.Errors++
+					d.progress("   ❌ save item keyword positions: %v", err)
+				} else {
+					res.ItemKeywordPosRows += len(positions)
+				}
+			} else if d.opts.DryRun {
+				res.ItemKeywordPosRows += len(positions)
+			}
+		}
+		res.ItemSkus++
+		d.progress("   🛒 nm=%d: %d слов (total=%d, стр=%d/%d), позиций %d, поток %d дней",
+			f.NmID, len(words), total, pages, d.opts.ItemKeywordsMaxPages,
+			len(positions), len(lastDates))
+	}
+	if res.ItemSkus > 0 {
+		d.progress("🛒 D2: %d SKU перекачано, слов %d, позиций %d, строк потока %d",
+			res.ItemSkus, res.ItemKeywordRows, res.ItemKeywordPosRows, res.ItemVisibilityRows)
+	}
+	return nil
+}
+
+// appendSKUAllowlist расширяет фокус D2 allow-list'ом (клон appendAllowlist
+// C3): SKU, отсутствующие в топе, добавляются В КОНЕЦ с Weight=0 и
+// FromAllowlist=true. Дедуп — внутри allow-list'а и против топа.
+func appendSKUAllowlist(focus []SkuFocus, allowlist []int64) ([]SkuFocus, int) {
+	if len(allowlist) == 0 {
+		return focus, 0
+	}
+	seen := make(map[int64]struct{}, len(focus)+len(allowlist))
+	for _, f := range focus {
+		seen[f.NmID] = struct{}{}
+	}
+	added := 0
+	for _, id := range allowlist {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		focus = append(focus, SkuFocus{NmID: id, FromAllowlist: true})
+		added++
+	}
+	return focus, added
+}
+
+// itemKeywordPositionRows разворачивает map Dates слов SKU в строки позиционной
+// таблицы (PK nm_id, snapshot_date, query, date). Детерминизм: сортировка по
+// (query, date). auto=0 (число) → ВСЕ ad_* NULL (N1); объект → поля объекта
+// (original_position внутри может быть null — numPtr).
+func itemKeywordPositionRows(words []ItemKeywordRow) []ItemKeywordPositionRow {
+	var out []ItemKeywordPositionRow
+	for _, w := range words {
+		for date, p := range w.Dates {
+			row := ItemKeywordPositionRow{
+				NmID: w.NmID, SnapshotDate: w.SnapshotDate, Query: w.Query, Date: date,
+				Position: p.Position, OrganicPosition: p.OrganicPosition,
+				WBCount: p.WBCount, WBClusterCount: p.WBClusterCount,
+				TotalFound: p.TotalFound, Traffic: p.Traffic,
+			}
+			if p.Auto.Present {
+				row.AdCPM = NumPtrOf(p.Auto.CPM.Float())
+				row.AdOriginalPosition = p.Auto.OriginalPosition
+				adType := p.Auto.AdType
+				row.AdType = &adType
+				row.AdPosition = NumPtrOf(p.Auto.AdPosition.Float())
+			}
+			out = append(out, row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Query != out[j].Query {
+			return out[i].Query < out[j].Query
+		}
+		return out[i].Date < out[j].Date
+	})
+	return out
+}
+
 // saveRun пишет строку журнала mpstats_runs в конце прогона (любой исход;
 // DryRun не пишет). Контекст отвязан от родителя (context.WithoutCancel):
 // статус interrupted обязан попадать в журнал даже при отмене прогона
@@ -541,26 +938,32 @@ func runLogFrom(start time.Time, res *DownloadResult, runErr error) RunLog {
 		status = "errors"
 	}
 	return RunLog{
-		StartedAt:        start,
-		FinishedAt:       time.Now(),
-		PhaseSet:         res.phases,
-		D1:               res.windowD1,
-		D2:               res.windowD2,
-		Status:           status,
-		Subjects:         res.SubjectsLoaded,
-		DailyRows:        res.DailyRows,
-		ItemRows:         res.ItemRows,
-		SellerRows:       res.SellerRows,
-		KeywordRows:      res.KeywordRows,
-		Categories:       res.CategoryRows,
-		SubjectsLink:     res.SubjectCategoryRows,
-		CatDaily:         res.CategoryDailyRows,
-		CatSellers:       res.CategorySellerRows,
-		Aliases:          res.CategoryAliasRows,
-		Errors:           res.Errors,
-		DurationSec:      int(res.Duration.Seconds()),
-		PhasesDisabled:   res.PhasesDisabled,
-		PhasesTTLSkipped: res.PhasesTTLSkipped,
+		StartedAt:          start,
+		FinishedAt:         time.Now(),
+		PhaseSet:           res.phases,
+		D1:                 res.windowD1,
+		D2:                 res.windowD2,
+		Status:             status,
+		Subjects:           res.SubjectsLoaded,
+		DailyRows:          res.DailyRows,
+		ItemRows:           res.ItemRows,
+		SellerRows:         res.SellerRows,
+		KeywordRows:        res.KeywordRows,
+		Categories:         res.CategoryRows,
+		SubjectsLink:       res.SubjectCategoryRows,
+		CatDaily:           res.CategoryDailyRows,
+		CatSellers:         res.CategorySellerRows,
+		Aliases:            res.CategoryAliasRows,
+		KeywordWords:       res.KeywordWords,
+		KeywordFreqRows:    res.KeywordFreqRows,
+		ItemSkus:           res.ItemSkus,
+		ItemKeywordRows:    res.ItemKeywordRows,
+		ItemKeywordPosRows: res.ItemKeywordPosRows,
+		ItemVisibilityRows: res.ItemVisibilityRows,
+		Errors:             res.Errors,
+		DurationSec:        int(res.Duration.Seconds()),
+		PhasesDisabled:     res.PhasesDisabled,
+		PhasesTTLSkipped:   res.PhasesTTLSkipped,
 	}
 }
 

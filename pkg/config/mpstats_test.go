@@ -140,3 +140,57 @@ mpstats:
 		t.Errorf("явный false затёрт дефолтом: %+v", def.CategoriesEnabled)
 	}
 }
+
+func TestMpStatsPhaseDBlockYAMLAndDefaults(t *testing.T) {
+	// Блок D (P5, план §5): ключи читаются из yaml; GetDefaults подставляет
+	// дефолты только числам — списки (watchlist/allowlist) дефолта не имеют
+	// (пусто = только автотопы/топ; наполнение — решение владельца).
+	path := writeMpStatsCfg(t, `
+mpstats:
+  keywords_watchlist:
+    - "перчатки"
+    - "школьный комбинезон"
+  keyword_seed_top_per_subject: 3
+  keywords_max_words: 600
+  keyword_frequency_ttl_days: 7
+  item_keywords_top_skus: 200
+  item_keywords_sku_allowlist:
+    - 162301001
+  item_keywords_max_pages: 2
+  item_keywords_ttl_days: 7
+`)
+	var cfg struct {
+		MpStats MpStatsConfig `yaml:"mpstats"`
+	}
+	if err := LoadYAML(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.MpStats.KeywordsWatchlist; len(got) != 2 || got[0] != "перчатки" {
+		t.Errorf("keywords_watchlist = %v", got)
+	}
+	if got := cfg.MpStats.ItemKeywordsSKUAllowlist; len(got) != 1 || got[0] != 162301001 {
+		t.Errorf("item_keywords_sku_allowlist = %v", got)
+	}
+
+	// Дефолты: незаданные нули → значения плана §5.
+	path = writeMpStatsCfg(t, "mpstats:\n  window_days: 28\n")
+	var cfg2 struct {
+		MpStats MpStatsConfig `yaml:"mpstats"`
+	}
+	if err := LoadYAML(path, &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	def := cfg2.MpStats.GetDefaults()
+	if def.KeywordSeedTopPerSubject != 3 || def.KeywordsMaxWords != 600 || def.KeywordFrequencyTTLDays != 7 {
+		t.Errorf("D1 дефолты: top=%d max=%d ttl=%d, want 3/600/7",
+			def.KeywordSeedTopPerSubject, def.KeywordsMaxWords, def.KeywordFrequencyTTLDays)
+	}
+	if def.ItemKeywordsTopSKUs != 200 || def.ItemKeywordsMaxPages != 2 || def.ItemKeywordsTTLDays != 7 {
+		t.Errorf("D2 дефолты: top=%d pages=%d ttl=%d, want 200/2/7",
+			def.ItemKeywordsTopSKUs, def.ItemKeywordsMaxPages, def.ItemKeywordsTTLDays)
+	}
+	if def.KeywordsWatchlist != nil || def.ItemKeywordsSKUAllowlist != nil {
+		t.Errorf("списки D не должны получать дефолт: %v / %v",
+			def.KeywordsWatchlist, def.ItemKeywordsSKUAllowlist)
+	}
+}

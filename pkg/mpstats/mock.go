@@ -34,6 +34,20 @@ type DiscardWriter struct {
 	categorySellers        int
 	categoryAliases        []CategoryAliasRow
 	itemsRaw               [][]byte // raw товаров — источник промо-путей
+
+	// Фазы D (P5): TTL-гейты управляются тестами — KeywordFreqFetched/ItemKw-
+	// Snapshots играют роль MAX(fetched_at)/MAX(snapshot_date) живой БД
+	// (отсутствие ключа = строки нет → слово/SKU stale); FocusSKUs — ответ
+	// LoadFocusSKUs (nil → дефолт мока).
+	KeywordFreqFetched map[string]time.Time
+	ItemKwSnapshots    map[int64]string
+	FocusSKUs          []int64
+
+	keywordFreqRows  int
+	keywordFreqWords []string
+	itemKeywordRows  int
+	itemPosRows      int
+	visibilityRows   int
 }
 
 // NewDiscardWriter создаёт no-op Writer.
@@ -97,6 +111,41 @@ func (w *DiscardWriter) CategoryAliasesSaved() []CategoryAliasRow {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]CategoryAliasRow(nil), w.categoryAliases...)
+}
+
+// KeywordFreqSaved — сколько точек ряда частотности «сохранено».
+func (w *DiscardWriter) KeywordFreqSaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.keywordFreqRows
+}
+
+// KeywordFreqWords — какие слова D1 «сохранены» (порядок прихода).
+func (w *DiscardWriter) KeywordFreqWords() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.keywordFreqWords...)
+}
+
+// ItemKeywordSaved — сколько строк слов SKU «сохранено».
+func (w *DiscardWriter) ItemKeywordSaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.itemKeywordRows
+}
+
+// ItemPositionsSaved — сколько sparse-позиций «сохранено».
+func (w *DiscardWriter) ItemPositionsSaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.itemPosRows
+}
+
+// ItemVisibilitySaved — сколько строк дневной видимости «сохранено».
+func (w *DiscardWriter) ItemVisibilitySaved() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.visibilityRows
 }
 
 func (w *DiscardWriter) SaveSubjects(_ context.Context, rows []SubjectRow) (int, error) {
@@ -284,6 +333,123 @@ func (w *DiscardWriter) LoadPhaseSnapshots(_ context.Context) (map[string]string
 	return nil, nil
 }
 
+// ============================================================================
+// Фазы D (P5): no-op запись + БД-подобные чтения (seed/фокус/TTL) из
+// накопленного состояния — локальные деривации работают как на живой БД.
+// ============================================================================
+
+func (w *DiscardWriter) SaveKeywordFrequency(_ context.Context, keyword string, rows []KeywordFrequencyRow) (int, error) {
+	w.mu.Lock()
+	w.keywordFreqRows += len(rows)
+	w.keywordFreqWords = append(w.keywordFreqWords, keyword)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+// KeywordFrequencyStaleSince — stale-подмножество по KeywordFreqFetched
+// (клона MAX(fetched_at); нет ключа/старше cutoff → stale).
+func (w *DiscardWriter) KeywordFrequencyStaleSince(_ context.Context, words []string, cutoff time.Time) ([]string, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var stale []string
+	for _, word := range words {
+		fetched, ok := w.KeywordFreqFetched[word]
+		if !ok || fetched.Before(cutoff) {
+			stale = append(stale, word)
+		}
+	}
+	return stale, nil
+}
+
+// LoadFrequencySeed — детерминированный сид мока: по 3 топ-слова на 2
+// предмета (клон среза P3, отсортировано subject_id, ранг).
+func (w *DiscardWriter) LoadFrequencySeed(_ context.Context, topPerSubject int) ([]FrequencySeed, error) {
+	if topPerSubject <= 0 {
+		topPerSubject = 3
+	}
+	words := []struct {
+		subjectID int64
+		ws        [3]string
+	}{
+		{201, [3]string{"mock seed 201-a", "mock seed 201-b", "mock seed 201-c"}},
+		{301, [3]string{"mock seed 301-a", "mock seed 301-b", "mock seed 301-c"}},
+	}
+	var out []FrequencySeed
+	for _, s := range words {
+		n := topPerSubject
+		if n > 3 {
+			n = 3
+		}
+		for i := 0; i < n; i++ {
+			out = append(out, FrequencySeed{SubjectID: s.subjectID, Word: s.ws[i], Count: float64(1000 - i)})
+		}
+	}
+	return out, nil
+}
+
+// LoadFocusSKUs — фокус D2 мока: FocusSKUs (nil → дефолт 2 наших SKU;
+// пустой НЕ-nil срез = пустой фокус — «operational_sales пуст»).
+func (w *DiscardWriter) LoadFocusSKUs(_ context.Context, limit int, d1, d2 string) ([]SkuFocus, error) {
+	w.mu.Lock()
+	focusSet := w.FocusSKUs
+	w.mu.Unlock()
+	var focus []int64
+	if focusSet == nil {
+		focus = []int64{162301001, 162301002}
+	} else {
+		focus = append([]int64{}, focusSet...)
+	}
+	if limit > 0 && len(focus) > limit {
+		focus = focus[:limit]
+	}
+	out := make([]SkuFocus, 0, len(focus))
+	for i, id := range focus {
+		out = append(out, SkuFocus{NmID: id, Weight: float64(1000000 - i*1000)})
+	}
+	return out, nil
+}
+
+// ItemKeywordsStaleSince — stale-подмножество по ItemKwSnapshots
+// (клона MAX(snapshot_date); нет ключа/старше cutoff → stale).
+func (w *DiscardWriter) ItemKeywordsStaleSince(_ context.Context, nmIDs []int64, cutoff time.Time) ([]int64, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var stale []int64
+	for _, id := range nmIDs {
+		snap, ok := w.ItemKwSnapshots[id]
+		if !ok {
+			stale = append(stale, id)
+			continue
+		}
+		t, err := time.Parse("2006-01-02", snap)
+		if err != nil || t.Before(cutoff) {
+			stale = append(stale, id)
+		}
+	}
+	return stale, nil
+}
+
+func (w *DiscardWriter) SaveItemKeywords(_ context.Context, rows []ItemKeywordRow) (int, error) {
+	w.mu.Lock()
+	w.itemKeywordRows += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+func (w *DiscardWriter) SaveItemKeywordPositions(_ context.Context, rows []ItemKeywordPositionRow) (int, error) {
+	w.mu.Lock()
+	w.itemPosRows += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
+func (w *DiscardWriter) SaveItemVisibilityDaily(_ context.Context, rows []ItemVisibilityRow) (int, error) {
+	w.mu.Lock()
+	w.visibilityRows += len(rows)
+	w.mu.Unlock()
+	return len(rows), nil
+}
+
 // MockSubjects — детерминированный справочник предметов: 3 матча к нашей
 // вселенной (Футболки — неоднозначно: мужское и женское), 1 unmatched.
 func MockSubjects() []SubjectRow {
@@ -332,6 +498,22 @@ type MockSource struct {
 	SubjectCategoriesCalls int
 	CategoryByDateCalls    int
 	CategorySellersCalls   int
+
+	// Фазы D (P5): счётчики вызовов + сбои/квоты по слову/SKU.
+	FailKeywordFrequencyAt string // слово, чей frequency падает ("")
+	QuotaAtFrequencyAt     string // слово, чей frequency вернёт квоту ("")
+	FailItemKeywordsAt     int64  // nm_id, чей keywords падает (0 = никогда)
+	QuotaAtItemKeywordsAt  int64  // nm_id, чей keywords вернёт квоту
+
+	KeywordFrequencyCalls int
+	ItemKeywordsCalls     int
+
+	// ItemKeywordsRows — сколько слов в выдаче мока (total; 0 → дефолт 7 —
+	// две страницы по 5 при PageSizeMax-тестах). FrequencyKeywordsSeen —
+	// слова, пришедшие в KeywordFrequency (порядок).
+	ItemKeywordsRows      int
+	FrequencyKeywordsSeen []string
+	ItemKeywordsSeen      []int64
 
 	// OpLog — последовательность операций (для тестов порядка фаз);
 	// CategoryByDatePaths — пути, пришедшие в CategoryByDate (фокус-набор).
@@ -690,4 +872,128 @@ func (m *MockSource) CategorySellers(_ context.Context, path, d1, d2 string) ([]
 		})
 	}
 	return rows, nil
+}
+
+// ============================================================================
+// Фазы D (P5). KeywordFrequency: 5 точек ряда (недельный шаг от d2 не
+// зависит — ручка без окна). ItemKeywords: честная AG-Grid-пагинация слов
+// (total слов / окна по 500 / echo-зажим endRow к total) + обе формы auto
+// (объект у чётных слов, число 0 у нечётных — N1) и nullable-поля (R4).
+// ============================================================================
+
+// KeywordFrequency отдаёт 5 точек ряда слова; слово №0 — с частотностью,
+// убывающей по дате (детерминизм для тестов).
+func (m *MockSource) KeywordFrequency(_ context.Context, keyword string) ([]KeywordFrequencyRow, error) {
+	m.logOp("keywords/frequency")
+	m.KeywordFrequencyCalls++
+	m.mu.Lock()
+	m.FrequencyKeywordsSeen = append(m.FrequencyKeywordsSeen, keyword)
+	m.mu.Unlock()
+	if keyword == m.FailKeywordFrequencyAt {
+		return nil, fmt.Errorf("mock: keywords/frequency failure for %q", keyword)
+	}
+	if keyword == m.QuotaAtFrequencyAt {
+		return nil, fmt.Errorf("wrap: %w", ErrQuotaExhausted)
+	}
+	rows := make([]KeywordFrequencyRow, 0, 5)
+	for i := 0; i < 5; i++ {
+		rows = append(rows, KeywordFrequencyRow{
+			Keyword:   keyword,
+			Date:      fmt.Sprintf("2026-11-%02d", 1+i*7),
+			Frequency: num(1000 - i*100),
+		})
+	}
+	return rows, nil
+}
+
+// ItemKeywords отдаёт ОДНУ страницу слов SKU: total из ItemKeywordsRows
+// (default 7), окно [startRow, endRow) c зажимом к total; dates SKU-потока —
+// 7 дней, повторяются на каждой странице (как живой API). Слово i: auto —
+// объект при i%2==0 (cpm=50, ad_type="b", ad_position=i+1,
+// original_position=null — nullable внутри объекта), ЧИСЛО 0 при i%2==1;
+// organic_position null у i%3==0 (nullable R4), иначе позиция; dates-точки —
+// 2 даты у каждого слова (sparse).
+func (m *MockSource) ItemKeywords(_ context.Context, nmID int64, d1, d2 string, startRow, endRow int) (ItemKeywordsPage, error) {
+	m.logOp("items/keywords")
+	m.ItemKeywordsCalls++
+	m.mu.Lock()
+	m.ItemKeywordsSeen = append(m.ItemKeywordsSeen, nmID)
+	m.mu.Unlock()
+	if nmID == m.FailItemKeywordsAt {
+		return ItemKeywordsPage{}, fmt.Errorf("mock: items/keywords failure for nm=%d", nmID)
+	}
+	if nmID == m.QuotaAtItemKeywordsAt {
+		return ItemKeywordsPage{}, fmt.Errorf("wrap: %w", ErrQuotaExhausted)
+	}
+	if err := mockDateContract(d1, d2); err != nil {
+		return ItemKeywordsPage{}, err
+	}
+	total := m.ItemKeywordsRows
+	if total <= 0 {
+		total = 7
+	}
+	if endRow > total {
+		endRow = total // echo-зажим к total (проба itemkw3)
+	}
+	if startRow >= total || startRow < 0 {
+		return ItemKeywordsPage{Total: total}, nil
+	}
+	page := ItemKeywordsPage{Total: total}
+	for i := startRow; i < endRow; i++ {
+		w := ItemKeywordRow{
+			NmID: nmID, SnapshotDate: d2,
+			Query:             fmt.Sprintf("mock sku word %d", i),
+			QueryCluster:      "mock sku cluster",
+			Count:             num(1000 - i*10),
+			WBCount:           num(5000 - i*100),
+			WBClusterCount:    num(300 - i),
+			TotalFound:        num(2400 + i),
+			AvgPosition:       num(i + 1),
+			AvgAdPosition:     num(i + 2),
+			ResultAvgPosition: num(i + 1),
+			Opencard:          num(2000 - i*10),
+			Addtocard:         num(200 - i),
+			Opentocart:        num(7),
+			Itemwithorder:     num(50 - i),
+			Conversion:        num(21),
+			Subjectwithorder:  num(17),
+		}
+		if i%3 != 0 {
+			w.AvgOrganicPosition = NumPtrOf(float64(i + 3)) // nullable: null у трети слов
+		}
+		w.Dates = map[string]ItemKeywordDatePoint{}
+		for d := 0; d < 2; d++ {
+			p := ItemKeywordDatePoint{
+				Position:       num(i + d + 1),
+				WBCount:        num(100 - i),
+				WBClusterCount: num(30 + d),
+				TotalFound:     num(2400 + i),
+				Traffic:        num(12.5),
+			}
+			if i%2 == 0 { // объект auto — кампания есть (N1: обе формы)
+				p.Auto = adAuto{Present: true, CPM: num(50), AdType: "b", AdPosition: num(i + 1)}
+				// OriginalPosition остаётся нулевым numPtr = NULL внутри объекта
+			}
+			// иначе auto = число 0 → Present=false → ad_* NULL (Unmarshal не участвует:
+			// здесь конструируем структуру напрямую)
+			if d == 1 {
+				p.OrganicPosition = NumPtrOf(float64(i + 119)) // nullable у части точек
+			}
+			w.Dates[fmt.Sprintf("2026-11-%02d", 10+d)] = p
+		}
+		page.Words = append(page.Words, w)
+	}
+	// dates SKU-потока: 7 дней, повтор на каждой странице (как живой API).
+	day, _ := time.Parse("2006-01-02", d2)
+	for i := 0; i < 7; i++ {
+		pd := day.AddDate(0, 0, -i).Format("2006-01-02")
+		page.Dates = append(page.Dates, ItemVisibilityRow{
+			NmID: nmID, Date: pd,
+			Visibility: num(17 + i), Sales: num(4 + i), Revenue: num(31052 + i*100),
+			Balance: num(1060), IsBalanceCapped: num(i % 2),
+			ClientPrice: num(7763), WBCount: num(42316 - i), TotalFound: num(69612),
+			AvgPosition: num(168 + i), Traffic: num(316.3),
+		})
+	}
+	return page, nil
 }

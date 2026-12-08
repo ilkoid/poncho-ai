@@ -380,6 +380,87 @@ ON CONFLICT (promo_path) DO UPDATE SET
     updated_at = now()`
 	pgMpStatsAliasesCols  = 2
 	pgMpStatsAliasesChunk = 500
+
+	insertMpStatsKeywordFrequencyPrefixSQL = `INSERT INTO mpstats_keyword_frequency (
+    keyword, date, frequency
+) VALUES `
+	insertMpStatsKeywordFrequencyOnConflictSQL = `
+ON CONFLICT (keyword, date) DO UPDATE SET
+    frequency  = EXCLUDED.frequency,
+    fetched_at = now()`
+	pgMpStatsKeywordFrequencyCols  = 3
+	pgMpStatsKeywordFrequencyChunk = 500
+
+	insertMpStatsItemKeywordsPrefixSQL = `INSERT INTO mpstats_item_keywords (
+    nm_id, snapshot_date, query, query_cluster,
+    count, wb_count, wb_cluster_count, total_found,
+    avg_position, avg_ad_position, avg_organic_position, result_avg_position,
+    opencard, addtocard, opentocart, itemwithorder, conversion, subjectwithorder,
+    words_total, pages_fetched
+) VALUES `
+	insertMpStatsItemKeywordsOnConflictSQL = `
+ON CONFLICT (nm_id, snapshot_date, query) DO UPDATE SET
+    query_cluster        = EXCLUDED.query_cluster,
+    count                = EXCLUDED.count,
+    wb_count             = EXCLUDED.wb_count,
+    wb_cluster_count     = EXCLUDED.wb_cluster_count,
+    total_found          = EXCLUDED.total_found,
+    avg_position         = EXCLUDED.avg_position,
+    avg_ad_position      = EXCLUDED.avg_ad_position,
+    avg_organic_position = EXCLUDED.avg_organic_position,
+    result_avg_position  = EXCLUDED.result_avg_position,
+    opencard             = EXCLUDED.opencard,
+    addtocard            = EXCLUDED.addtocard,
+    opentocart           = EXCLUDED.opentocart,
+    itemwithorder        = EXCLUDED.itemwithorder,
+    conversion           = EXCLUDED.conversion,
+    subjectwithorder     = EXCLUDED.subjectwithorder,
+    words_total          = EXCLUDED.words_total,
+    pages_fetched        = EXCLUDED.pages_fetched,
+    updated_at           = now()`
+	pgMpStatsItemKeywordsCols  = 20
+	pgMpStatsItemKeywordsChunk = 500
+
+	insertMpStatsItemPositionsPrefixSQL = `INSERT INTO mpstats_item_keyword_positions (
+    nm_id, snapshot_date, query, date,
+    position, ad_cpm, ad_original_position, ad_type, ad_position, organic_position,
+    wb_count, wb_cluster_count, total_found, traffic
+) VALUES `
+	insertMpStatsItemPositionsOnConflictSQL = `
+ON CONFLICT (nm_id, snapshot_date, query, date) DO UPDATE SET
+    position             = EXCLUDED.position,
+    ad_cpm               = EXCLUDED.ad_cpm,
+    ad_original_position = EXCLUDED.ad_original_position,
+    ad_type              = EXCLUDED.ad_type,
+    ad_position          = EXCLUDED.ad_position,
+    organic_position     = EXCLUDED.organic_position,
+    wb_count             = EXCLUDED.wb_count,
+    wb_cluster_count     = EXCLUDED.wb_cluster_count,
+    total_found          = EXCLUDED.total_found,
+    traffic              = EXCLUDED.traffic,
+    updated_at           = now()`
+	pgMpStatsItemPositionsCols  = 14
+	pgMpStatsItemPositionsChunk = 500
+
+	insertMpStatsItemVisibilityPrefixSQL = `INSERT INTO mpstats_item_visibility_daily (
+    nm_id, date, visibility, sales, revenue, balance, is_balance_capped,
+    client_price, wb_count, total_found, avg_position, traffic
+) VALUES `
+	insertMpStatsItemVisibilityOnConflictSQL = `
+ON CONFLICT (nm_id, date) DO UPDATE SET
+    visibility        = EXCLUDED.visibility,
+    sales             = EXCLUDED.sales,
+    revenue           = EXCLUDED.revenue,
+    balance           = EXCLUDED.balance,
+    is_balance_capped = EXCLUDED.is_balance_capped,
+    client_price      = EXCLUDED.client_price,
+    wb_count          = EXCLUDED.wb_count,
+    total_found       = EXCLUDED.total_found,
+    avg_position      = EXCLUDED.avg_position,
+    traffic           = EXCLUDED.traffic,
+    updated_at        = now()`
+	pgMpStatsItemVisibilityCols  = 12
+	pgMpStatsItemVisibilityChunk = 500
 )
 
 // SaveSubjects upsert-ит справочник предметов (чанки 500, дедуп по id —
@@ -1009,6 +1090,336 @@ func (r *PgMpStatsRepo) SaveCategoryAliases(ctx context.Context, rows []mpstats.
 	return saved, nil
 }
 
+// ============================================================================
+// Фазы D (P5, kb/54): семантика поиска.
+// ============================================================================
+
+// SaveKeywordFrequency upsert-ит ряд частотности слова (фаза D1, PK
+// (keyword, date); fetched_at=now() на каждой строке — маркер свежести слова;
+// дедуп по (keyword, date); чанк 500).
+func (r *PgMpStatsRepo) SaveKeywordFrequency(ctx context.Context, keyword string, rows []mpstats.KeywordFrequencyRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	uniq := make([]mpstats.KeywordFrequencyRow, 0, len(rows))
+	dedup := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if row.Date == "" || dedup[row.Date] {
+			continue
+		}
+		dedup[row.Date] = true
+		row.Keyword = keyword
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsKeywordFrequencyChunk {
+		end := min(i+pgMpStatsKeywordFrequencyChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsKeywordFrequencyCols)
+		for _, row := range chunk {
+			args = append(args, row.Keyword, row.Date, row.Frequency.Int64())
+		}
+		query := BuildMultiRowInsert(insertMpStatsKeywordFrequencyPrefixSQL, insertMpStatsKeywordFrequencyOnConflictSQL, len(chunk), pgMpStatsKeywordFrequencyCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_keyword_frequency %q chunk [%d:%d] of %d: %w", keyword, i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// KeywordFrequencyStaleSince возвращает STALE-подмножество слов: нет строки
+// или MAX(fetched_at) < cutoff (TTL per word, фаза D1; гейт ДО запросов).
+func (r *PgMpStatsRepo) KeywordFrequencyStaleSince(ctx context.Context, words []string, cutoff time.Time) ([]string, error) {
+	if len(words) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT keyword, MAX(fetched_at)
+		FROM mpstats_keyword_frequency
+		WHERE keyword = ANY($1)
+		GROUP BY keyword`, words)
+	if err != nil {
+		return nil, fmt.Errorf("keyword frequency staleness: %w", err)
+	}
+	defer rows.Close()
+	fresh := make(map[string]bool, len(words))
+	for rows.Next() {
+		var kw string
+		var last time.Time
+		if err := rows.Scan(&kw, &last); err != nil {
+			return nil, fmt.Errorf("scan keyword frequency staleness: %w", err)
+		}
+		if !last.Before(cutoff) {
+			fresh[kw] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("keyword frequency staleness: %w", err)
+	}
+	var stale []string
+	for _, w := range words {
+		if !fresh[w] {
+			stale = append(stale, w)
+		}
+	}
+	return stale, nil
+}
+
+// LoadFrequencySeed возвращает seed D1: топ-K слов (count desc) СВЕЖАЙШЕГО
+// среза mpstats_subject_keywords каждого предмета (MAX(snapshot_date) per
+// subject; прецедент LoadFocusCategories; план P5 §2).
+func (r *PgMpStatsRepo) LoadFrequencySeed(ctx context.Context, topPerSubject int) ([]mpstats.FrequencySeed, error) {
+	if topPerSubject <= 0 {
+		topPerSubject = 3
+	}
+	rows, err := r.pool.Query(ctx, `
+		WITH latest AS (
+		    SELECT subject_id, MAX(snapshot_date) AS snapshot_date
+		    FROM mpstats_subject_keywords
+		    GROUP BY subject_id
+		),
+		ranked AS (
+		    SELECT k.subject_id, k.keyword, k.count,
+		           ROW_NUMBER() OVER (PARTITION BY k.subject_id ORDER BY k.count DESC, k.keyword) AS rn
+		    FROM mpstats_subject_keywords k
+		    JOIN latest l USING (subject_id, snapshot_date)
+		)
+		SELECT subject_id, keyword, count
+		FROM ranked
+		WHERE rn <= $1
+		ORDER BY subject_id, rn`, topPerSubject)
+	if err != nil {
+		return nil, fmt.Errorf("load frequency seed: %w", err)
+	}
+	defer rows.Close()
+	var out []mpstats.FrequencySeed
+	for rows.Next() {
+		var s mpstats.FrequencySeed
+		var count *float64
+		if err := rows.Scan(&s.SubjectID, &s.Word, &count); err != nil {
+			return nil, fmt.Errorf("scan frequency seed: %w", err)
+		}
+		if count != nil {
+			s.Count = *count
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// LoadFocusSKUs возвращает фокус-набор D2: топ limit НАШИХ nm_id по Σ(for_pay)
+// окна [d1, d2] из public.operational_sales (настоящее нетто: R*-возвраты
+// отрицательные; public.sales отвергнут аудитом kb/54 N2 — там возвраты
+// ПОЛОЖИТЕЛЬНЫЕ, денежная колонка ppvz_for_pay). sale_date — TEXT, каст
+// обязательный; окно [d1, d2] включительно. Эвристика ВЫБОРА набора, не
+// хранимая метрика.
+func (r *PgMpStatsRepo) LoadFocusSKUs(ctx context.Context, limit int, d1, d2 string) ([]mpstats.SkuFocus, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT nm_id, SUM(for_pay) AS weight
+		FROM public.operational_sales
+		WHERE sale_date::timestamp >= $2::timestamp
+		  AND sale_date::timestamp < ($3::timestamp + interval '1 day')
+		GROUP BY nm_id
+		ORDER BY weight DESC, nm_id
+		LIMIT $1`, limit, d1, d2)
+	if err != nil {
+		return nil, fmt.Errorf("load focus skus: %w", err)
+	}
+	defer rows.Close()
+	var out []mpstats.SkuFocus
+	for rows.Next() {
+		var f mpstats.SkuFocus
+		var weight *float64
+		if err := rows.Scan(&f.NmID, &weight); err != nil {
+			return nil, fmt.Errorf("scan focus sku: %w", err)
+		}
+		if weight != nil {
+			f.Weight = *weight
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// ItemKeywordsStaleSince возвращает STALE-подмножество SKU: нет снапшота или
+// MAX(snapshot_date) старше cutoff (TTL per SKU, фаза D2; гейт ДО запросов).
+// Сравнение по КАЛЕНДАРНОЙ дате (snapshot_date — DATE без времени).
+func (r *PgMpStatsRepo) ItemKeywordsStaleSince(ctx context.Context, nmIDs []int64, cutoff time.Time) ([]int64, error) {
+	if len(nmIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT nm_id, MAX(snapshot_date)::text
+		FROM mpstats_item_keywords
+		WHERE nm_id = ANY($1)
+		GROUP BY nm_id`, nmIDs)
+	if err != nil {
+		return nil, fmt.Errorf("item keywords staleness: %w", err)
+	}
+	defer rows.Close()
+	fresh := make(map[int64]bool, len(nmIDs))
+	for rows.Next() {
+		var id int64
+		var snap string
+		if err := rows.Scan(&id, &snap); err != nil {
+			return nil, fmt.Errorf("scan item keywords staleness: %w", err)
+		}
+		if snap >= cutoff.Format("2006-01-02") {
+			fresh[id] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("item keywords staleness: %w", err)
+	}
+	var stale []int64
+	for _, id := range nmIDs {
+		if !fresh[id] {
+			stale = append(stale, id)
+		}
+	}
+	return stale, nil
+}
+
+// SaveItemKeywords upsert-ит снапшот слов SKU (дедуп по (nm_id, snapshot_date,
+// query), пустые query пропускаем; чанк 500; идемпотентен при ретрае страницы).
+func (r *PgMpStatsRepo) SaveItemKeywords(ctx context.Context, rows []mpstats.ItemKeywordRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.ItemKeywordRow, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.Query) != "" {
+			dedup[fmt.Sprintf("%d|%s|%s", row.NmID, row.SnapshotDate, row.Query)] = row
+		}
+	}
+	uniq := make([]mpstats.ItemKeywordRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsItemKeywordsChunk {
+		end := min(i+pgMpStatsItemKeywordsChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsItemKeywordsCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.NmID, row.SnapshotDate, row.Query, row.QueryCluster,
+				row.Count.Int64(), row.WBCount.Int64(), row.WBClusterCount.Int64(), row.TotalFound.Int64(),
+				row.AvgPosition.Float(), row.AvgAdPosition.Float(), row.AvgOrganicPosition.Arg(), row.ResultAvgPosition.Float(),
+				row.Opencard.Int64(), row.Addtocard.Int64(), row.Opentocart.Int64(),
+				row.Itemwithorder.Int64(), row.Conversion.Int64(), row.Subjectwithorder.Int64(),
+				row.WordsTotal, row.PagesFetched,
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsItemKeywordsPrefixSQL, insertMpStatsItemKeywordsOnConflictSQL, len(chunk), pgMpStatsItemKeywordsCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_item_keywords chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// SaveItemKeywordPositions upsert-ит sparse-позиции слов SKU (дедуп по
+// (nm_id, snapshot_date, query, date); чанк 500). ad_* = nil → NULL
+// (auto=0, N1); organic_position nil → NULL (R4).
+func (r *PgMpStatsRepo) SaveItemKeywordPositions(ctx context.Context, rows []mpstats.ItemKeywordPositionRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.ItemKeywordPositionRow, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.Query) != "" && row.Date != "" {
+			dedup[fmt.Sprintf("%d|%s|%s|%s", row.NmID, row.SnapshotDate, row.Query, row.Date)] = row
+		}
+	}
+	uniq := make([]mpstats.ItemKeywordPositionRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsItemPositionsChunk {
+		end := min(i+pgMpStatsItemPositionsChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsItemPositionsCols)
+		for _, row := range chunk {
+			adType := any(nil)
+			if row.AdType != nil {
+				adType = *row.AdType
+			}
+			args = append(args,
+				row.NmID, row.SnapshotDate, row.Query, row.Date,
+				row.Position.Int64(),
+				row.AdCPM.Arg(), row.AdOriginalPosition.Arg(), adType, row.AdPosition.Arg(),
+				row.OrganicPosition.Arg(),
+				row.WBCount.Int64(), row.WBClusterCount.Int64(), row.TotalFound.Int64(),
+				row.Traffic.Float(),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsItemPositionsPrefixSQL, insertMpStatsItemPositionsOnConflictSQL, len(chunk), pgMpStatsItemPositionsCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_item_keyword_positions chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
+// SaveItemVisibilityDaily upsert-ит поток дневной видимости SKU (дедуп по
+// (nm_id, date); чанк 500; last-write-wins — окна перекрываются).
+func (r *PgMpStatsRepo) SaveItemVisibilityDaily(ctx context.Context, rows []mpstats.ItemVisibilityRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	dedup := make(map[string]mpstats.ItemVisibilityRow, len(rows))
+	for _, row := range rows {
+		if row.Date != "" && row.NmID > 0 {
+			dedup[fmt.Sprintf("%d|%s", row.NmID, row.Date)] = row
+		}
+	}
+	uniq := make([]mpstats.ItemVisibilityRow, 0, len(dedup))
+	for _, row := range dedup {
+		uniq = append(uniq, row)
+	}
+
+	var saved int
+	for i := 0; i < len(uniq); i += pgMpStatsItemVisibilityChunk {
+		end := min(i+pgMpStatsItemVisibilityChunk, len(uniq))
+		chunk := uniq[i:end]
+
+		args := make([]any, 0, len(chunk)*pgMpStatsItemVisibilityCols)
+		for _, row := range chunk {
+			args = append(args,
+				row.NmID, row.Date,
+				row.Visibility.Float(), row.Sales.Int64(), row.Revenue.Float(), row.Balance.Int64(),
+				row.IsBalanceCapped.Float() != 0,
+				row.ClientPrice.Float(), row.WBCount.Int64(), row.TotalFound.Int64(),
+				row.AvgPosition.Float(), row.Traffic.Float(),
+			)
+		}
+		query := BuildMultiRowInsert(insertMpStatsItemVisibilityPrefixSQL, insertMpStatsItemVisibilityOnConflictSQL, len(chunk), pgMpStatsItemVisibilityCols)
+		tag, err := r.pool.Exec(ctx, query, args...)
+		if err != nil {
+			return saved, fmt.Errorf("upsert mpstats_item_visibility_daily chunk [%d:%d] of %d: %w", i, end, len(uniq), err)
+		}
+		saved += int(tag.RowsAffected())
+	}
+	return saved, nil
+}
+
 // SaveRun пишет строку журнала прогонов mpstats_runs (P4.1): один прогон =
 // одна строка, чанков не нужно. TEXT[] — pgx v5 кодирует []string нативно;
 // nil-списки нормализуются в пустой массив (не NULL), чтобы фильтры вида
@@ -1039,11 +1450,14 @@ INSERT INTO mpstats_runs (
     started_at, finished_at, phase_set, d1, d2, status,
     subjects, daily_rows, item_rows, seller_rows, keyword_rows,
     categories, subjects_link, cat_daily, cat_sellers, aliases,
+    keyword_words, keyword_freq_rows, item_skus, item_keyword_rows, item_keyword_pos_rows, item_visibility_rows,
     errors, duration_sec, phases_disabled, phases_ttl_skipped, phase_snapshots
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)`,
 		run.StartedAt, run.FinishedAt, run.PhaseSet, run.D1, run.D2, run.Status,
 		run.Subjects, run.DailyRows, run.ItemRows, run.SellerRows, run.KeywordRows,
 		run.Categories, run.SubjectsLink, run.CatDaily, run.CatSellers, run.Aliases,
+		run.KeywordWords, run.KeywordFreqRows, run.ItemSkus,
+		run.ItemKeywordRows, run.ItemKeywordPosRows, run.ItemVisibilityRows,
 		run.Errors, run.DurationSec,
 		disabled, ttlSkipped, snapshots)
 	if err != nil {
@@ -1052,16 +1466,17 @@ INSERT INTO mpstats_runs (
 	return nil
 }
 
-// LoadPhaseSnapshots возвращает фактические срезы фаз (P4.2): один SELECT из
-// 9 подзапросов MAX по колонке среза таблицы фазы. Ключи — имена фаз реестра
-// P4.1 + subjects (фаза A, справочник). Фактические колонки: у *_daily-таблиц
-// это period_date (поток по дням), у снапшотных таблиц — snapshot_date;
+// LoadPhaseSnapshots возвращает фактические срезы фаз (P4.2 + P5): один
+// SELECT из 13 подзапросов MAX по колонке среза таблицы фазы. Ключи — имена
+// фаз реестра P4.1/P5 + subjects (фаза A, справочник). Фактические колонки:
+// у потоков — date/period_date, у снапшотных таблиц — snapshot_date;
 // mpstats_subjects даты среза НЕ имеет — берём дату MAX(updated_at) по МСК
 // (конвейер работает в Europe/Moscow). MAX по пустой таблице = NULL → ключ
 // из карты опускается (сканируем в *string).
 func (r *PgMpStatsRepo) LoadPhaseSnapshots(ctx context.Context) (map[string]string, error) {
 	var subjects, subjectsByDate, items, sellers, keywords,
-		categoriesList, subjectCategories, categoryDaily, categorySellers *string
+		categoriesList, subjectCategories, categoryDaily, categorySellers,
+		keywordFrequency, itemKeywords, itemKeywordPositions, itemVisibilityDaily *string
 	err := r.pool.QueryRow(ctx, `
 SELECT
     (SELECT (MAX(updated_at) AT TIME ZONE 'Europe/Moscow')::date::text FROM mpstats_subjects)          AS subjects,
@@ -1072,23 +1487,32 @@ SELECT
     (SELECT MAX(snapshot_date)::text  FROM mpstats_categories)        AS categories_list,
     (SELECT MAX(snapshot_date)::text  FROM mpstats_subject_categories) AS subject_categories,
     (SELECT MAX(period_date)::text    FROM mpstats_category_daily)    AS category_daily,
-    (SELECT MAX(snapshot_date)::text  FROM mpstats_category_sellers)  AS category_sellers`,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_category_sellers)  AS category_sellers,
+    (SELECT MAX(date)::text           FROM mpstats_keyword_frequency)  AS keyword_frequency,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_item_keywords)     AS item_keywords,
+    (SELECT MAX(snapshot_date)::text  FROM mpstats_item_keyword_positions) AS item_keyword_positions,
+    (SELECT MAX(date)::text           FROM mpstats_item_visibility_daily)  AS item_visibility_daily`,
 	).Scan(&subjects, &subjectsByDate, &items, &sellers, &keywords,
-		&categoriesList, &subjectCategories, &categoryDaily, &categorySellers)
+		&categoriesList, &subjectCategories, &categoryDaily, &categorySellers,
+		&keywordFrequency, &itemKeywords, &itemKeywordPositions, &itemVisibilityDaily)
 	if err != nil {
 		return nil, fmt.Errorf("load phase snapshots: %w", err)
 	}
-	out := make(map[string]string, 9)
+	out := make(map[string]string, 13)
 	for k, v := range map[string]*string{
-		"subjects":           subjects,
-		"subjects_by_date":   subjectsByDate,
-		"items":              items,
-		"sellers":            sellers,
-		"keywords":           keywords,
-		"categories_list":    categoriesList,
-		"subject_categories": subjectCategories,
-		"category_daily":     categoryDaily,
-		"category_sellers":   categorySellers,
+		"subjects":               subjects,
+		"subjects_by_date":       subjectsByDate,
+		"items":                  items,
+		"sellers":                sellers,
+		"keywords":               keywords,
+		"categories_list":        categoriesList,
+		"subject_categories":     subjectCategories,
+		"category_daily":         categoryDaily,
+		"category_sellers":       categorySellers,
+		"keyword_frequency":      keywordFrequency,
+		"item_keywords":          itemKeywords,
+		"item_keyword_positions": itemKeywordPositions,
+		"item_visibility_daily":  itemVisibilityDaily,
 	} {
 		if v != nil && *v != "" {
 			out[k] = *v

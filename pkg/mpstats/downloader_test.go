@@ -516,9 +516,10 @@ func TestDownloaderPhasesNocategoriesSkipsPhaseC(t *testing.T) {
 	if res.DailyRows != 14 || res.KeywordRows != 60 {
 		t.Errorf("фаза B: daily=%d keywords=%d, want 14/60", res.DailyRows, res.KeywordRows)
 	}
-	// Скипнутые фазы видны в результате (для mpstats_runs и Done-строки).
-	if len(res.PhasesDisabled) != 4 {
-		t.Errorf("PhasesDisabled = %v, want 4 фазы C", res.PhasesDisabled)
+	// Скипнутые фазы видны в результате (для mpstats_runs и Done-строки):
+	// P5 — 6 скипов (4 фазы C + D-пара: скоуп «только B» не меняется).
+	if len(res.PhasesDisabled) != 6 {
+		t.Errorf("PhasesDisabled = %v, want 6 фаз C+D", res.PhasesDisabled)
 	}
 }
 
@@ -547,8 +548,8 @@ func TestDownloaderPhasesCatchupSkipsB(t *testing.T) {
 		t.Errorf("C-блок catchup: list=%d bridge=%d bydate=%d sellers=%d, want 1/2/9/9",
 			src.CategoryListCalls, src.SubjectCategoriesCalls, src.CategoryByDateCalls, src.CategorySellersCalls)
 	}
-	if len(res.PhasesDisabled) != 4 || res.PhasesDisabled[0] != "subjects_by_date" {
-		t.Errorf("PhasesDisabled = %v", res.PhasesDisabled)
+	if len(res.PhasesDisabled) != 6 || res.PhasesDisabled[0] != "subjects_by_date" {
+		t.Errorf("PhasesDisabled = %v (P5: B-четвёрка + D-пара)", res.PhasesDisabled)
 	}
 	// Алиасов нет: промо-пути берутся из B-фазы items, а она скипнута.
 	if res.CategoryAliasRows != 0 {
@@ -1140,8 +1141,8 @@ func TestDownloaderRunLogPhaseSetNamed(t *testing.T) {
 	if r.PhaseSet != "catchup" {
 		t.Errorf("phase_set = %q, want catchup", r.PhaseSet)
 	}
-	if len(r.PhasesDisabled) != 4 || r.PhasesDisabled[3] != "keywords" {
-		t.Errorf("phases_disabled = %v", r.PhasesDisabled)
+	if len(r.PhasesDisabled) != 6 || r.PhasesDisabled[3] != "keywords" {
+		t.Errorf("phases_disabled = %v (P5: + D-пара)", r.PhasesDisabled)
 	}
 }
 

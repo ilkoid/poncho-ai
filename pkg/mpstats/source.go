@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 )
 
@@ -275,4 +276,73 @@ func (s *RESTSource) CategorySellers(ctx context.Context, path, d1, d2 string) (
 		env.Data[i].PeriodEnd = d2
 	}
 	return env.Data, nil
+}
+
+// KeywordFrequency возвращает ряд частотности слова (фаза D1, план P5 §2):
+// GET /keywords/frequency?keyword=<слово>. Ручка БЕЗ d1/d2 и AG-Grid — отдаёт
+// полную историю слова плоским массивом [{date, frequency}] (217+ точек с
+// 09.2022, недельный шаг, свежая точка = вчера; проба 08.12). Кириллица и
+// пробелы слова кодируются url.Values.Encode (percent-encoding, R6).
+func (s *RESTSource) KeywordFrequency(ctx context.Context, keyword string) ([]KeywordFrequencyRow, error) {
+	q := url.Values{"keyword": {keyword}}
+	var rows []KeywordFrequencyRow
+	if err := s.client.getJSON(ctx, "/keywords/frequency", q, &rows); err != nil {
+		return nil, fmt.Errorf("keywords/frequency %q: %w", keyword, err)
+	}
+	for i := range rows {
+		rows[i].Keyword = keyword
+	}
+	return rows, nil
+}
+
+// ItemKeywords выкачивает ОДНУ страницу слов SKU за [d1, d2] (фаза D2, план
+// P5 §3): POST /items/{nmId}/keywords с query {fbs=1, d1, d2} и body
+// {startRow, endRow, sortModel:[{colId:"count", sort:"desc"}]} единым
+// AG-Grid-блоком (sortModel в query даёт 422; пагинация в body подтверждена
+// пробой probe-sort3 08.12 — kb/54 N5). Окно ≤ PageSizeMax (422 «разница
+// endRow-startRow > 500»); echo зажимает endRow к total. Ответ:
+// {startRow, endRow, total, data:{dates{}, words[]}} — dates (SKU-поток за
+// окно) повторяется на каждой странице, Downloader сохраняет его только с
+// последней. WordsTotal/PagesFetched слов заполняет Downloader (фиксация
+// скоупа), здесь — служебные поля строк (NmID, SnapshotDate=d2).
+func (s *RESTSource) ItemKeywords(ctx context.Context, nmID int64, d1, d2 string, startRow, endRow int) (ItemKeywordsPage, error) {
+	q := url.Values{
+		"d1":  {d1},
+		"d2":  {d2},
+		"fbs": {"1"},
+	}
+	body := gridBody{
+		StartRow:  startRow,
+		EndRow:    endRow,
+		SortModel: []sortModel{{ColID: "count", Sort: "desc"}},
+	}
+	var env struct {
+		StartRow int `json:"startRow"`
+		EndRow   int `json:"endRow"`
+		Total    int `json:"total"`
+		Data     struct {
+			Dates map[string]ItemVisibilityRow `json:"dates"`
+			Words []ItemKeywordRow             `json:"words"`
+		} `json:"data"`
+	}
+	if err := s.client.postJSON(ctx, "/items/"+strconv.FormatInt(nmID, 10)+"/keywords", q, body, &env); err != nil {
+		return ItemKeywordsPage{}, fmt.Errorf("items/%d/keywords: %w", nmID, err)
+	}
+	page := ItemKeywordsPage{Total: env.Total}
+	for i := range env.Data.Words {
+		w := &env.Data.Words[i]
+		w.NmID = nmID
+		w.SnapshotDate = d2
+	}
+	page.Words = env.Data.Words
+	// dates — map «YYYY-MM-DD → точка»; разворачиваем в срез с датой-полем
+	// (детерминизм: сортировка по дате).
+	for date, v := range env.Data.Dates {
+		row := v
+		row.NmID = nmID
+		row.Date = date
+		page.Dates = append(page.Dates, row)
+	}
+	sort.Slice(page.Dates, func(i, j int) bool { return page.Dates[i].Date < page.Dates[j].Date })
+	return page, nil
 }

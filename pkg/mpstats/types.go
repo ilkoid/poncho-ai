@@ -93,6 +93,98 @@ func (n num) Int64() int64 { return int64(n) }
 // моки), которым поле num непрозрачно.
 func NumOf(f float64) num { return num(f) }
 
+// numPtr — nullable-вариант num (план P5/R4, аудит kb/54 N1): у полей
+// avg_organic_position / organic_position / ad_original_position «нет данных»
+// (null) — это НЕ 0, поэтому num (разворачивающий null в 0, types.go выше)
+// для них искажает семантику; numPtr хранит флаг наличия и пишется в PG как
+// NULL. Декод: null/"" → не задано; число/строка с числом — как num.
+type numPtr struct {
+	v  num
+	ok bool
+}
+
+// UnmarshalJSON принимает null (→ не задано) и всё, что принимает num.
+func (n *numPtr) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" || s == `""` {
+		n.v, n.ok = 0, false
+		return nil
+	}
+	var v num
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	n.v, n.ok = v, true
+	return nil
+}
+
+// IsSet сообщает, было ли значение (false → в БД пишется NULL).
+func (n numPtr) IsSet() bool { return n.ok }
+
+// Float возвращает значение (не задано → 0; проверяйте IsSet).
+func (n numPtr) Float() float64 { return n.v.Float() }
+
+// Arg возвращает аргумент для pgx: nil = NULL, иначе float64.
+func (n numPtr) Arg() any {
+	if !n.ok {
+		return nil
+	}
+	return n.v.Float()
+}
+
+// NumPtrOf конструирует заданное значение (для моков/тестов).
+func NumPtrOf(f float64) numPtr { return numPtr{v: num(f), ok: true} }
+
+// AdAutoOf конструирует auto-объект активной автокампании (для моков/тестов
+// репозиториев; original_position — не задан = NULL, как в живых пробах).
+func AdAutoOf(cpm float64, adType string, adPosition float64) adAuto {
+	return adAuto{Present: true, CPM: num(cpm), AdType: adType, AdPosition: num(adPosition)}
+}
+
+// AdAutoZero конструирует auto=0 «кампании нет» (для моков/тестов).
+func AdAutoZero() adAuto { return adAuto{} }
+
+// adAuto — ПОЛИМОРФНОЕ поле auto точки dates{} слова ответа
+// /items/{nmId}/keywords (план P5 §0/§3, аудит kb/54 N1): при активной
+// автокампании — объект {cpm, original_position, ad_type, ad_position}
+// (~69% точек пробы), при её отсутствии — ЧИСЛО 0 (~31% точек; json-число
+// в структуру не декодируется — потому свой UnmarshalJSON). Число 0 (и null,
+// которого в пробах не было, но безопасно считать тем же) = кампании нет →
+// ВСЕ ad_* колонки позиционной строки NULL; булев флаг в БД не нужен —
+// заполненность ad_type самодостаточна. Внутри объекта original_position
+// бывает null (проба 08.12) — nullable numPtr.
+type adAuto struct {
+	Present          bool   // объект = кампания есть; число 0/null = нет
+	CPM              num    `json:"cpm"`
+	OriginalPosition numPtr `json:"original_position"`
+	AdType           string `json:"ad_type"`
+	AdPosition       num    `json:"ad_position"`
+}
+
+// UnmarshalJSON развивает полиморфизм: объект → Present=true с полями;
+// число (обычно 0) или null → Present=false (ad_* NULL).
+func (a *adAuto) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		*a = adAuto{}
+		return nil
+	}
+	if s[0] != '{' {
+		// Число (0 = «кампании нет»; иные числа не встречались — трактуем
+		// одинаково: автокампании нет).
+		*a = adAuto{}
+		return nil
+	}
+	type alias adAuto
+	var v alias
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	*a = adAuto(v)
+	a.Present = true
+	return nil
+}
+
 // SubjectRow — строка справочника предметов (POST /subject/list).
 // Зерно: mpstats_subject_id (PK).
 //
@@ -612,6 +704,133 @@ type CategoryFocus struct {
 	FromAllowlist bool
 }
 
+// KeywordFrequencyRow — точка ряда частотности слова (фаза D1, GET
+// /keywords/frequency). Ответ — плоский массив таких точек, ПОЛНАЯ история
+// с 09.2022 (217+ точек), недельный шаг, свежая точка = вчера. Зерно:
+// mpstats_keyword_frequency (PK keyword, date). d1/d2 ручка не принимает.
+type KeywordFrequencyRow struct {
+	Keyword   string // заполняет Source
+	Date      string `json:"date"`      // YYYY-MM-DD
+	Frequency num    `json:"frequency"` // частотность слова на дату (шкала провайдера, RAW)
+}
+
+// ItemKeywordRow — слово из ответа /items/{nmId}/keywords (фаза D2): снапшот
+// «на snapshot_date» (= d2 вызова). Зерно: mpstats_item_keywords
+// (PK nm_id, snapshot_date, query). Типизированная репликация БЕЗ raw-JSONB
+// (план P5 §3: ~400 МБ/нед raw; все известные поля покрыты, schema drift
+// ловится золотой фикстурой testdata/, R2).
+type ItemKeywordRow struct {
+	NmID           int64
+	SnapshotDate   string // YYYY-MM-DD (= d2)
+	Query          string `json:"query"`         // поисковая фраза (PK-часть)
+	QueryCluster   string `json:"query_cluster"` // группировка MPStats, не наша
+	Count          num    `json:"count"`         // внутренний индекс MPStats (шкала не документирована, R3)
+	WBCount        num    `json:"wb_count"`
+	WBClusterCount num    `json:"wb_cluster_count"` // в спеке-примере отсутствует — живое поле (пробы 08.12)
+	TotalFound     num    `json:"total_found"`
+	AvgPosition    num    `json:"avg_position"`
+	AvgAdPosition  num    `json:"avg_ad_position"`
+	// AvgOrganicPosition — nullable: null при count>0 без органических
+	// показов (проба 08.12) — «нет данных» ≠ 0 (R4).
+	AvgOrganicPosition numPtr `json:"avg_organic_position"`
+	ResultAvgPosition  num    `json:"result_avg_position"` // семантика не документирована (R3); в спеке-примере отсутствует
+	Opencard           num    `json:"opencard"`            // воронка (монотонна)
+	Addtocard          num    `json:"addtocard"`
+	Opentocart         num    `json:"opentocart"`
+	Itemwithorder      num    `json:"itemwithorder"`
+	Conversion         num    `json:"conversion"`       // самостоятельная метрика 0..100
+	Subjectwithorder   num    `json:"subjectwithorder"` // неаддитивен (прецедент P3)
+	WordsTotal         int    // total ручки (число слов SKU) — фиксация скоупа
+	PagesFetched       int    // сколько страниц выкачано (скоуп, план §3)
+
+	// Dates — SPARSE-динамика слова по датам окна: наличие даты ≠ нулевая
+	// позиция, отсутствие ≠ 0 (развёрнутся в mpstats_item_keyword_positions).
+	Dates map[string]ItemKeywordDatePoint `json:"dates"`
+}
+
+// ItemKeywordDatePoint — точка dates{} слова: позиция слова в выдаче SKU на
+// дату + автокампания (полиморфное auto, N1) + органика (nullable).
+type ItemKeywordDatePoint struct {
+	Position        num    `json:"position"`
+	Auto            adAuto `json:"auto"`             // объект | число 0 (см. adAuto)
+	OrganicPosition numPtr `json:"organic_position"` // nullable (R4)
+	WBCount         num    `json:"wb_count"`
+	WBClusterCount  num    `json:"wb_cluster_count"`
+	TotalFound      num    `json:"total_found"`
+	Traffic         num    `json:"traffic"`
+}
+
+// ItemKeywordPositionRow — строка позиционной таблицы mpstats_item_keyword_
+// positions (PK nm_id, snapshot_date, query, date): разворот map Dates слова
+// (позиция слова на дату). ad_* — из объекта auto; auto=0 (число) → ВСЕ ad_*
+// NULL (N1: флаг не нужен, заполненность ad_type самодостаточна);
+// ad_original_position NULL и при null внутри объекта (проба 08.12).
+type ItemKeywordPositionRow struct {
+	NmID               int64
+	SnapshotDate       string // YYYY-MM-DD (= d2)
+	Query              string
+	Date               string // YYYY-MM-DD (ключ maps dates)
+	Position           num
+	AdCPM              numPtr  // NULL при auto=0
+	AdOriginalPosition numPtr  // NULL при auto=0 и при null внутри объекта
+	AdType             *string // nil при auto=0
+	AdPosition         numPtr  // NULL при auto=0
+	OrganicPosition    numPtr  // nullable (R4)
+	WBCount            num
+	WBClusterCount     num
+	TotalFound         num
+	Traffic            num
+}
+
+// ItemVisibilityRow — день SKU-потока из data.dates ответа
+// /items/{nmId}/keywords (фаза D2): дневная видимость конкретного SKU за окно
+// вызова. Зерно: mpstats_item_visibility_daily (PK nm_id, date) — ПОТОК
+// last-write-wins, окна соседних снапшотов перекрываются (значения между
+// снапшотами дрейфуют — «что сказал API последним», план §11.2).
+type ItemVisibilityRow struct {
+	NmID            int64
+	Date            string // YYYY-MM-DD (ключ map data.dates)
+	Visibility      num    `json:"visibility"` // RAW, шкала провайдера
+	Sales           num    `json:"sales"`
+	Revenue         num    `json:"revenue"` // RAW без интерпретации (RUB по умолчанию, методика провайдера)
+	Balance         num    `json:"balance"`
+	IsBalanceCapped num    `json:"is_balance_capped"`
+	ClientPrice     num    `json:"client_price"`
+	WBCount         num    `json:"wb_count"`
+	TotalFound      num    `json:"total_found"`
+	AvgPosition     num    `json:"avg_position"`
+	Traffic         num    `json:"traffic"`
+}
+
+// ItemKeywordsPage — результат ОДНОЙ страницы /items/{nmId}/keywords
+// (обёртка AG-Grid; цикл страниц ведёт Downloader, план §1).
+type ItemKeywordsPage struct {
+	Words []ItemKeywordRow
+	Dates []ItemVisibilityRow // SKU-поток за окно — сохраняется только с ПОСЛЕДНЕЙ страницы (план §3)
+	Total int                 // всего слов SKU (для пагинации и words_total)
+}
+
+// FrequencySeed — слово-кандидат seed'а D1 из снапшота P3: топ-K слов
+// СВЕЖАЙШЕГО среза mpstats_subject_keywords предмета (план §2).
+type FrequencySeed struct {
+	SubjectID int64
+	Word      string
+	Count     float64 // внутренний индекс MPStats (ранжирование seed'а, не хранится)
+}
+
+// SkuFocus — SKU фокус-набора D2: топ по Σ(for_pay) окна из
+// public.operational_sales (настоящее нетто: R*-возвраты отрицательные;
+// public.sales отвергнут аудитом kb/54 N2). Weight — ЭВРИСТИКА ВЫБОРА
+// набора (прецедент Weight у C3), НЕ сохраняется как метрика.
+type SkuFocus struct {
+	NmID   int64
+	Weight float64
+
+	// FromAllowlist — SKU добавлен allow-list'ом (--allow-sku / yaml), а не
+	// вошёл в топ: Weight=0. Только для логов/прогресса.
+	FromAllowlist bool
+}
+
 // SubjectMatch — результат матчинга нашего subject_name ↔ предмет MPStats.
 // Пишется всегда, включая unmatched/ambiguous (прогон не падает —
 // обрабатываем сматченные; коллизии решает subject_overrides в конфиге).
@@ -689,6 +908,18 @@ type Source interface {
 	// (кап ручки: total зажат на 200 у крупных, у малых — фактический;
 	// пагинация мертва — 1 запрос; summary не декодируется).
 	CategorySellers(ctx context.Context, path, d1, d2 string) ([]CategorySellerRow, error)
+
+	// KeywordFrequency возвращает ряд частотности слова (фаза D1,
+	// GET /keywords/frequency): полная история с 09.2022, недельный шаг.
+	// Кириллица/пробелы слова — через url.Values.Encode (percent-encoding).
+	KeywordFrequency(ctx context.Context, keyword string) ([]KeywordFrequencyRow, error)
+
+	// ItemKeywords выкачивает ОДНУ страницу слов SKU за [d1, d2] (фаза D2,
+	// POST /items/{nmId}/keywords): query {fbs, d1, d2} + body
+	// {startRow, endRow, sortModel count desc} единым AG-Grid-блоком (канал
+	// подтверждён пробами 08.12, kb/54 N5). Окно ≤500 строк; цикл страниц —
+	// в Downloader (план §1).
+	ItemKeywords(ctx context.Context, nmID int64, d1, d2 string, startRow, endRow int) (ItemKeywordsPage, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -771,6 +1002,40 @@ type Writer interface {
 	// → ключа в карте нет. Идёт в mpstats_runs.phase_snapshots; ошибка сбора
 	// не роняет журнал (Downloader предупреждает и пишет без срезов).
 	LoadPhaseSnapshots(ctx context.Context) (map[string]string, error)
+
+	// SaveKeywordFrequency upsert-ит ряд частотности слова (фаза D1, PK
+	// (keyword, date); fetched_at=now() — маркер свежести слова). Ряд слова
+	// переписывается целиком при каждом обновлении (канон истории провайдера).
+	SaveKeywordFrequency(ctx context.Context, keyword string, rows []KeywordFrequencyRow) (int, error)
+
+	// KeywordFrequencyStaleSince возвращает STALE-подмножество слов: нет
+	// строки или MAX(fetched_at) < cutoff (TTL per word, ДО запросов).
+	KeywordFrequencyStaleSince(ctx context.Context, words []string, cutoff time.Time) ([]string, error)
+
+	// LoadFrequencySeed возвращает seed D1: топ-K слов (по count desc)
+	// СВЕЖАЙШЕГО среза mpstats_subject_keywords каждого предмета
+	// (MAX(snapshot_date) per subject, ROW_NUMBER ≤ K; план §2).
+	LoadFrequencySeed(ctx context.Context, topPerSubject int) ([]FrequencySeed, error)
+
+	// LoadFocusSKUs возвращает фокус-набор D2: топ limit НАШИХ nm_id по
+	// Σ(for_pay) окна [d1, d2] из public.operational_sales (настоящее нетто,
+	// R*<0; kb/54 N2 — public.sales отвергнут). Эвристика ВЫБОРА, не метрика.
+	LoadFocusSKUs(ctx context.Context, limit int, d1, d2 string) ([]SkuFocus, error)
+
+	// ItemKeywordsStaleSince возвращает STALE-подмножество SKU: нет снапшота
+	// или MAX(snapshot_date) старше cutoff (TTL per SKU, ДО запросов).
+	ItemKeywordsStaleSince(ctx context.Context, nmIDs []int64, cutoff time.Time) ([]int64, error)
+
+	// SaveItemKeywords upsert-ит снапшот слов SKU (PK nm_id, snapshot_date,
+	// query; идемпотентен при ретрае страницы).
+	SaveItemKeywords(ctx context.Context, rows []ItemKeywordRow) (int, error)
+
+	// SaveItemKeywordPositions upsert-ит sparse-позиции слов SKU (PK + date).
+	SaveItemKeywordPositions(ctx context.Context, rows []ItemKeywordPositionRow) (int, error)
+
+	// SaveItemVisibilityDaily upsert-ит ПОТОК дневной видимости SKU
+	// (PK nm_id, date; last-write-wins, окна перекрываются).
+	SaveItemVisibilityDaily(ctx context.Context, rows []ItemVisibilityRow) (int, error)
 }
 
 // DownloadOptions настраивает прогон Downloader.
@@ -793,7 +1058,8 @@ type DownloadOptions struct {
 	// SubjectTTLDays — перекачка справочника, если он старше (default 7).
 	SubjectTTLDays int
 
-	// Phases — набор фаз прогона (P4.1): какие из 8 фаз исполнять. Нулевое
+	// Phases — набор фаз прогона (P4.1): какие из 10 фаз (реестр P5)
+	// исполнять. Нулевое
 	// значение = полный набор (все фазы); частичные наборы собирает
 	// ResolvePhases (CLI --phases / mpstats.phases yaml). Имя набора
 	// попадает в журнал mpstats_runs и Done-строку. Замена снятых
@@ -822,6 +1088,40 @@ type DownloadOptions struct {
 
 	// RefreshSubjects форсирует перекачку справочника независимо от TTL.
 	RefreshSubjects bool
+
+	// --- Блок D (P5, kb/54): семантика поиска ---
+
+	// KeywordsWatchlist — целевые слова D1 поверх автотопов (yaml
+	// keywords_watchlist ∪ CLI --allow-keyword). Дедуп против seed'а.
+	KeywordsWatchlist []string
+
+	// KeywordSeedTopPerSubject — топ-K слов предмета из снапшота P3 в seed
+	// D1 (default 3).
+	KeywordSeedTopPerSubject int
+
+	// KeywordsMaxWords — глобальный кап слов D1 (default 600): watchlist
+	// первыми, автотопы добираются round-robin по предметам (план §2).
+	KeywordsMaxWords int
+
+	// KeywordFrequencyTTLDays — перекачка слова, если его ряд старше
+	// (default 7 — родной шаг метрики недельный).
+	KeywordFrequencyTTLDays int
+
+	// ItemKeywordsTopSKUs — кап фокус-набора D2 по Σ(for_pay) окна
+	// (default 200).
+	ItemKeywordsTopSKUs int
+
+	// ItemKeywordsSKUAllowlist — доп. SKU поверх топа (yaml ∪ CLI
+	// --allow-sku; в конец, Weight=0).
+	ItemKeywordsSKUAllowlist []int64
+
+	// ItemKeywordsMaxPages — потолок страниц по 500 на SKU (default 2 →
+	// скоуп «топ-1000 слов SKU по count», документированная граница).
+	ItemKeywordsMaxPages int
+
+	// ItemKeywordsTTLDays — перекачка SKU, если его снапшот старше
+	// (default 7: ответ несёт всё окно 28д по дням).
+	ItemKeywordsTTLDays int
 
 	// LimitSubjects обрезает число обрабатываемых предметов (смоук; 0 = все).
 	LimitSubjects int
@@ -854,6 +1154,14 @@ type DownloadResult struct {
 	SubjectCategoryRows int // строк моста «предмет → категории» (C2)
 	CategoryDailyRows   int // дневных тоталов категорий (C3)
 	CategorySellerRows  int // строк топ-200 продавцов категорий (C3)
+
+	// Фазы D (P5): 0 = не перекачывали/пропущено.
+	KeywordWords       int // слов D1 перекачано (фаза keyword_frequency)
+	KeywordFreqRows    int // точек ряда частотности upsert (D1)
+	ItemSkus           int // SKU D2 перекачано (фаза item_keywords)
+	ItemKeywordRows    int // строк слов SKU (D2, снапшот)
+	ItemKeywordPosRows int // sparse-позиций слов SKU (D2, снапшот)
+	ItemVisibilityRows int // строк дневной видимости SKU (D2, поток)
 
 	// Фазы (P4.1): отключённые набором (--phases / mpstats.phases) и
 	// скипнутые TTL-гейтами свежести (TTL проверяется только у фаз, где он
@@ -889,6 +1197,13 @@ type RunLog struct {
 	CatDaily     int // C3: дневных тоталов категорий
 	CatSellers   int // C3: строк топ-200 продавцов категорий
 	Aliases      int // C1: промо-алиасов перестроено
+	// Фазы D (P5): зеркалят 6 INT-колонок mpstats_runs (ALTER ADD COLUMN).
+	KeywordWords       int // D1: слов перекачано
+	KeywordFreqRows    int // D1: точек ряда upsert
+	ItemSkus           int // D2: SKU перекачано
+	ItemKeywordRows    int // D2: строк слов SKU
+	ItemKeywordPosRows int // D2: sparse-позиций слов
+	ItemVisibilityRows int // D2: строк дневной видимости SKU
 
 	Errors      int
 	DurationSec int

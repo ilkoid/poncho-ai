@@ -15,14 +15,16 @@ mpstats:
   top_items: 500                  # потолок окна AG-Grid
   top_keywords: 1000              # топ фраз предмета по count (потолок 5000 = кап ручки; kb/47)
   subject_ttl_days: 7             # справочник раз в неделю (~15 запросов)
-  # Реестр фаз и наборы прогонов (P4.1, kb/49; контракт — docs/mpstats_api/phase-registry.md).
+  # Реестр фаз и наборы прогонов (P4.1 + P5, kb/49/kb/54; контракт — docs/mpstats_api/phase-registry.md).
+  # Skip-листы дублируют зашитые в резолвере 1:1 (yaml побеждает builtin — N4 kb/54):
+  # D-пара в skip у catchup/nofocus/nocategories, positions БЕЗ D.
   phases:
     default: full                 # без флага --phases — полный прогон
     sets:
-      catchup:      {skip: [subjects_by_date, items, sellers, keywords]}            # A + C-блок
-      positions:    {skip: [subjects_by_date, items, sellers, keywords]}            # снимок позиций/долей 799
-      nofocus:      {skip: [subject_categories, category_daily, category_sellers]}  # B + C1
-      nocategories: {skip: [categories_list, subject_categories, category_daily, category_sellers]} # только B
+      catchup:      {skip: [subjects_by_date, items, sellers, keywords, keyword_frequency, item_keywords]}          # A + C-блок
+      positions:    {skip: [subjects_by_date, items, sellers, keywords]}                                            # снимок позиций/долей 799 + позиций слов SKU (D живёт)
+      nofocus:      {skip: [subject_categories, category_daily, category_sellers, keyword_frequency, item_keywords]} # B + C1
+      nocategories: {skip: [categories_list, subject_categories, category_daily, category_sellers, keyword_frequency, item_keywords]} # только B
   max_categories: 200             # кап фокус-набора по весу Σrevenue связей моста
   # Allow-list фокуса C3 (P4.2): доп. категории поверх топа (СИЗ-ниши 799 вне
   # топа-200, пробы 07.12 kb/51). Опечатка пути не фатальна (2 запроса + warn).
@@ -33,6 +35,15 @@ mpstats:
     - "Детям/Подарки детям/Аксессуары/Варежки"
   categories_ttl_days: 7          # справочник категорий раз в неделю
   subject_categories_ttl_days: 7  # мост «предмет → категории» раз в неделю (полный срез)
+  # --- блок D (P5, kb/54): семантика поиска (план §5; пустые списки = только автотопы) ---
+  keywords_watchlist: []          # целевые слова D1 (смоук: --allow-keyword добавляет)
+  keyword_seed_top_per_subject: 3
+  keywords_max_words: 600
+  keyword_frequency_ttl_days: 7
+  item_keywords_top_skus: 200
+  item_keywords_sku_allowlist: [] # доп. SKU D2 (смоук: --allow-sku добавляет)
+  item_keywords_max_pages: 2
+  item_keywords_ttl_days: 7
   subject_overrides: {}           # наш subject_name → id MPStats (коллизии)
 
 storage:

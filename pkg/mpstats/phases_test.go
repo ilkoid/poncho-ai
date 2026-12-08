@@ -5,18 +5,21 @@ import (
 	"testing"
 )
 
-// canonicalSets — наборы из плана P4.1 (как в yaml download-all).
+// canonicalSets — наборы из планов P4.1 + P5 (зеркало yaml download-all:
+// D-пара в skip у catchup/nofocus/nocategories; positions БЕЗ D). Ловушка
+// N4 kb/54: yaml побеждает builtin — тестовая копия обязана дублировать
+// ПРОД-yaml 1:1, иначе резолверные проверки врут о прод-поведении.
 func canonicalSets() map[string][]string {
 	return map[string][]string{
-		"catchup":      {"subjects_by_date", "items", "sellers", "keywords"},
+		"catchup":      {"subjects_by_date", "items", "sellers", "keywords", "keyword_frequency", "item_keywords"},
 		"positions":    {"subjects_by_date", "items", "sellers", "keywords"},
-		"nofocus":      {"subject_categories", "category_daily", "category_sellers"},
-		"nocategories": {"categories_list", "subject_categories", "category_daily", "category_sellers"},
+		"nofocus":      {"subject_categories", "category_daily", "category_sellers", "keyword_frequency", "item_keywords"},
+		"nocategories": {"categories_list", "subject_categories", "category_daily", "category_sellers", "keyword_frequency", "item_keywords"},
 	}
 }
 
 func TestPhaseSetZeroValueIsFull(t *testing.T) {
-	// Нулевое значение PhaseSet = полный набор: ни одна из 8 фаз не скипнута.
+	// Нулевое значение PhaseSet = полный набор: ни одна из 10 фаз не скипнута.
 	var ps PhaseSet
 	for _, p := range AllPhases() {
 		if ps.Skip(p) {
@@ -67,10 +70,69 @@ func TestResolvePhasesNamedSet(t *testing.T) {
 			t.Errorf("catchup не должен скипать %s", p)
 		}
 	}
-	// Disabled — в порядке реестра.
-	want := "subjects_by_date, items, sellers, keywords"
+	// Disabled — в порядке реестра (D-пара в хвосте, после C — P5 §4).
+	want := "subjects_by_date, items, sellers, keywords, keyword_frequency, item_keywords"
 	if got := strings.Join(ps.Disabled(), ", "); got != want {
 		t.Errorf("Disabled() = %q, want %q", got, want)
+	}
+}
+
+// TestResolvePhasesDCanonicalSkips — кейс 10 §4 плана P5: D-пара в skip у
+// catchup/nofocus/nocategories (их скоупы и цены не меняются), positions
+// БЕЗ D («снимок позиций» расширяется на позицию слов наших SKU). Проверяем
+// ОБЕ копии наборов: yaml-sets (canonicalSets — зеркало прод-yaml) И builtin
+// (резолвер на конфиге без блока phases) — N4 kb/54: расхождение копий
+// молча меняет цену прод-наборов.
+func TestResolvePhasesDCanonicalSkips(t *testing.T) {
+	dPair := []Phase{PhaseKeywordFrequency, PhaseItemKeywords}
+	for _, set := range []string{"catchup", "nofocus", "nocategories"} {
+		ps, err := ResolvePhases(set, "", canonicalSets())
+		if err != nil {
+			t.Fatalf("yaml-набор %s: %v", set, err)
+		}
+		for _, p := range dPair {
+			if !ps.Skip(p) {
+				t.Errorf("yaml-набор %s должен скипать D-фазу %s", set, p)
+			}
+		}
+		// builtin-копия обязана совпадать (набор без блока phases).
+		builtin, err := ResolvePhases(set, "", nil)
+		if err != nil {
+			t.Fatalf("builtin %s: %v", set, err)
+		}
+		if strings.Join(builtin.Disabled(), ",") != strings.Join(ps.Disabled(), ",") {
+			t.Errorf("набор %s: builtin %v ≠ yaml %v (копии разошлись — N4 kb/54)",
+				set, builtin.Disabled(), ps.Disabled())
+		}
+	}
+	ps, err := ResolvePhases("positions", "", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range dPair {
+		if ps.Skip(p) {
+			t.Errorf("positions не должен скипать %s (D живёт в наборе позиций, TTL защищает цену)", p)
+		}
+	}
+	// full — все 10 фаз живы.
+	ps, err = ResolvePhases("full", "", canonicalSets())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps.Disabled()) != 0 || ps.Skip(PhaseKeywordFrequency) || ps.Skip(PhaseItemKeywords) {
+		t.Errorf("full обязан исполнять все 10 фаз: %v", ps.Disabled())
+	}
+}
+
+func TestAllPhasesRegistryTen(t *testing.T) {
+	// Реестр 8→10: D-пара ПОСЛЕ category_sellers (канонический порядок =
+	// порядок исполнения, P5 §4); имена стабильны.
+	all := AllPhases()
+	if len(all) != 10 {
+		t.Fatalf("реестр = %d фаз, want 10: %v", len(all), all)
+	}
+	if all[8] != PhaseKeywordFrequency || all[9] != PhaseItemKeywords {
+		t.Errorf("D-пара обязана замыкать реестр: %v", all)
 	}
 }
 
@@ -185,8 +247,10 @@ func TestResolvePhasesBuiltinWithoutYaml(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ps.Name != "nocategories" || len(ps.Disabled()) != 4 ||
-		!ps.Skip(PhaseCategoriesList) || !ps.Skip(PhaseCategorySellers) {
+	// 6 скипов: 4 фазы C + D-пара (P5 §4 — скоуп nocategories «только B» не меняется).
+	if ps.Name != "nocategories" || len(ps.Disabled()) != 6 ||
+		!ps.Skip(PhaseCategoriesList) || !ps.Skip(PhaseCategorySellers) ||
+		!ps.Skip(PhaseKeywordFrequency) || !ps.Skip(PhaseItemKeywords) {
 		t.Errorf("builtin nocategories: %+v disabled=%v", ps, ps.Disabled())
 	}
 	ps, err = ResolvePhases("", "nofocus", nil)

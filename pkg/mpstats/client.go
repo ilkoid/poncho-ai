@@ -80,6 +80,19 @@ func NewClient(opts ClientOptions) *Client {
 // AG-Grid-обвязка (startRow/endRow/sortModel) — в JSON-body
 // (официальная дока body-parameters; живые пробы 04.12 подтвердили оба канала).
 func (c *Client) postJSON(ctx context.Context, path string, query url.Values, body any, out any) error {
+	return c.doJSON(ctx, http.MethodPost, path, query, body, out)
+}
+
+// getJSON выполняет GET к пути API (фаза D1: /keywords/frequency — GET-ручка,
+// d1/d2 не принимает, body нет). Ретраи/лимиты/ErrQuotaExhausted — те же, что
+// у postJSON (общее ядро doJSON; план P5 §1).
+func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out any) error {
+	return c.doJSON(ctx, http.MethodGet, path, query, nil, out)
+}
+
+// doJSON — общее ядро POST/GET: мягкий темп, ретраи 429 (Retry-After + ε) и
+// 5xx/сети, фатальные 4xx, ErrQuotaExhausted при длинном Retry-After.
+func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) error {
 	// мягкий темп: метка последнего запроса обновляется ПОСЛЕ ожидания,
 	// иначе пауза накладывается на время предыдущей записи, а не вылёта.
 	c.mu.Lock()
@@ -123,7 +136,7 @@ func (c *Client) postJSON(ctx context.Context, path string, query url.Values, bo
 			return err
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, reqBody)
+		req, err := http.NewRequestWithContext(ctx, method, u, reqBody)
 		if err != nil {
 			return fmt.Errorf("build request: %w", err)
 		}

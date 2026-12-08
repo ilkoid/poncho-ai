@@ -29,6 +29,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -61,6 +62,12 @@ func main() {
 	// yaml-набору mpstats.category_allowlist (не заменяют его).
 	var allowCategories repeatableFlag
 	flag.Var(&allowCategories, "allow-category", "Extra C3 focus category path, repeatable (appends to mpstats.category_allowlist)")
+	// Фазы D (P5): --allow-keyword добавляет целевые слова D1 к yaml
+	// keywords_watchlist; --allow-sku — фокус-SKU D2 к yaml item_keywords_sku_allowlist.
+	var allowKeywords repeatableFlag
+	flag.Var(&allowKeywords, "allow-keyword", "Extra D1 frequency keyword, repeatable (appends to mpstats.keywords_watchlist)")
+	var allowSKUs repeatableInt64Flag
+	flag.Var(&allowSKUs, "allow-sku", "Extra D2 focus SKU nm_id, repeatable (appends to mpstats.item_keywords_sku_allowlist)")
 	categoriesTTLDays := flag.Int("categories-ttl-days", 0, "Category dictionary TTL days (0 = config default 7)")
 	subjectCategoriesTTLDays := flag.Int("subject-categories-ttl-days", 0, "Subject→categories bridge TTL days (0 = config default 7)")
 	flag.Parse()
@@ -87,6 +94,9 @@ func main() {
 	}
 	// CLI --allow-category ДОБАВЛЯЕТ пути к yaml category_allowlist (P4.2).
 	cfg.MpStats.CategoryAllowlist = append(cfg.MpStats.CategoryAllowlist, allowCategories...)
+	// Фазы D (P5): CLI добавляет к yaml-спискам (симметрия --allow-category).
+	cfg.MpStats.KeywordsWatchlist = append(cfg.MpStats.KeywordsWatchlist, allowKeywords...)
+	cfg.MpStats.ItemKeywordsSKUAllowlist = append(cfg.MpStats.ItemKeywordsSKUAllowlist, allowSKUs...)
 	if *categoriesTTLDays > 0 {
 		cfg.MpStats.CategoriesTTLDays = *categoriesTTLDays
 	}
@@ -195,6 +205,15 @@ func main() {
 		CategoryAllowlist:        mps.CategoryAllowlist,
 		CategoriesTTLDays:        mps.CategoriesTTLDays,
 		SubjectCategoriesTTLDays: mps.SubjectCategoriesTTLDays,
+		// Фазы D (P5): семантика поиска.
+		KeywordsWatchlist:        mps.KeywordsWatchlist,
+		KeywordSeedTopPerSubject: mps.KeywordSeedTopPerSubject,
+		KeywordsMaxWords:         mps.KeywordsMaxWords,
+		KeywordFrequencyTTLDays:  mps.KeywordFrequencyTTLDays,
+		ItemKeywordsTopSKUs:      mps.ItemKeywordsTopSKUs,
+		ItemKeywordsSKUAllowlist: mps.ItemKeywordsSKUAllowlist,
+		ItemKeywordsMaxPages:     mps.ItemKeywordsMaxPages,
+		ItemKeywordsTTLDays:      mps.ItemKeywordsTTLDays,
 		OnProgress: func() func(string) {
 			var n int
 			start := time.Now()
@@ -214,13 +233,16 @@ func main() {
 	dllog.Done(result.Duration,
 		"phases=%s "+
 			"subjects=%d (fresh=%v) matched=%d ambiguous=%d unmatched=%d daily=%d items=%d sellers=%d keywords=%d "+
-			"categories=%d subjects_link=%d cat_daily=%d cat_sellers=%d aliases=%d errors=%d "+
+			"categories=%d subjects_link=%d cat_daily=%d cat_sellers=%d aliases=%d "+
+			"kw_words=%d kw_rows=%d item_skus=%d item_kw=%d item_pos=%d item_vis=%d errors=%d "+
 			"disabled=[%s] ttl_skipped=[%s]",
 		phaseSet.Label(),
 		result.SubjectsLoaded, result.SubjectsFresh, result.Matched, result.Ambiguous,
 		result.Unmatched, result.DailyRows, result.ItemRows, result.SellerRows, result.KeywordRows,
 		result.CategoryRows, result.SubjectCategoryRows, result.CategoryDailyRows,
-		result.CategorySellerRows, result.CategoryAliasRows, result.Errors,
+		result.CategorySellerRows, result.CategoryAliasRows,
+		result.KeywordWords, result.KeywordFreqRows, result.ItemSkus,
+		result.ItemKeywordRows, result.ItemKeywordPosRows, result.ItemVisibilityRows, result.Errors,
 		strings.Join(result.PhasesDisabled, ", "), strings.Join(result.PhasesTTLSkipped, ", "))
 
 	if err != nil {
@@ -248,5 +270,26 @@ func (f *repeatableFlag) String() string { return strings.Join(*f, ", ") }
 
 func (f *repeatableFlag) Set(v string) error {
 	*f = append(*f, v)
+	return nil
+}
+
+// repeatableInt64Flag — повторяемый числовой флаг (--allow-sku 1 --allow-sku 2
+// → [1, 2]); клона repeatableFlag для nm_id (P5).
+type repeatableInt64Flag []int64
+
+func (f *repeatableInt64Flag) String() string {
+	parts := make([]string, len(*f))
+	for i, v := range *f {
+		parts[i] = fmt.Sprint(v)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (f *repeatableInt64Flag) Set(v string) error {
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return fmt.Errorf("--allow-sku: %q — ожидается целочисленный nm_id: %w", v, err)
+	}
+	*f = append(*f, n)
 	return nil
 }

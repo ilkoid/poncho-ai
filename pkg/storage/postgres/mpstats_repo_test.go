@@ -23,6 +23,12 @@ import (
 
 const mpsTestSubjectID = int64(900000001) // вне диапазона реальных id MPStats
 
+// Тестовые nm фазы D2 (P5): вне диапазона реальных nmId WB.
+const (
+	mpsTestD2Nm1 = int64(990000000001)
+	mpsTestD2Nm2 = int64(990000000002)
+)
+
 func newPgMpStatsTestRepo(t *testing.T) (*PgMpStatsRepo, *Pool) {
 	t.Helper()
 	if !pgEnabled() {
@@ -67,6 +73,12 @@ func mpsTestCleanup(t *testing.T, pool *Pool) {
 		{`DELETE FROM mpstats_category_aliases WHERE promo_path LIKE 'TEST-MPS-CAT-A%'`, nil},
 		// Журнал прогонов (P4.2-тест): строки с тестовым маркером набора.
 		{`DELETE FROM mpstats_runs WHERE phase_set = 'TEST-MPS-P42'`, nil},
+		// Фазы D (P5): маркерные слова/тестовые nm + строки operational_sales.
+		{`DELETE FROM mpstats_keyword_frequency WHERE keyword LIKE 'TEST-MPS-D1-%'`, nil},
+		{`DELETE FROM mpstats_item_keywords WHERE nm_id IN ($1, $2)`, []any{mpsTestD2Nm1, mpsTestD2Nm2}},
+		{`DELETE FROM mpstats_item_keyword_positions WHERE nm_id IN ($1, $2)`, []any{mpsTestD2Nm1, mpsTestD2Nm2}},
+		{`DELETE FROM mpstats_item_visibility_daily WHERE nm_id IN ($1, $2)`, []any{mpsTestD2Nm1, mpsTestD2Nm2}},
+		{`DELETE FROM public.operational_sales WHERE sale_id LIKE 'TEST-MPS-D2-%'`, nil},
 	} {
 		if _, err := pool.DB().Exec(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Errorf("cleanup [%s]: %v", stmt.sql, err)
@@ -908,7 +920,7 @@ func TestPgMpStatsRepo_PhaseSnapshotsAndRunColumn(t *testing.T) {
 	// Живая тест-БД может содержать строки прошлых смоуков вне маркера
 	// TEST-MPS — «таблицы фаз пусты» тут не гарантировать. Проверяем
 	// инварианты карты, не зависящие от содержимого: ключи — из реестра
-	// фаз P4.1 + subjects, все значения — даты YYYY-MM-DD (не пустые).
+	// фаз P4.1 + P5 + subjects, все значения — даты YYYY-MM-DD (не пустые).
 	snaps, err := repo.LoadPhaseSnapshots(ctx)
 	if err != nil {
 		t.Fatalf("LoadPhaseSnapshots: %v", err)
@@ -917,6 +929,9 @@ func TestPgMpStatsRepo_PhaseSnapshotsAndRunColumn(t *testing.T) {
 		"subjects": true, "subjects_by_date": true, "items": true, "sellers": true,
 		"keywords": true, "categories_list": true, "subject_categories": true,
 		"category_daily": true, "category_sellers": true,
+		// Фазы D (P5): 4 новых ключа срезов.
+		"keyword_frequency": true, "item_keywords": true,
+		"item_keyword_positions": true, "item_visibility_daily": true,
 	}
 	for k, v := range snaps {
 		if !validKeys[k] {
@@ -981,5 +996,297 @@ func TestPgMpStatsRepo_PhaseSnapshotsAndRunColumn(t *testing.T) {
 	}
 	if len(snapsJSON) != 2 || snapsJSON["subjects_by_date"] != dailyAt || snapsJSON["sellers"] != dailyAt {
 		t.Errorf("phase_snapshots = %v, want {subjects_by_date,sellers}=%s", snapsJSON, dailyAt)
+	}
+}
+
+// TestPgMpStatsRepo_PhaseDKeywordFrequency — фаза D1 (P5): upsert ряда слова,
+// TTL-гейт KeywordFrequencyStaleSince (MAX(fetched_at) per word), seed из
+// снапшотов P3 (свежайший срез предмета, ROW_NUMBER по count desc).
+func TestPgMpStatsRepo_PhaseDKeywordFrequency(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	// До записи слово stale (строки нет).
+	stale, err := repo.KeywordFrequencyStaleSince(ctx,
+		[]string{"TEST-MPS-D1-перчатки", "TEST-MPS-D1-нет-строки"}, time.Now().Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 2 {
+		t.Fatalf("пустая таблица: stale=%v, want оба слова", stale)
+	}
+
+	// Ряд слова: 3 точки; fetched_at=now() проставляет upsert.
+	rows := []mpstats.KeywordFrequencyRow{
+		{Date: "2026-11-23", Frequency: mpstats.NumOf(100)},
+		{Date: "2026-11-30", Frequency: mpstats.NumOf(150)},
+		{Date: "2026-12-07", Frequency: mpstats.NumOf(200)},
+	}
+	if n, err := repo.SaveKeywordFrequency(ctx, "TEST-MPS-D1-перчатки", rows); err != nil || n != 3 {
+		t.Fatalf("SaveKeywordFrequency: n=%d err=%v", n, err)
+	}
+	// Идемпотентность: повторная запись — upsert, не дубли.
+	if n, err := repo.SaveKeywordFrequency(ctx, "TEST-MPS-D1-перчатки", rows); err != nil || n != 3 {
+		t.Fatalf("повтор SaveKeywordFrequency: n=%d err=%v", n, err)
+	}
+	var cnt int
+	if err := pool.DB().QueryRow(ctx,
+		`SELECT count(*) FROM mpstats_keyword_frequency WHERE keyword = 'TEST-MPS-D1-перчатки'`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 3 {
+		t.Errorf("строк ряда = %d, want 3 (upsert идемпотентен)", cnt)
+	}
+
+	// TTL: записанное слово fresh при cutoff=now-7д; второе (без строки) stale.
+	stale, err = repo.KeywordFrequencyStaleSince(ctx,
+		[]string{"TEST-MPS-D1-перчатки", "TEST-MPS-D1-нет-строки"}, time.Now().Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 1 || stale[0] != "TEST-MPS-D1-нет-строки" {
+		t.Errorf("TTL после записи: stale=%v, want только слово без строки", stale)
+	}
+	// Cutoff в будущем — обе stale (fetched_at < cutoff).
+	stale, err = repo.KeywordFrequencyStaleSince(ctx,
+		[]string{"TEST-MPS-D1-перчатки"}, time.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 1 {
+		t.Errorf("cutoff в будущем: stale=%v, want слово протухшим", stale)
+	}
+
+	// Срез фазы D1 в карте phase_snapshots: MAX(date) ряда тестового слова.
+	snaps, err := repo.LoadPhaseSnapshots(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snaps["keyword_frequency"]; got != "2026-12-07" {
+		t.Errorf("срез keyword_frequency = %q, want 2026-12-07 (карта: %v)", got, snaps)
+	}
+
+	// Seed: свежайший срез предмета P3, топ-2 по count; старый срез не участвует.
+	insertKw := func(snapshot string, word string, count int64) {
+		raw, _ := json.Marshal(map[string]any{"word": word, "count": count})
+		_, err := pool.DB().Exec(ctx, `
+			INSERT INTO mpstats_subject_keywords (subject_id, snapshot_date, keyword, count, wb_count, raw)
+			VALUES ($1, $2, $3, $4, 0, $5)`,
+			mpsTestSubjectID, snapshot, word, count, string(raw))
+		if err != nil {
+			t.Fatalf("insert seed keyword %s: %v", word, err)
+		}
+	}
+	insertKw("2026-11-01", "TEST-MPS-D1-старое", 999) // старый срез — не участвует
+	insertKw("2026-12-07", "TEST-MPS-D1-б", 50)
+	insertKw("2026-12-07", "TEST-MPS-D1-а", 100)
+	insertKw("2026-12-07", "TEST-MPS-D1-в", 10)
+	seed, err := repo.LoadFrequencySeed(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range seed {
+		if s.SubjectID == mpsTestSubjectID {
+			got = append(got, s.Word)
+		}
+	}
+	if len(got) != 2 || got[0] != "TEST-MPS-D1-а" || got[1] != "TEST-MPS-D1-б" {
+		t.Errorf("seed топ-2 по count из свежего среза: %v, want [а, б]", got)
+	}
+}
+
+// TestPgMpStatsRepo_PhaseDItemKeywords — фаза D2 (P5): фокус из
+// public.operational_sales (Σfor_pay нетто, окно sale_date), TTL per SKU,
+// снапшоты слов/позиций и поток видимости (auto=0 → ad_* NULL, N1;
+// nullable → NULL, R4).
+func TestPgMpStatsRepo_PhaseDItemKeywords(t *testing.T) {
+	repo, pool := newPgMpStatsTestRepo(t)
+	mpsTestReset(t, pool)
+	ctx := context.Background()
+
+	// operational_sales: nm1 = +1000 нетто, nm2 = −500 (возврат R*); строка
+	// вне окна не участвует. Вставляем маркерные sale_id.
+	insertOp := func(saleID string, nm int64, forPay float64, saleDate string) {
+		_, err := pool.DB().Exec(ctx, `
+			INSERT INTO public.operational_sales (sale_id, sale_date, nm_id, for_pay)
+			VALUES ($1, $2, $3, $4)`, saleID, saleDate, nm, forPay)
+		if err != nil {
+			t.Fatalf("insert operational_sales %s: %v", saleID, err)
+		}
+	}
+	insertOp("TEST-MPS-D2-1", mpsTestD2Nm1, 1000, "2026-12-01 10:00:00")
+	insertOp("TEST-MPS-D2-2", mpsTestD2Nm1, -200, "2026-12-02 11:00:00")  // нетто nm1 = 800
+	insertOp("TEST-MPS-D2-3", mpsTestD2Nm2, -500, "2026-12-03 12:00:00")  // возврат R*
+	insertOp("TEST-MPS-D2-4", mpsTestD2Nm2, 10000, "2026-10-01 00:00:00") // вне окна
+	focus, err := repo.LoadFocusSKUs(ctx, 2, "2026-11-10", "2026-12-07")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(focus) != 2 || focus[0].NmID != mpsTestD2Nm1 || focus[0].Weight != 800 ||
+		focus[1].NmID != mpsTestD2Nm2 || focus[1].Weight != -500 {
+		t.Fatalf("фокус по Σfor_pay окна: %+v, want nm1=800 (нетто с R*) и nm2=-500 (возврат)", focus)
+	}
+
+	// TTL: SKU без снапшота stale.
+	stale, err := repo.ItemKeywordsStaleSince(ctx,
+		[]int64{mpsTestD2Nm1, mpsTestD2Nm2}, time.Now().Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 2 {
+		t.Fatalf("без снапшотов оба stale: %v", stale)
+	}
+
+	// Снапшот слов SKU: слово с auto-объектом и слово с auto=0 (N1) +
+	// nullable avg_organic_position (R4) + words_total/pages_fetched.
+	snap := "2026-12-07"
+	adType := "b"
+	words := []mpstats.ItemKeywordRow{
+		{
+			NmID: mpsTestD2Nm1, SnapshotDate: snap, Query: "TEST-MPS слово-объект",
+			Count: mpstats.NumOf(100), WBCount: mpstats.NumOf(500), WBClusterCount: mpstats.NumOf(30),
+			TotalFound: mpstats.NumOf(2400), AvgPosition: mpstats.NumOf(2), AvgAdPosition: mpstats.NumOf(2),
+			AvgOrganicPosition: mpstats.NumPtrOf(5), ResultAvgPosition: mpstats.NumOf(2),
+			Opencard: mpstats.NumOf(100), Addtocard: mpstats.NumOf(10), Opentocart: mpstats.NumOf(1),
+			Itemwithorder: mpstats.NumOf(3), Conversion: mpstats.NumOf(30), Subjectwithorder: mpstats.NumOf(2),
+			WordsTotal: 610, PagesFetched: 2,
+			Dates: map[string]mpstats.ItemKeywordDatePoint{
+				"2026-12-06": {
+					Position: 2, Auto: mpstats.AdAutoOf(50, "b", 3), // объект → ad_*
+					OrganicPosition: mpstats.NumPtrOf(119),
+					WBCount:         mpstats.NumOf(42316), WBClusterCount: mpstats.NumOf(33),
+					TotalFound: mpstats.NumOf(2403), Traffic: mpstats.NumOf(316.3),
+				},
+			},
+		},
+		{
+			NmID: mpsTestD2Nm1, SnapshotDate: snap, Query: "TEST-MPS слово-ноль",
+			Count: mpstats.NumOf(0), AvgPosition: mpstats.NumOf(7), ResultAvgPosition: mpstats.NumOf(7),
+			// AvgOrganicPosition не задан → NULL (R4).
+			WordsTotal: 610, PagesFetched: 2,
+			Dates: map[string]mpstats.ItemKeywordDatePoint{
+				"2026-12-06": {
+					Position: 7, Auto: mpstats.AdAutoZero(), // auto=0 → ad_* NULL (N1)
+				},
+			},
+		},
+	}
+	if n, err := repo.SaveItemKeywords(ctx, words); err != nil || n != 2 {
+		t.Fatalf("SaveItemKeywords: n=%d err=%v", n, err)
+	}
+
+	// Позиции: развёрнутые dates{} слов (обе формы auto).
+	pos := []mpstats.ItemKeywordPositionRow{
+		{
+			NmID: mpsTestD2Nm1, SnapshotDate: snap, Query: "TEST-MPS слово-объект", Date: "2026-12-06",
+			Position: mpstats.NumOf(2), AdCPM: mpstats.NumPtrOf(50), AdOriginalPosition: mpstats.NumPtrOf(0),
+			AdType: &adType, AdPosition: mpstats.NumPtrOf(3), OrganicPosition: mpstats.NumPtrOf(119),
+			WBCount: mpstats.NumOf(42316), WBClusterCount: mpstats.NumOf(33),
+			TotalFound: mpstats.NumOf(2403), Traffic: mpstats.NumOf(316.3),
+		},
+		{
+			NmID: mpsTestD2Nm1, SnapshotDate: snap, Query: "TEST-MPS слово-ноль", Date: "2026-12-06",
+			Position: mpstats.NumOf(7), // ad_* nil → NULL; organic nil → NULL
+		},
+	}
+	if n, err := repo.SaveItemKeywordPositions(ctx, pos); err != nil || n != 2 {
+		t.Fatalf("SaveItemKeywordPositions: n=%d err=%v", n, err)
+	}
+
+	// Поток видимости SKU.
+	vis := []mpstats.ItemVisibilityRow{
+		{NmID: mpsTestD2Nm1, Date: "2026-12-06", Visibility: mpstats.NumOf(17), Sales: mpstats.NumOf(4),
+			Revenue: mpstats.NumOf(31052), Balance: mpstats.NumOf(1060), IsBalanceCapped: mpstats.NumOf(1),
+			ClientPrice: mpstats.NumOf(7763), WBCount: mpstats.NumOf(42316), TotalFound: mpstats.NumOf(69612),
+			AvgPosition: mpstats.NumOf(168), Traffic: mpstats.NumOf(316.3)},
+	}
+	if n, err := repo.SaveItemVisibilityDaily(ctx, vis); err != nil || n != 1 {
+		t.Fatalf("SaveItemVisibilityDaily: n=%d err=%v", n, err)
+	}
+
+	// Сверка NULL-семантики: слово-ноль → ad_* NULL И avg_organic_position NULL;
+	// слово-объект → ad_type='b', cpm=50, organic_position=119.
+	var n0 int
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT count(*) FROM mpstats_item_keywords
+		WHERE nm_id = $1 AND query = 'TEST-MPS слово-ноль'
+		  AND avg_organic_position IS NULL AND words_total = 610 AND pages_fetched = 2`,
+		mpsTestD2Nm1).Scan(&n0); err != nil {
+		t.Fatal(err)
+	}
+	if n0 != 1 {
+		t.Error("слово-ноль: avg_organic_position обязан быть NULL (R4), words_total/pages_fetched записаны")
+	}
+	var adTypeDB *string
+	var adCPM, adOrigPos, adPos, organicPos *float64
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT ad_type, ad_cpm, ad_original_position, organic_position
+		FROM mpstats_item_keyword_positions
+		WHERE nm_id = $1 AND query = 'TEST-MPS слово-объект'`,
+		mpsTestD2Nm1).Scan(&adTypeDB, &adCPM, &adOrigPos, &organicPos); err != nil {
+		t.Fatal(err)
+	}
+	if adTypeDB == nil || *adTypeDB != "b" || adCPM == nil || *adCPM != 50 || organicPos == nil || *organicPos != 119 {
+		t.Errorf("позиция auto-объекта: type=%v cpm=%v organic=%v", adTypeDB, adCPM, organicPos)
+	}
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT ad_type, ad_cpm, ad_original_position, ad_position, organic_position
+		FROM mpstats_item_keyword_positions
+		WHERE nm_id = $1 AND query = 'TEST-MPS слово-ноль'`,
+		mpsTestD2Nm1).Scan(&adTypeDB, &adCPM, &adOrigPos, &adPos, &organicPos); err != nil {
+		t.Fatal(err)
+	}
+	if adTypeDB != nil || adCPM != nil || adOrigPos != nil || adPos != nil || organicPos != nil {
+		t.Errorf("позиция auto=0: ВСЕ ad_* и organic NULL (N1): type=%v cpm=%v orig=%v pos=%v org=%v",
+			adTypeDB, adCPM, adOrigPos, adPos, organicPos)
+	}
+
+	// TTL: снапшот сегодняшний → SKU fresh при cutoff=now-7д.
+	stale, err = repo.ItemKeywordsStaleSince(ctx,
+		[]int64{mpsTestD2Nm1, mpsTestD2Nm2}, time.Now().Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stale) != 1 || stale[0] != mpsTestD2Nm2 {
+		t.Errorf("TTL после снапшота: stale=%v, want только nm2", stale)
+	}
+
+	// Срезы фаз D2: 3 ключа таблиц этого теста (ключ keyword_frequency
+	// проверяется в тесте D1 — reset между тестами чистит его данные).
+	snaps, err := repo.LoadPhaseSnapshots(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"item_keywords", "item_keyword_positions", "item_visibility_daily"} {
+		if _, ok := snaps[k]; !ok {
+			t.Errorf("срез фазы %q отсутствует (карта: %v)", k, snaps)
+		}
+	}
+	if snaps["item_keywords"] != snap || snaps["item_visibility_daily"] != "2026-12-06" {
+		t.Errorf("срезы D: item_keywords=%v visibility=%v, want %s/2026-12-06",
+			snaps["item_keywords"], snaps["item_visibility_daily"], snap)
+	}
+
+	// SaveRun: 6 новых счётчиков D пишутся (NOT NULL значений не требуем —
+	// колонки NULL-able для строк до P5; здесь просто INSERT со значениями).
+	if err := repo.SaveRun(ctx, mpstats.RunLog{
+		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(),
+		PhaseSet: "TEST-MPS-P42", D1: "2026-11-10", D2: snap, Status: "ok",
+		KeywordWords: 1, KeywordFreqRows: 3, ItemSkus: 1,
+		ItemKeywordRows: 2, ItemKeywordPosRows: 2, ItemVisibilityRows: 1,
+	}); err != nil {
+		t.Fatalf("SaveRun со счётчиками D: %v", err)
+	}
+	var kwWords, itemSkus *int
+	if err := pool.DB().QueryRow(ctx, `
+		SELECT keyword_words, item_skus FROM mpstats_runs
+		WHERE phase_set = 'TEST-MPS-P42' AND keyword_words IS NOT NULL`,
+	).Scan(&kwWords, &itemSkus); err != nil {
+		t.Fatal(err)
+	}
+	if kwWords == nil || *kwWords != 1 || itemSkus == nil || *itemSkus != 1 {
+		t.Errorf("счётчики D в журнале: kw_words=%v item_skus=%v", kwWords, itemSkus)
 	}
 }

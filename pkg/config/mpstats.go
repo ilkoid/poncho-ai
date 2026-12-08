@@ -35,6 +35,15 @@ package config
 //	    - "Аксессуары/Перчатки и варежки"
 //	  categories_ttl_days: 7     # справочник категорий раз в неделю
 //	  subject_categories_ttl_days: 7  # мост «предмет → категории» раз в неделю
+//	  # --- блок D (P5): семантика поиска ---
+//	  keywords_watchlist: []         # целевые слова D1 поверх seed-топов
+//	  keyword_seed_top_per_subject: 3
+//	  keywords_max_words: 600
+//	  keyword_frequency_ttl_days: 7
+//	  item_keywords_top_skus: 200
+//	  item_keywords_sku_allowlist: []
+//	  item_keywords_max_pages: 2
+//	  item_keywords_ttl_days: 7
 //	  subject_overrides:        # наш subject_name → id предмета MPStats (решение коллизий)
 //	    "Футболки": 247
 type MpStatsConfig struct {
@@ -110,6 +119,44 @@ type MpStatsConfig struct {
 	// SubjectCategoriesTTLDays — частота перекачки моста «предмет → категории»
 	// (default 7; полный список, история срезов).
 	SubjectCategoriesTTLDays int `yaml:"subject_categories_ttl_days"`
+
+	// --- Блок D (P5, kb/54): семантика поиска (план §5). ---
+
+	// KeywordsWatchlist — целевые слова фазы D1 поверх автотопов предметов
+	// (seed = watchlist ∪ топ-K слов снапшотов P3). Дефолта НЕТ (пусто =
+	// только автотопы; seed работает и без watchlist). CLI --allow-keyword
+	// ДОБАВЛЯЕТ к списку.
+	KeywordsWatchlist []string `yaml:"keywords_watchlist"`
+
+	// KeywordSeedTopPerSubject — топ-K слов предмета из свежайшего снапшота
+	// mpstats_subject_keywords в seed D1 (default 3).
+	KeywordSeedTopPerSubject int `yaml:"keyword_seed_top_per_subject"`
+
+	// KeywordsMaxWords — глобальный кап слов D1 (default 600): watchlist
+	// первыми, автотопы добираются round-robin по предметам (ниши не
+	// выкидываются). Первый прогон = полный кап одним прогоном (~600 запросов).
+	KeywordsMaxWords int `yaml:"keywords_max_words"`
+
+	// KeywordFrequencyTTLDays — перекачка слова, если ряд старше (default 7 —
+	// родной шаг метрики недельный, точки по понедельникам).
+	KeywordFrequencyTTLDays int `yaml:"keyword_frequency_ttl_days"`
+
+	// ItemKeywordsTopSKUs — кап фокус-набора D2 по Σ(for_pay) окна из
+	// public.operational_sales (default 200; эвристика выбора, не метрика).
+	ItemKeywordsTopSKUs int `yaml:"item_keywords_top_skus"`
+
+	// ItemKeywordsSKUAllowlist — доп. SKU поверх топа (в конец, Weight=0).
+	// Дефолта НЕТ; CLI --allow-sku ДОБАВЛЯЕТ к списку.
+	ItemKeywordsSKUAllowlist []int64 `yaml:"item_keywords_sku_allowlist"`
+
+	// ItemKeywordsMaxPages — потолок страниц по 500 на SKU (default 2 → скоуп
+	// «топ-1000 слов SKU по count», документированная граница — прецедент P3).
+	ItemKeywordsMaxPages int `yaml:"item_keywords_max_pages"`
+
+	// ItemKeywordsTTLDays — перекачка SKU, если снапшот старше (default 7:
+	// ответ несёт всё окно 28д по дням — недельный прогон сохраняет дневную
+	// гранулярность позиций, ежедневный — 96% повторов впустую).
+	ItemKeywordsTTLDays int `yaml:"item_keywords_ttl_days"`
 
 	// SubjectOverrides решает коллизии матчинга «наш subject_name → id MPStats»
 	// (одно базовое имя в разных категориях MPStats).
@@ -203,6 +250,26 @@ func (c MpStatsConfig) GetDefaults() MpStatsConfig {
 	}
 	if r.SubjectCategoriesTTLDays <= 0 {
 		r.SubjectCategoriesTTLDays = 7
+	}
+	// Блок D (P5): дефолты из плана §5; списки (watchlist/allowlist) дефолта
+	// не имеют — пусто = только автотопы/топ (наполнение — решение владельца).
+	if r.KeywordSeedTopPerSubject <= 0 {
+		r.KeywordSeedTopPerSubject = 3
+	}
+	if r.KeywordsMaxWords <= 0 {
+		r.KeywordsMaxWords = 600
+	}
+	if r.KeywordFrequencyTTLDays <= 0 {
+		r.KeywordFrequencyTTLDays = 7
+	}
+	if r.ItemKeywordsTopSKUs <= 0 {
+		r.ItemKeywordsTopSKUs = 200
+	}
+	if r.ItemKeywordsMaxPages <= 0 {
+		r.ItemKeywordsMaxPages = 2
+	}
+	if r.ItemKeywordsTTLDays <= 0 {
+		r.ItemKeywordsTTLDays = 7
 	}
 	return r
 }

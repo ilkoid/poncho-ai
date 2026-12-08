@@ -392,6 +392,113 @@ COMMENT ON TABLE mpstats_category_aliases IS
     'Промо-алиасы категорий (наша деривация, НЕ данные API): clean_path = наибольший суффикс promo_path (по сегментам «/»), присутствующий в словаре mpstats_categories; NULL = промо-ветка без чистого соответствия. Источник promo_path — distinct mpstats_subject_items.raw->>''category'' (промо-разметка витрины «Акции/...» и т.п.); raw предметов НЕ изменяется (базовый вариант Требования 3-а сохранён). Пересчёт при каждом обновлении словаря (фаза C1 загрузчика, 0 запросов API); вес алиасов в аналитике = только нормализация, не метрика (план P4 kb/48)'
 `
 
+// ============================================================================
+// Фазы D (P5, kb/54): семантика поиска — частотность слов + запросы/позиции
+// фокус-SKU. Источник: /keywords/frequency (GET), /items/{nmId}/keywords
+// (POST, AG-Grid). Типизированная репликация без raw-JSONB (план §7.2).
+// ============================================================================
+
+const mpstatsKeywordFrequencyTableSQL = `
+-- Ряд частотности слова (фаза D1, GET /keywords/frequency). Полная история
+-- с 09.2022, НЕДЕЛЬНЫЙ шаг (проба 08.12: 217+ точек, свежая = вчера);
+-- d1/d2 ручка не принимает. Ряд слова переписывается целиком при каждом
+-- обновлении (upsert точек; fetched_at — маркер свежести СЛОВА для TTL).
+CREATE TABLE IF NOT EXISTS mpstats_keyword_frequency (
+    keyword     TEXT   NOT NULL,
+    date        DATE   NOT NULL,
+    frequency   BIGINT,               -- частотность слова на дату (шкала провайдера, RAW)
+    fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (keyword, date)
+);
+
+COMMENT ON TABLE mpstats_keyword_frequency IS
+    'Ряд частотности слова MPStats (RAW, фаза D1 /keywords/frequency, план P5 kb/54): точка = частотность слова на дату, НЕДЕЛЬНЫЙ шаг (точки по понедельникам, проба freq 08.12), полная история с 09.2022 (217+ точек), свежая точка = вчера; окно вызова (d1/d2) у ручки НЕТ. Ряд слова переписывается целиком при каждом обновлении — провайдерский канон истории (точки прошлого могут ретроспективно исправляться: upsert). sum(frequency) по ОДНОМУ слову за окно осмыслен (еженедельные точки); суммирование РАЗНЫХ слов запрещено (шкалы слов несопоставимы), динамика слова — серия точек, не поток снапшотов. Seed D1 = keywords_watchlist ∪ топ-K слов предметов из снапшотов P3 (mpstats_subject_keywords, round-robin кап keywords_max_words — ниши не выкидываются); fetched_at = MAX по слову — TTL-гейт фазы (keyword_frequency_ttl_days, default 7д = родной шаг метрики). Первый прогон = полный кап одним прогоном (~600 запросов), далее ~600/нед (N6 kb/54)'
+`
+
+const mpstatsItemKeywordsTableSQL = `
+-- Слова SKU: снапшот «на snapshot_date» (фаза D2, POST /items/{nmId}/keywords,
+-- sortModel count desc, окно 28д). Зерно (nm_id, snapshot_date, query) —
+-- история снапшотов НЕ затирается (клон предметных *_items).
+CREATE TABLE IF NOT EXISTS mpstats_item_keywords (
+    nm_id               BIGINT NOT NULL,
+    snapshot_date       DATE   NOT NULL,
+    query               TEXT   NOT NULL,
+    query_cluster       TEXT,
+    count               BIGINT,          -- внутренний индекс MPStats (шкала не документирована)
+    wb_count            BIGINT,
+    wb_cluster_count    BIGINT,          -- живое поле, в спеке-примере отсутствует (пробы 08.12)
+    total_found         BIGINT,
+    avg_position        NUMERIC(10,2),
+    avg_ad_position     NUMERIC(10,2),
+    avg_organic_position NUMERIC(10,2),  -- NULL = нет органических показов (null ≠ 0, R4)
+    result_avg_position NUMERIC(10,2),   -- семантика не документирована (R3)
+    opencard            BIGINT,
+    addtocard           BIGINT,
+    opentocart          BIGINT,
+    itemwithorder       BIGINT,
+    conversion          INTEGER,         -- 0..100, самостоятельная метрика
+    subjectwithorder    INTEGER,         -- неаддитивен (прецедент P3)
+    words_total         INTEGER,         -- total ручки: всего слов SKU (фиксация скоупа)
+    pages_fetched       SMALLINT,        -- страниц по 500 выкачано (скоуп: топ-1000 при 2)
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (nm_id, snapshot_date, query)
+);
+
+COMMENT ON TABLE mpstats_item_keywords IS
+    'Поисковые слова КОНКРЕТНОГО SKU MPStats (RAW, фаза D2 /items/{nmId}/keywords, снапшоты на snapshot_date=d2 вызова, окно метрик 28д — параметры d1/d2 вызова): строки = агрегаты слова В ПРЕДЕЛАХ SKU за окно; sum() по snapshot_date ЗАПРЕЩЁН (окна соседних снапшотов перекрываются — ранжирование, не поток); воронка (opencard ≥ addtocard ≥ itemwithorder) — в пределах SKU. count — внутренний индекс MPStats (им ранжируется выдача), wb_count — «частотность на WB»: шкалы несопоставимы (kb/47). avg_organic_position NULL = не было органических показов (≠ 0, аудит kb/54 N1/R4). Скоуп выкачки: топ-N слов по count (N = pages_fetched × 500 ≤ item_keywords_max_pages × 500, default 1000 — известный край, прецедент P3; words_total = полное число слов SKU по ручке — доля покрытия = count строк снапшота/words_total). Состав хранится типизированно БЕЗ raw (R2: schema drift ловится золотой фикстурой тестов, сверка ключей в разведках — норма kb/53). Sparse-позиции по датам — mpstats_item_keyword_positions; дневной поток SKU — mpstats_item_visibility_daily. Фокус-SKU прогона — топ по Σfor_pay окна из public.operational_sales (ЭВРИСТИКА выбора, не хранится; kb/54 N2)'
+`
+
+const mpstatsItemKeywordPositionsTableSQL = `
+-- Sparse-позиции слова SKU по датам окна (развёрнутый dates{} слова ответа
+-- D2). Снапшот на snapshot_date; точка = позиция слова в выдаче SKU на дату.
+CREATE TABLE IF NOT EXISTS mpstats_item_keyword_positions (
+    nm_id               BIGINT NOT NULL,
+    snapshot_date       DATE   NOT NULL,
+    query               TEXT   NOT NULL,
+    date                DATE   NOT NULL,
+    position            INTEGER,
+    ad_cpm              NUMERIC(12,2),   -- из auto-объекта; NULL при auto=0
+    ad_original_position INTEGER,        -- NULL при auto=0 И при null внутри объекта
+    ad_type             TEXT,            -- NULL при auto=0 (= автокампании нет)
+    ad_position         INTEGER,         -- NULL при auto=0
+    organic_position    INTEGER,         -- NULL = нет органики (null ≠ 0, R4)
+    wb_count            BIGINT,
+    wb_cluster_count    BIGINT,
+    total_found         BIGINT,
+    traffic             NUMERIC(12,2),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (nm_id, snapshot_date, query, date)
+);
+
+COMMENT ON TABLE mpstats_item_keyword_positions IS
+    'Sparse-позиции слов SKU MPStats (RAW, фаза D2: разворот dates{} каждого слова /items/{nmId}/keywords, снапшоты на snapshot_date): точка = позиция слова в выдаче SKU на ДАТУ окна вызова; SPARSE — отсутствие строки на дату ≠ позиция 0 (слово не показывалось/нет данных); позиции РАЗНЫХ снапшотов перекрываются окнами — динамика = серия снапшотов, sum() запрещён. Поле auto ПОЛИМОРФНО (аудит kb/54 N1): ОБЪЕКТ {cpm, original_position, ad_type, ad_position} = активная автокампания (~69% точек) → ad_* заполнены; ЧИСЛО 0 = автокампании нет (~31%) → ВСЕ ad_* NULL — флаг не нужен, заполненность ad_type самодостаточна. original_position бывает null ВНУТРИ объекта (проба 08.12) → ad_original_position NULL. organic_position nullable (null ≠ 0, R4). ad_type — строка-тип кампании (''b'' и т.п., методика не документирована R3)'
+`
+
+const mpstatsItemVisibilityDailyTableSQL = `
+-- Дневной поток видимости SKU (data.dates ответа D2): ПОТОК last-write-wins,
+-- окна соседних снапшотов перекрываются (не снапшот: при дрейфе значений
+-- между снапшотами хранится «что сказал API последним» — план P5 §11.2).
+CREATE TABLE IF NOT EXISTS mpstats_item_visibility_daily (
+    nm_id            BIGINT NOT NULL,
+    date             DATE   NOT NULL,
+    visibility       NUMERIC(14,4),
+    sales            BIGINT,
+    revenue          NUMERIC(20,2),
+    balance          BIGINT,
+    is_balance_capped BOOLEAN,
+    client_price     NUMERIC(12,2),
+    wb_count         BIGINT,
+    total_found      BIGINT,
+    avg_position     NUMERIC(10,2),
+    traffic          NUMERIC(12,2),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (nm_id, date)
+);
+
+COMMENT ON TABLE mpstats_item_visibility_daily IS
+    'Дневная видимость КОНКРЕТНОГО SKU MPStats (RAW, фаза D2: data.dates /items/{nmId}/keywords) — ПОТОК last-write-wins (PK nm_id+date): строки каждого дня = срез видимости SKU на дату (visibility/sales/revenue/balance/...); окно вызова 28д — окна соседних прогонов перекрываются, повторные прогоны upsert-ят те же даты; это НЕ снапшот: при дрейфе значений между прогонами хранится последняя версия (таблица отвечает «что говорит API сейчас», история срезов — в mpstats_item_keywords/_positions). visibility/total_found/wb_count — шкалы провайдера (RAW без интерпретации, методика не документирована); revenue/client_price — RUB по умолчанию (методика провайдера); is_balance_capped=true — оценка остатка обрезана сверху (как в mpstats_subject_items). TTL фазы D2 (item_keywords_ttl_days, default 7д) — по MAX(snapshot_date) mpstats_item_keywords: недельный прогон сохраняет дневную гранулярность без 96% повторов (план §7.3)'
+`
+
 // Журнал прогонов (P4.1, kb/49 F3): единственный машинно-читаемый источник
 // «какие фазы шли в прогоне» — полнота срезов проверяется по нему, а не по
 // логам. Пишется в конце прогона в любом исходе (--dry-run/--mock не пишут).
@@ -438,6 +545,48 @@ COMMENT ON COLUMN mpstats_runs.phase_snapshots IS
     'фактический срез фаз на момент записи: {фаза: ''YYYY-MM-DD''} по MAX(snapshot_date/period_date) таблиц фазы; ключ subjects = справочник (фаза A, по MAX(updated_at) МСК); пустая таблица фазы → ключа нет; NULL = колонка до P4.2, срезы не собраны (ошибка) или таблицы фаз пусты; MAX — верхняя граница свежести, не гарантия полноты окна (P4.2, kb/51)'
 `
 
+// Счётчики фаз D (P5, kb/54): прод-таблица уже существует с данными —
+// идемпотентный ALTER (все 6 колонок одним statement), НЕ пересоздание.
+const mpstatsRunsPhaseDColumnsSQL = `
+ALTER TABLE mpstats_runs
+    ADD COLUMN IF NOT EXISTS keyword_words INT,
+    ADD COLUMN IF NOT EXISTS keyword_freq_rows INT,
+    ADD COLUMN IF NOT EXISTS item_skus INT,
+    ADD COLUMN IF NOT EXISTS item_keyword_rows INT,
+    ADD COLUMN IF NOT EXISTS item_keyword_pos_rows INT,
+    ADD COLUMN IF NOT EXISTS item_visibility_rows INT;
+`
+
+const mpstatsRunsPhaseDCommentSQL = `
+COMMENT ON COLUMN mpstats_runs.keyword_words IS
+    'фаза D1 (keyword_frequency, P5): сколько СЛОВ ряда частотности перекачано в прогоне (TTL-гейт скипает свежие; счётчик 0 = фаза скипнута набором/все свежи/seed пуст)'
+`
+
+const mpstatsRunsKeywordFreqRowsCommentSQL = `
+COMMENT ON COLUMN mpstats_runs.keyword_freq_rows IS
+    'фаза D1: сколько ТОЧЕК ряда частотности upsert-нуто (слов × точек истории ~217)'
+`
+
+const mpstatsRunsItemSkusCommentSQL = `
+COMMENT ON COLUMN mpstats_runs.item_skus IS
+    'фаза D2 (item_keywords, P5): сколько SKU фокус-набора перекачано (фокус = топ item_keywords_top_skus по Σfor_pay окна ∪ allow-list; TTL-гейт скипает свежие)'
+`
+
+const mpstatsRunsItemKeywordRowsCommentSQL = `
+COMMENT ON COLUMN mpstats_runs.item_keyword_rows IS
+    'фаза D2: строк слов SKU (снапшот mpstats_item_keywords, ≤ pages×500 на SKU)'
+`
+
+const mpstatsRunsItemKeywordPosRowsCommentSQL = `
+COMMENT ON COLUMN mpstats_runs.item_keyword_pos_rows IS
+    'фаза D2: sparse-позиций слов SKU (mpstats_item_keyword_positions, разворот dates{})'
+`
+
+const mpstatsRunsItemVisibilityRowsCommentSQL = `
+COMMENT ON COLUMN mpstats_runs.item_visibility_rows IS
+    'фаза D2: строк дневного потока видимости SKU (mpstats_item_visibility_daily, ~28 дней на SKU)'
+`
+
 // initMpStatsSchema создаёт mpstats-таблицы. Каждый DDL — отдельный Exec
 // (паттерн fsa_schema.go; pgx не парсит multi-statement с выражениями).
 func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
@@ -460,12 +609,25 @@ func initMpStatsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"mpstats_category_daily", mpstatsCategoryDailyTableSQL},
 		{"mpstats_category_sellers", mpstatsCategorySellersTableSQL},
 		{"mpstats_category_aliases", mpstatsCategoryAliasesTableSQL},
+		// Фазы D (P5, kb/54): семантика поиска.
+		{"mpstats_keyword_frequency", mpstatsKeywordFrequencyTableSQL},
+		{"mpstats_item_keywords", mpstatsItemKeywordsTableSQL},
+		{"mpstats_item_keyword_positions", mpstatsItemKeywordPositionsTableSQL},
+		{"mpstats_item_visibility_daily", mpstatsItemVisibilityDailyTableSQL},
 		// Журнал прогонов (P4.1, kb/49): полнота срезов — машинно проверяемая.
 		{"mpstats_runs", mpstatsRunsTableSQL},
 		{"mpstats_runs_comment", mpstatsRunsCommentSQL},
 		// Срезы фаз (P4.2): идемпотентный ALTER живой таблицы + комментарий.
 		{"mpstats_runs_phase_snapshots", mpstatsRunsPhaseSnapshotsColumnSQL},
 		{"mpstats_runs_phase_snapshots_comment", mpstatsRunsPhaseSnapshotsCommentSQL},
+		// Счётчики фаз D (P5): идемпотентный ALTER живой таблицы + комментарии.
+		{"mpstats_runs_phase_d_columns", mpstatsRunsPhaseDColumnsSQL},
+		{"mpstats_runs_keyword_words_comment", mpstatsRunsPhaseDCommentSQL},
+		{"mpstats_runs_keyword_freq_rows_comment", mpstatsRunsKeywordFreqRowsCommentSQL},
+		{"mpstats_runs_item_skus_comment", mpstatsRunsItemSkusCommentSQL},
+		{"mpstats_runs_item_keyword_rows_comment", mpstatsRunsItemKeywordRowsCommentSQL},
+		{"mpstats_runs_item_keyword_pos_rows_comment", mpstatsRunsItemKeywordPosRowsCommentSQL},
+		{"mpstats_runs_item_visibility_rows_comment", mpstatsRunsItemVisibilityRowsCommentSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
@@ -501,6 +663,11 @@ func grantMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 			"mpstats_category_daily",
 			"mpstats_category_sellers",
 			"mpstats_category_aliases",
+			// Фазы D (P5): семантика поиска — открыты MCP-каналу.
+			"mpstats_keyword_frequency",
+			"mpstats_item_keywords",
+			"mpstats_item_keyword_positions",
+			"mpstats_item_visibility_daily",
 			// Журнал прогонов (P4.1): потребитель проверяет полноту срезов.
 			"mpstats_runs",
 		} {

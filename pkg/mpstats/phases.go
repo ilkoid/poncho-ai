@@ -11,7 +11,7 @@ import (
 // mpstats_runs и внешними системами (ARM_AI) — см. docs/mpstats_api/phase-registry.md.
 type Phase string
 
-// Реестр фаз (8). Фаза A (справочник предметов + матчинг) — НЕ фаза:
+// Реестр фаз (10, P5). Фаза A (справочник предметов + матчинг) — НЕ фаза:
 // исполняется всегда (≈3 запроса, гейт свежести встроен).
 const (
 	PhaseSubjectsByDate    Phase = "subjects_by_date"   // B: subject/by_date
@@ -22,26 +22,36 @@ const (
 	PhaseSubjectCategories Phase = "subject_categories" // C2: subject/categories (мост)
 	PhaseCategoryDaily     Phase = "category_daily"     // C3: category/by_date
 	PhaseCategorySellers   Phase = "category_sellers"   // C3: category/sellers
+	PhaseKeywordFrequency  Phase = "keyword_frequency"  // D1: /keywords/frequency (P5)
+	PhaseItemKeywords      Phase = "item_keywords"      // D2: /items/{nmId}/keywords (P5)
 )
 
-// PhaseSetFull — имя зашитого набора «полный прогон» (все 8 фаз, без скипов).
+// PhaseSetFull — имя зашитого набора «полный прогон» (все 10 фаз, без скипов).
 const PhaseSetFull = "full"
 
-// builtinPhaseSets — canonical-наборы (план P4.1): зашиты в резолвере и
-// доступны даже в конфиге без блока phases — иначе legacy-адаптер
+// builtinPhaseSets — canonical-наборы (план P4.1 + P5 §4): зашиты в резолвере
+// и доступны даже в конфиге без блока phases — иначе legacy-адаптер
 // (categories_enabled=false → nocategories) не работал бы на старых конфигах
 // (золотой кейс 5, phase-registry.md §9) и смоуки требовали бы полного yaml.
 // Блок phases в canonical-конфиге дублирует их 1:1; yaml может ДОБАВЛЯТЬ
-// свои наборы — при совпадении имени приоритет у yaml (расширение).
+// свои наборы — при совпадении имени приоритет у yaml (расширение; потому
+// прод-yaml правится синхронно с этими skip-листами — аудит kb/54 N4).
+// D-пара (P5) — в skip у catchup/nofocus/nocategories (их скоупы и цены не
+// меняются); positions БЕЗ D: «снимок позиций» расширяется на позицию слов
+// наших SKU (TTL-гейт защищает цену: свежее — бесплатно).
 var builtinPhaseSets = map[string][]Phase{
-	"catchup":      {PhaseSubjectsByDate, PhaseItems, PhaseSellers, PhaseKeywords},
-	"positions":    {PhaseSubjectsByDate, PhaseItems, PhaseSellers, PhaseKeywords},
-	"nofocus":      {PhaseSubjectCategories, PhaseCategoryDaily, PhaseCategorySellers},
-	"nocategories": {PhaseCategoriesList, PhaseSubjectCategories, PhaseCategoryDaily, PhaseCategorySellers},
+	"catchup": {PhaseSubjectsByDate, PhaseItems, PhaseSellers, PhaseKeywords,
+		PhaseKeywordFrequency, PhaseItemKeywords},
+	"positions": {PhaseSubjectsByDate, PhaseItems, PhaseSellers, PhaseKeywords},
+	"nofocus": {PhaseSubjectCategories, PhaseCategoryDaily, PhaseCategorySellers,
+		PhaseKeywordFrequency, PhaseItemKeywords},
+	"nocategories": {PhaseCategoriesList, PhaseSubjectCategories, PhaseCategoryDaily, PhaseCategorySellers,
+		PhaseKeywordFrequency, PhaseItemKeywords},
 }
 
 // allPhases — реестр в каноническом порядке (порядок фиксирован: в нём
-// выдаются Disabled() и списки в ошибках резолвера).
+// выдаются Disabled() и списки в ошибках резолвера; канонический порядок =
+// порядок исполнения, D-пара ПОСЛЕ category_sellers — план P5 §4).
 var allPhases = []Phase{
 	PhaseSubjectsByDate,
 	PhaseItems,
@@ -51,6 +61,8 @@ var allPhases = []Phase{
 	PhaseSubjectCategories,
 	PhaseCategoryDaily,
 	PhaseCategorySellers,
+	PhaseKeywordFrequency,
+	PhaseItemKeywords,
 }
 
 // AllPhases возвращает реестр фаз в каноническом порядке (копия).
