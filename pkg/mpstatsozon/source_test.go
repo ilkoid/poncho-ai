@@ -2,6 +2,7 @@ package mpstatsozon
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -159,4 +160,145 @@ func TestNicheItems_DecodeRawAndNicheID(t *testing.T) {
 		t.Errorf("Raw должен сохранять графы: %q", r.Raw)
 	}
 	_ = context.Background()
+}
+
+// TestNicheSellers_DecodeAndRaw — контракт запроса (POST, path/d1/d2, без
+// fbs/currency/filters, body gridBody revenue desc) и декодер живой формы:
+// лидер + строка seller_id=0 («Озон»); summary в строки не протекает.
+func TestNicheSellers_DecodeAndRaw(t *testing.T) {
+	var gotPath, gotCT string
+	var gotBody gridBody
+	src := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotCT = r.URL.Path, r.Header.Get("Content-Type")
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		q := r.URL.Query()
+		if q.Get("path") != "7530" || q.Get("d1") != "2026-11-11" || q.Get("d2") != "2026-12-08" {
+			t.Errorf("query: %s", r.URL.RawQuery)
+		}
+		for _, forbidden := range []string{"fbs", "currency", "currency_rate", "filters"} {
+			if q.Has(forbidden) {
+				t.Errorf("%s НЕ должен передаваться на Ozon, query=%s", forbidden, r.URL.RawQuery)
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("body decode: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+		  "data":[
+		    {"position":1,"id":514254,"name":"ТОРГЛАЙН","ogrn":"1161690173534",
+		     "items":1523,"items_with_sells":1390,"items_with_sells_percent":91.33,
+		     "brands":3,"brands_with_sells":2,"brands_with_sells_percent":66.67,
+		     "sales":45069,"sales_estimated":9000,"revenue":553853015,"revenue_estimated":100000000,
+		     "sales_per_items_average":29.59,"sales_per_items_with_sells_average":32.42,
+		     "revenue_per_items_average":363617.5,"revenue_per_items_with_sells_average":398455.4,
+		     "balance":10000,"balance_price":38320000,"avg_price":12292.6,"rating":4.9,"comments":674.6,
+		     "graph":[[1,2]],"graph_sales_estimated":[[3,4]],
+		     "graph_revenue":[[5,6]],"graph_revenue_estimated":[[7,8]]},
+		    {"position":17,"id":0,"name":"Озон","ogrn":"","items":4998,"sales":9285,"revenue":105969244}
+		  ],
+		  "summary":{"graph":[[1,2]],"graph_sales_estimated":[[3,4]],
+		             "graph_revenue":[[5,6]],"graph_revenue_estimated":[[7,8]]}}`))
+	})
+	rows, err := src.NicheSellers(context.Background(), 7530, "2026-11-11", "2026-12-08")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if gotPath != "/niche/sellers" {
+		t.Errorf("path = %q", gotPath)
+	}
+	if gotCT != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json (без body WAF ответил 403)", gotCT)
+	}
+	if gotBody.StartRow != 0 || gotBody.EndRow != 500 {
+		t.Errorf("окно AG-Grid = %d..%d, want 0..500", gotBody.StartRow, gotBody.EndRow)
+	}
+	if len(gotBody.SortModel) != 1 || gotBody.SortModel[0].ColID != "revenue" || gotBody.SortModel[0].Sort != "desc" {
+		t.Errorf("sortModel = %+v", gotBody.SortModel)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2 (summary не должен протекать в строки)", len(rows))
+	}
+
+	lead := rows[0]
+	if lead.Position.Int64() != 1 || lead.SellerID != 514254 || lead.Name != "ТОРГЛАЙН" ||
+		lead.OGRN != "1161690173534" {
+		t.Errorf("лидер: %+v", lead)
+	}
+	if lead.Items.Int64() != 1523 || lead.ItemsWithSellsPercent.Float() != 91.33 ||
+		lead.Sales.Int64() != 45069 || lead.Revenue.Int64() != 553853015 ||
+		lead.Rating.Float() != 4.9 || lead.Comments.Float() != 674.6 {
+		t.Errorf("метрики лидера: %+v", lead)
+	}
+	if lead.NicheID != 7530 || lead.SnapshotDate != "2026-12-08" {
+		t.Errorf("служебные поля: niche=%d snapshot=%q", lead.NicheID, lead.SnapshotDate)
+	}
+	if len(lead.Raw) == 0 || !strings.Contains(string(lead.Raw), "graph_sales_estimated") ||
+		!strings.Contains(string(lead.Raw), "graph_revenue_estimated") {
+		t.Errorf("Raw должен сохранять 4 графика: %q", lead.Raw)
+	}
+
+	ozon := rows[1]
+	if !ozon.SellerIDPresent || ozon.SellerID != 0 ||
+		ozon.Position.Int64() != 17 || ozon.Revenue.Int64() != 105969244 {
+		t.Errorf("строка seller_id=0 («Озон») потеряна: %+v", ozon)
+	}
+}
+
+// TestNicheSellers_StringAndMissingID — id числом и строкой парсится; id
+// null/отсутствие — не «Озон», а контрактный дрейф (Source → ошибка ниши).
+func TestNicheSellers_StringAndMissingID(t *testing.T) {
+	var row NicheSellerRow
+	if err := json.Unmarshal([]byte(`{"position":1,"id":"514254","name":"ТОРГЛАЙН"}`), &row); err != nil {
+		t.Fatalf("id строкой: %v", err)
+	}
+	if row.SellerID != 514254 || !row.SellerIDPresent {
+		t.Errorf("id строкой: seller_id=%d present=%v", row.SellerID, row.SellerIDPresent)
+	}
+
+	for _, body := range []string{
+		`{"position":1,"id":null,"name":"X"}`,
+		`{"position":1,"name":"X"}`,
+	} {
+		var r NicheSellerRow
+		if err := json.Unmarshal([]byte(body), &r); err != nil {
+			t.Fatalf("decode %s: %v", body, err)
+		}
+		if r.SellerIDPresent {
+			t.Errorf("%s: SellerIDPresent=true, want false (нельзя превращать в 0)", body)
+		}
+	}
+
+	// Source: строка без id — ошибка ниши, а не молчаливая запись «Озон».
+	src := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"position":1,"id":null,"name":"X"}]}`))
+	})
+	_, err := src.NicheSellers(context.Background(), 7530, "2026-11-11", "2026-12-08")
+	if err == nil || !strings.Contains(err.Error(), "строка без id") {
+		t.Errorf("err = %v, want «строка без id»", err)
+	}
+}
+
+// TestNicheSellers_NullAndStringNumbers — контракт num: null → 0, строка с
+// числом → число; ogrn пустой допустим.
+func TestNicheSellers_NullAndStringNumbers(t *testing.T) {
+	src := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"position":null,"rating":"4.9","ogrn":"","id":514254}]}`))
+	})
+	rows, err := src.NicheSellers(context.Background(), 7530, "2026-11-11", "2026-12-08")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(rows))
+	}
+	r := rows[0]
+	if r.Position.Int64() != 0 || r.Rating.Float() != 4.9 || r.OGRN != "" {
+		t.Errorf("num-контракт: %+v", r)
+	}
+	if !r.SellerIDPresent || r.SellerID != 514254 {
+		t.Errorf("id: seller_id=%d present=%v", r.SellerID, r.SellerIDPresent)
+	}
 }

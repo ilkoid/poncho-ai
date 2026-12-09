@@ -160,6 +160,46 @@ func (s *RESTSource) NicheItems(ctx context.Context, nicheID int64, d1, d2 strin
 	return NicheItemPage{Rows: rows, Total: env.Total}, nil
 }
 
+// NicheSellers возвращает топ-200 продавцов ниши за [d1, d2] (sortModel
+// revenue desc). Ручка сама зажимает выдачу (live при endRow=500 — ровно
+// 200 строк, total/пагинации в конверте нет), поэтому окно AG-Grid задаём
+// с запасом (PageSizeMax) и делаем ровно один запрос. summary (агрегат
+// топ-200: 4 графика) сознательно не декодируем и не храним; graph_*
+// продавцов остаются в Raw.
+func (s *RESTSource) NicheSellers(ctx context.Context, nicheID int64, d1, d2 string) ([]NicheSellerRow, error) {
+	q := url.Values{
+		"path": {strconv.FormatInt(nicheID, 10)},
+		"d1":   {d1},
+		"d2":   {d2},
+	}
+	body := gridBody{
+		StartRow:  0,
+		EndRow:    PageSizeMax,
+		SortModel: []sortModel{{ColID: "revenue", Sort: "desc"}},
+	}
+	var env struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := s.sinplePost(ctx, "/niche/sellers", q, body, &env); err != nil {
+		return nil, fmt.Errorf("niche/sellers %d: %w", nicheID, err)
+	}
+	rows := make([]NicheSellerRow, 0, len(env.Data))
+	for _, raw := range env.Data {
+		var row NicheSellerRow
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return nil, fmt.Errorf("niche/sellers %d: decode row: %w", nicheID, err)
+		}
+		if !row.SellerIDPresent || row.SellerID < 0 {
+			return nil, fmt.Errorf("niche/sellers %d: строка без id (position=%d) — контракт ручки изменился",
+				nicheID, row.Position.Int64())
+		}
+		row.NicheID = nicheID
+		row.SnapshotDate = d2
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
 // sinplePost — POST с телом любого типа через клиент MPStats.
 func (s *RESTSource) sinplePost(ctx context.Context, path string, q url.Values, body any, out any) error {
 	return s.client.PostJSON(ctx, path, q, body, out)

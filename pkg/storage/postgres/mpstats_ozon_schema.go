@@ -210,6 +210,52 @@ const ozonMpStatsNicheItemsNmIndexSQL = `
 CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_items_nm ON raw.ozon_mpstats_niche_items (nm_id);
 `
 
+// ozonMpStatsNicheSellersTableSQL — топ-200 продавцов ниши (POST
+// /niche/sellers) на snapshot_date. seller_id=0 валиден («Озон»). Графовые
+// массивы (graph, graph_sales_estimated, graph_revenue,
+// graph_revenue_estimated) — только в raw. COMMENT фиксирует инварианты
+// (окно 28д, запрет sum() по snapshot_date, недельная доля — прокси).
+const ozonMpStatsNicheSellersTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_niche_sellers (
+    niche_id                            BIGINT NOT NULL,
+    snapshot_date                       DATE   NOT NULL,
+    seller_id                           BIGINT NOT NULL,
+    position                            INTEGER,
+    name                                TEXT NOT NULL DEFAULT '',
+    ogrn                                TEXT NOT NULL DEFAULT '',
+    items                               BIGINT,
+    items_with_sells                    BIGINT,
+    items_with_sells_percent            NUMERIC(8,2),
+    brands                              BIGINT,
+    brands_with_sells                   BIGINT,
+    brands_with_sells_percent           NUMERIC(8,2),
+    sales                               BIGINT,
+    sales_estimated                     BIGINT,
+    revenue                             NUMERIC(20,2),
+    revenue_estimated                   NUMERIC(20,2),
+    sales_per_items_average             NUMERIC(14,2),
+    sales_per_items_with_sells_average  NUMERIC(14,2),
+    revenue_per_items_average           NUMERIC(14,2),
+    revenue_per_items_with_sells_average NUMERIC(14,2),
+    balance                             BIGINT,
+    balance_price                       NUMERIC(20,2),
+    avg_price                           NUMERIC(14,2),
+    rating                              NUMERIC(10,2),
+    comments                            NUMERIC(14,2),
+    raw                                 JSONB NOT NULL,
+    updated_at                          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (niche_id, snapshot_date, seller_id)
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_niche_sellers IS
+    'Топ-200 продавцов ниши Ozon MPStats (RAW, /niche/sellers): строки = 28д-агрегаты «на snapshot_date» в пределах ниши (path); sum() по snapshot_date и суммирование одного продавца по нескольким нишам ЗАПРЕЩЕНЫ (окна перекрываются). window_days зафиксирован: смена window_days и повторный прогон на ту же snapshot_date перезапишут строки метриками ДРУГОГО окна (PK окно не содержит; журнал сохранит оба window_d1/d2) — менять только с новой датой снапшота или миграцией. seller_id=0 ВАЛИДЕН — собственный продавец Ozon «Озон» (live position=17, revenue=105 969 244; id=0 встречается и в niche_items: 4 и 21 строка у ниш 7530/7545), НЕ отбрасывать. ВСЕ метрики строки — скоуп НИШИ: items*/brands*/balance* — снапшот на d2 (по контракту ручки/WB-прецеденту; одной пробой не проверяется — гипотеза), sales*/revenue* — потоки за окно [snapshot_date−27, snapshot_date] (window_days=28 фиксирован конфигом; точные даты прогона — raw.ozon_mpstats_runs.window_d1/window_d2). position — ранг по revenue за окно среди ТОП-200; кап ручки: live при endRow=500 вернула ровно 200 строк, полей total/пагинации в конверте НЕТ — отсутствие строки ≠ доля 0, фактический ранг вне топа не хранится и не выдумывается. ДОЛЯ ПРОДАВЦА ТОЧНО ИЗ O1-ДАННЫХ НЕ СЧИТАЕТСЯ: by_date пишется с group_by=week (period_date — начало недели), и сумма недель, начинающихся в окне (period_date BETWEEN snapshot_date-27 AND snapshot_date), покрывает 11-16…12-13 — ДРУГОЕ 28-дневное окно (сдвиг 5 дней), а не окно числителя 11-11…12-08; на недельных данных это ГРУБЫЙ ПРОКСИ, точный знаменатель требует дневной гранулярности by_date (отдельное решение O1.1) — до тех пор долю не публиковать как точную. Делить на summary/топ-200 запрещено: summary ≡ сумме выдачи топ-200 до единицы (пробы 09.12: 1 089 895 / 267 912 / 8 011 917 298 / 1 476 721 137 по 4 метрикам) — агрегат топа, НЕ вся ниша. Полноту выдачи проверить нельзя (total нет) — контроль численности только через niche_daily.sellers. graph*/graph_sales_estimated/graph_revenue/graph_revenue_estimated (4 массива дневной динамики, сумма = sales*/revenue* с ratio 1.0) — ТОЛЬКО в raw. ogrn: 13 цифр (ЮЛ) / 15 (ИП), пустая строка = нет данных (live 16/200), НЕ уникален; seller_id — id продавца Ozon, НЕ supplier_id WB (кросс-маркет матча продавцов нет; связка рынков только niche_subjects). rating (live 0..5; в примере спеки 485.27) и comments (дробное среднее, НЕ счётчик) спекой не описаны — семантика трактуется по WB-прецеденту, гипотеза';
+`
+
+const ozonMpStatsNicheSellersSellerIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_sellers_seller
+    ON raw.ozon_mpstats_niche_sellers (seller_id);
+`
+
 // ozonMpStatsRunsTableSQL — журнал прогонов (машинно-проверяемая полнота среза).
 const ozonMpStatsRunsTableSQL = `
 CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_runs (
@@ -228,10 +274,18 @@ CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_runs (
     bridge_rows      BIGINT NOT NULL DEFAULT 0,
     daily_rows       BIGINT NOT NULL DEFAULT 0,
     item_rows        BIGINT NOT NULL DEFAULT 0,
+    seller_rows      BIGINT NOT NULL DEFAULT 0,
     errors           BIGINT NOT NULL DEFAULT 0,
     status           TEXT NOT NULL DEFAULT 'ok',  -- ok | errors | failed: errors = прогон дошёл, были ошибки ниш; failed = прерван
     error            TEXT NOT NULL DEFAULT ''
 );
+`
+
+// ozonRunsAddSellerRowsSQL — идемпотентная миграция журнала: CREATE TABLE
+// IF NOT EXISTS колонку в уже созданную таблицу не добавит. Один statement —
+// отдельный Exec (канон «каждый DDL отдельным Exec»).
+const ozonRunsAddSellerRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS seller_rows BIGINT NOT NULL DEFAULT 0;
 `
 
 // initMpStatsOzonSchema создаёт Ozon-таблицы. Каждый DDL — отдельный Exec.
@@ -250,7 +304,10 @@ func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"idx_ozon_mpstats_niche_daily_date", ozonMpStatsNicheDailyIndexSQL},
 		{"ozon_mpstats_niche_items", ozonMpStatsNicheItemsTableSQL},
 		{"idx_ozon_mpstats_niche_items_nm", ozonMpStatsNicheItemsNmIndexSQL},
+		{"ozon_mpstats_niche_sellers", ozonMpStatsNicheSellersTableSQL},
+		{"idx_ozon_mpstats_niche_sellers_seller", ozonMpStatsNicheSellersSellerIndexSQL},
 		{"ozon_mpstats_runs", ozonMpStatsRunsTableSQL},
+		{"ozon_mpstats_runs_seller_rows", ozonRunsAddSellerRowsSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
@@ -321,6 +378,7 @@ func grantOzonMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 			"ozon_mpstats_niche_subjects",
 			"ozon_mpstats_niche_daily",
 			"ozon_mpstats_niche_items",
+			"ozon_mpstats_niche_sellers",
 			"ozon_mpstats_runs",
 		} {
 			if _, err := pool.Exec(ctx,

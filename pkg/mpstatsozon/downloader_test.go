@@ -3,6 +3,7 @@ package mpstatsozon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -29,10 +30,11 @@ func (w *runCapture) NichesFreshSince(_ context.Context, _ time.Time) (bool, err
 	return w.fresh, nil
 }
 
-// failingSource отдаёт ошибку на NicheByDate (проверка honest-errors).
+// failingSource отдаёт ошибку на NicheByDate/NicheSellers (проверка honest-errors).
 type failingSource struct {
 	*MockSource
-	failByDate bool
+	failByDate  bool
+	failSellers bool
 }
 
 func (f *failingSource) NicheByDate(ctx context.Context, id int64, d1, d2, groupBy string) ([]NicheDailyRow, error) {
@@ -40,6 +42,21 @@ func (f *failingSource) NicheByDate(ctx context.Context, id int64, d1, d2, group
 		return nil, errors.New("ниша недоступна")
 	}
 	return f.MockSource.NicheByDate(ctx, id, d1, d2, groupBy)
+}
+
+func (f *failingSource) NicheSellers(ctx context.Context, id int64, d1, d2 string) ([]NicheSellerRow, error) {
+	if f.failSellers {
+		return nil, errors.New("продавцы недоступны")
+	}
+	return f.MockSource.NicheSellers(ctx, id, d1, d2)
+}
+
+// sellersQuotaSource — NicheSellers вернул исчерпанную квоту (429 с долгим
+// Retry-After): прогон обязан прерваться через finish (status=failed).
+type sellersQuotaSource struct{ *MockSource }
+
+func (s *sellersQuotaSource) NicheSellers(context.Context, int64, string, string) ([]NicheSellerRow, error) {
+	return nil, fmt.Errorf("%w: Retry-After=2h", ErrQuotaExhausted)
 }
 
 // shortPageSource отдаёт короткую страницу справочника при завышенном total —
@@ -87,6 +104,9 @@ func TestDownloader_HappyPath(t *testing.T) {
 	if res.ItemRows != 10 { // 2 ниши × 5
 		t.Errorf("items=%d, want 10", res.ItemRows)
 	}
+	if res.SellerRows != 6 { // 2 ниши × 3 mock-продавца
+		t.Errorf("sellers=%d, want 6", res.SellerRows)
+	}
 	if res.Errors != 0 {
 		t.Errorf("errors=%d: %v", res.Errors, res.ErrMessages)
 	}
@@ -99,7 +119,7 @@ func TestDownloader_PhasesSkip(t *testing.T) {
 	src := NewMockSource()
 	w := NewDiscardWriter()
 	ps, err := ResolvePhases("niches_only", "", map[string][]string{
-		"niches_only": {"niches_by_date", "niche_items"},
+		"niches_only": {"niches_by_date", "niche_items", "niche_sellers"},
 	})
 	if err != nil {
 		t.Fatalf("phases: %v", err)
@@ -112,13 +132,13 @@ func TestDownloader_PhasesSkip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if res.DailyRows != 0 || res.ItemRows != 0 {
-		t.Errorf("скипнутые фазы должны давать 0: daily=%d items=%d", res.DailyRows, res.ItemRows)
+	if res.DailyRows != 0 || res.ItemRows != 0 || res.SellerRows != 0 {
+		t.Errorf("скипнутые фазы должны давать 0: daily=%d items=%d sellers=%d", res.DailyRows, res.ItemRows, res.SellerRows)
 	}
 	if res.BridgeRows == 0 {
 		t.Error("мост не скипается — должен быть > 0")
 	}
-	if len(res.PhasesDisabled) != 2 {
+	if len(res.PhasesDisabled) != 3 {
 		t.Errorf("disabled=%v", res.PhasesDisabled)
 	}
 }
@@ -131,8 +151,9 @@ func TestDownloader_EmptyFocus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if res.FocusedNiches != 0 || res.DailyRows != 0 || res.ItemRows != 0 {
-		t.Errorf("пустой фокус: focus=%d daily=%d items=%d", res.FocusedNiches, res.DailyRows, res.ItemRows)
+	if res.FocusedNiches != 0 || res.DailyRows != 0 || res.ItemRows != 0 || res.SellerRows != 0 {
+		t.Errorf("пустой фокус: focus=%d daily=%d items=%d sellers=%d",
+			res.FocusedNiches, res.DailyRows, res.ItemRows, res.SellerRows)
 	}
 	if res.NichesLoaded != 2 {
 		t.Errorf("справочник должен загрузиться: %d", res.NichesLoaded)
@@ -208,6 +229,9 @@ func TestDownloader_RunLogCaptured(t *testing.T) {
 	}
 	if lg.BridgeRows != 2 || lg.DailyRows != 4 || lg.ItemRows != 5 {
 		t.Errorf("строки: bridge=%d daily=%d items=%d", lg.BridgeRows, lg.DailyRows, lg.ItemRows)
+	}
+	if lg.SellerRows != 3 { // 1 ниша × 3 mock-продавца
+		t.Errorf("SellerRows = %d, want 3", lg.SellerRows)
 	}
 	if len(lg.PhasesDisabled) != 0 {
 		t.Errorf("PhasesDisabled = %v, want пусто", lg.PhasesDisabled)
@@ -305,5 +329,65 @@ func TestDownloader_NichesCoverage(t *testing.T) {
 	}
 	if !strings.Contains(joined, "справочник неполный: loaded=2 total=4377") {
 		t.Errorf("нет сообщения покрытия: %v", res.ErrMessages)
+	}
+}
+
+// TestDownloader_SellersHonestErrors — ошибка sellers по нише не валит
+// соседние фазы: errors честный, журнал status=errors.
+func TestDownloader_SellersHonestErrors(t *testing.T) {
+	src := &failingSource{MockSource: NewMockSource(), failSellers: true}
+	w := &runCapture{}
+	dl, _ := NewDownloader(src, w, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10,
+		NicheAllowlist: []int64{7530, 7545},
+	})
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("ошибки sellers не должны давать run-error: %v", err)
+	}
+	if res.Errors != 2 {
+		t.Errorf("errors=%d, want 2: %v", res.Errors, res.ErrMessages)
+	}
+	if len(res.ErrMessages) == 0 || !strings.Contains(res.ErrMessages[0], "sellers") {
+		t.Errorf("сообщения об ошибках: %v", res.ErrMessages)
+	}
+	if res.DailyRows == 0 || res.ItemRows == 0 {
+		t.Errorf("соседние фазы пострадали: daily=%d items=%d", res.DailyRows, res.ItemRows)
+	}
+	if res.SellerRows != 0 {
+		t.Errorf("seller=%d, want 0 (ни одна строка не записана)", res.SellerRows)
+	}
+	if w.lastRun == nil || w.lastRun.Status != "errors" {
+		t.Errorf("журнал: %+v, want status=errors", w.lastRun)
+	}
+}
+
+// TestDownloader_SellersQuotaAbort — исчерпанная квота на sellers прерывает
+// прогон: Run возвращает ErrQuotaExhausted, журнал status=failed.
+func TestDownloader_SellersQuotaAbort(t *testing.T) {
+	src := &sellersQuotaSource{MockSource: NewMockSource()}
+	w := &runCapture{}
+	dl, _ := NewDownloader(src, w, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10,
+		NicheAllowlist: []int64{7530, 7545},
+	})
+	res, err := dl.Run(context.Background())
+	if err == nil || !errors.Is(err, ErrQuotaExhausted) {
+		t.Fatalf("err = %v, want ErrQuotaExhausted", err)
+	}
+	if res == nil {
+		t.Fatal("res = nil")
+	}
+	if w.lastRun == nil {
+		t.Fatal("журнал не записан")
+	}
+	if w.lastRun.Status != "failed" {
+		t.Errorf("Status = %q, want failed", w.lastRun.Status)
+	}
+	if !strings.Contains(w.lastRun.Error, "Retry-After=2h") {
+		t.Errorf("Error = %q, want текст причины квоты", w.lastRun.Error)
+	}
+	if res.SellerRows != 0 {
+		t.Errorf("seller=%d, want 0", res.SellerRows)
 	}
 }

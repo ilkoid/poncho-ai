@@ -196,6 +196,31 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 			}
 			d.progress("ниша %d: %d товаров", nicheID, got)
 		}
+
+		// sellers — топ-200 продавцов ниши; 1 запрос, кап ручки 200.
+		if !d.opts.Phases.Skip(PhaseNicheSellers) {
+			sellers, err := d.source.NicheSellers(ctx, nicheID, d1, d2)
+			if err != nil {
+				res.addErr(fmt.Sprintf("ниша %d: sellers: %v", nicheID, err))
+				if isQuotaExhausted(err) {
+					return d.finish(start, res, err)
+				}
+			} else {
+				if len(sellers) > PageSizeMax {
+					// Контракт ручки изменился: при окне 500 пришло больше.
+					res.addErr(fmt.Sprintf("ниша %d: sellers: %d строк при окне %d — контракт ручки изменился",
+						nicheID, len(sellers), PageSizeMax))
+				}
+				if len(sellers) > 0 {
+					n, err := d.writer.SaveNicheSellers(ctx, sellers)
+					if err != nil {
+						return d.finish(start, res, err)
+					}
+					res.SellerRows += n
+				}
+				d.progress("ниша %d: %d продавцов", nicheID, len(sellers))
+			}
+		}
 	}
 
 	return d.finish(start, res, nil)
@@ -239,6 +264,7 @@ func (d *Downloader) finish(start time.Time, res *DownloadResult, runErr error) 
 		BridgeRows:     res.BridgeRows,
 		DailyRows:      res.DailyRows,
 		ItemRows:       res.ItemRows,
+		SellerRows:     res.SellerRows,
 		Errors:         res.Errors,
 		Status:         status,
 		Error:          errText,

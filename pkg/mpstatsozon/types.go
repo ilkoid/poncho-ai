@@ -1,11 +1,11 @@
 // Package mpstatsozon — v2-загрузчик рыночного бенчмарка НИШИ Ozon из внешней
 // аналитики MPStats.io (REST-канал analytics/v1/oz, PG-only).
 //
-// Зеркало WB-контура pkg/mpstats (этап O1, 09.12): справочник ниш
+// Зеркало WB-контура pkg/mpstats (этапы O1–O2, 09.12): справочник ниш
 // (/niche/list), карточка ниши с мостом к нашим WB-предметам (/niche/{id} →
-// wb_subjects[].subject_id), дневные/недельные агрегаты ниши (/niche/by_date)
-// и топ-товаров ниши (/niche/items) за окно 28д по фокус-набору ниш
-// (mpstats.niche_allowlist).
+// wb_subjects[].subject_id), дневные/недельные агрегаты ниши (/niche/by_date),
+// топ-товаров ниши (/niche/items) и топ-200 продавцов (/niche/sellers) за окно
+// 28д по фокус-набору ниш (mpstats.niche_allowlist).
 //
 // Семантика (пробы 09.12, аналитика-oz.yaml):
 //   - fbs НЕ передаётся (решение владельца 09.12: на Ozon FBO-данные настоящие,
@@ -257,6 +257,81 @@ type NicheItemRow struct {
 	Raw json.RawMessage `json:"-"`
 }
 
+// NicheSellerRow — строка продавца ниши (POST /niche/sellers), 28д-агрегат
+// «на snapshot_date». Зерно: (niche_id, snapshot_date, seller_id).
+//
+// Ручка отдаёт только топ-200 по выручке (кап API: live при endRow=500
+// вернула ровно 200 строк, полей total/пагинации в конверте нет) — 1 запрос
+// на нишу. graph-массивы (4 × окно дней динамики) остаются в Raw; summary —
+// поле конверта, не строки: не декодируется и не хранится.
+type NicheSellerRow struct {
+	NicheID      int64  `json:"-"` // id ниши (query path), заполняет Source
+	SnapshotDate string `json:"-"` // YYYY-MM-DD (= d2), заполняет Source
+
+	Position        num    `json:"position"` // ранг по revenue за окно среди топ-200
+	SellerID        int64  `json:"-"`        // id продавца Ozon: число или строка (заполняет UnmarshalJSON); 0 = «Озон»
+	SellerIDPresent bool   `json:"-"`        // id присутствовал в JSON (null/отсутствие → false)
+	Name            string `json:"name"`
+	OGRN            string `json:"ogrn"` // 13 (ЮЛ) / 15 (ИП) цифр; "" = нет данных
+
+	Items                  num `json:"items"` // счётчики в нише, снапшот
+	ItemsWithSells         num `json:"items_with_sells"`
+	ItemsWithSellsPercent  num `json:"items_with_sells_percent"`
+	Brands                 num `json:"brands"`
+	BrandsWithSells        num `json:"brands_with_sells"`
+	BrandsWithSellsPercent num `json:"brands_with_sells_percent"`
+
+	Sales            num `json:"sales"` // потоки за окно 28д
+	SalesEstimated   num `json:"sales_estimated"`
+	Revenue          num `json:"revenue"`
+	RevenueEstimated num `json:"revenue_estimated"`
+
+	SalesPerItemsAverage            num `json:"sales_per_items_average"`
+	SalesPerItemsWithSellsAverage   num `json:"sales_per_items_with_sells_average"`
+	RevenuePerItemsAverage          num `json:"revenue_per_items_average"`
+	RevenuePerItemsWithSellsAverage num `json:"revenue_per_items_with_sells_average"`
+
+	Balance      num `json:"balance"`       // снапшот остатков В НИШЕ
+	BalancePrice num `json:"balance_price"` // снапшот, в нише
+	AvgPrice     num `json:"avg_price"`     // база (окно/снапшот) спекой не описана
+	Rating       num `json:"rating"`        // live 0..5; в примере спеки 485.27 — NUMERIC(10,2)
+	Comments     num `json:"comments"`      // дробное среднее, НЕ счётчик
+
+	// Raw — исходный JSON строки (graph, graph_sales_estimated,
+	// graph_revenue, graph_revenue_estimated — 4 массива).
+	Raw json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON декодирует строку и сохраняет id отдельно: MPStats может
+// прислать id числом или строкой (пакет уже терпит оба варианта через num),
+// а null/отсутствие id — контрактный дрейф, который нельзя молча превращать
+// в 0 («Озон»): иначе такая строка перезапишет настоящую строку Ozon в том
+// же (niche_id, snapshot_date). Raw сохраняется здесь же.
+func (r *NicheSellerRow) UnmarshalJSON(b []byte) error {
+	type alias NicheSellerRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	var probe struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return err
+	}
+	*r = NicheSellerRow(a)
+	if len(probe.ID) > 0 && string(probe.ID) != "null" {
+		var n num
+		if err := n.UnmarshalJSON(probe.ID); err != nil {
+			return err
+		}
+		r.SellerID = n.Int64()
+		r.SellerIDPresent = true
+	}
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
 // NichePage — обложка одной страницы /niche/list.
 type NichePage struct {
 	Rows  []NicheRow
@@ -300,6 +375,12 @@ type Source interface {
 	// NicheItems возвращает одну страницу топ-товаров ниши за [d1, d2]
 	// (POST /niche/items, sortModel revenue desc, окно ≤ 500).
 	NicheItems(ctx context.Context, nicheID int64, d1, d2 string, startRow, endRow int) (NicheItemPage, error)
+
+	// NicheSellers возвращает топ-200 продавцов ниши за [d1, d2]
+	// (POST /niche/sellers, sortModel revenue desc). Ручка сама зажимает
+	// выдачу: live при endRow=500 вернула ровно 200 строк, total/пагинации
+	// в ответе нет — 1 запрос на нишу.
+	NicheSellers(ctx context.Context, nicheID int64, d1, d2 string) ([]NicheSellerRow, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -320,6 +401,9 @@ type Writer interface {
 
 	// SaveNicheItems upsert-ит товары ниши (идемпотентно по PK).
 	SaveNicheItems(ctx context.Context, rows []NicheItemRow) (int, error)
+
+	// SaveNicheSellers upsert-ит продавцов ниши (идемпотентно по PK).
+	SaveNicheSellers(ctx context.Context, rows []NicheSellerRow) (int, error)
 
 	// SaveRun пишет журнал прогона (mpstats_ozon_runs).
 	SaveRun(ctx context.Context, log RunLog) error
@@ -368,6 +452,7 @@ type DownloadResult struct {
 	BridgeRows    int  // строк моста ниша↔WB
 	DailyRows     int  // строк by_date
 	ItemRows      int  // строк товаров ниши
+	SellerRows    int  // строк продавцов ниши
 
 	// PhasesDisabled — отключённые набором фазы (--phases / mpstats.phases).
 	PhasesDisabled []string
@@ -399,6 +484,7 @@ type RunLog struct {
 	BridgeRows     int
 	DailyRows      int
 	ItemRows       int
+	SellerRows     int
 	Errors         int
 	Status         string // ok | errors | failed (errors = прогон дошёл, но были ошибки ниш)
 	Error          string

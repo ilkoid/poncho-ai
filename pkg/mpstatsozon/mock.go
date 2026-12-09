@@ -14,6 +14,7 @@ type DiscardWriter struct {
 	NicheSubjects int
 	NicheDaily    int
 	NicheItems    int
+	NicheSellers  int
 	Runs          int
 }
 
@@ -46,6 +47,12 @@ func (w *DiscardWriter) SaveNicheItems(_ context.Context, rows []NicheItemRow) (
 	return len(rows), nil
 }
 
+// SaveNicheSellers — no-op.
+func (w *DiscardWriter) SaveNicheSellers(_ context.Context, rows []NicheSellerRow) (int, error) {
+	w.NicheSellers += len(rows)
+	return len(rows), nil
+}
+
 // SaveRun — no-op.
 func (w *DiscardWriter) SaveRun(_ context.Context, _ RunLog) error {
 	w.Runs++
@@ -60,11 +67,12 @@ func (w *DiscardWriter) NichesFreshSince(_ context.Context, _ time.Time) (bool, 
 
 // MockSource — детерминированный источник для --mock и тестов.
 type MockSource struct {
-	NichesTotal  int
-	NicheRows    []NicheRow
-	Info         map[int64]NicheInfo
-	DailyRows    int // строк by_date на нишу
-	ItemsPerPage int // товаров на страницу items
+	NichesTotal     int
+	NicheRows       []NicheRow
+	Info            map[int64]NicheInfo
+	DailyRows       int // строк by_date на нишу
+	ItemsPerPage    int // товаров на страницу items
+	SellersPerNiche int // продавцов на нишу в mock-выдаче
 }
 
 var _ Source = (*MockSource)(nil)
@@ -96,8 +104,9 @@ func NewMockSource() *MockSource {
 				{SubjectID: 172, SubjectGroup: "Куртки и пуховики мужские", SubjectName: "Одежда/Мужская одежда/Верхняя одежда мужская/Куртки и пуховики мужские"},
 			}},
 		},
-		DailyRows:    4,
-		ItemsPerPage: 5,
+		DailyRows:       4,
+		ItemsPerPage:    5,
+		SellersPerNiche: 3,
 	}
 }
 
@@ -164,4 +173,27 @@ func (m *MockSource) NicheItems(_ context.Context, nicheID int64, d1, d2 string,
 	_ = d1
 	_ = d2
 	return NicheItemPage{Rows: rows, Total: total}, nil
+}
+
+// NicheSellers отдаёт SellersPerNiche mock-продавцов ниши.
+func (m *MockSource) NicheSellers(_ context.Context, nicheID int64, d1, d2 string) ([]NicheSellerRow, error) {
+	rows := make([]NicheSellerRow, 0, m.SellersPerNiche)
+	for i := 0; i < m.SellersPerNiche; i++ {
+		rows = append(rows, NicheSellerRow{
+			NicheID:         nicheID,
+			SnapshotDate:    d2,
+			Position:        NumOf(float64(i + 1)),
+			SellerID:        int64(500000 + nicheID*100 + int64(i)),
+			SellerIDPresent: true,
+			Name:            fmt.Sprintf("mock Ozon продавец %d", i),
+			OGRN:            "1161690173534",
+			Sales:           NumOf(float64(1000 + i)),
+			Revenue:         NumOf(float64(10000000 + i*100000)),
+			Rating:          NumOf(4.9),
+			Comments:        NumOf(674.6),
+			Raw:             json.RawMessage(`{"mock":true}`),
+		})
+	}
+	_ = d1
+	return rows, nil
 }

@@ -1,4 +1,4 @@
-# MPStats Ozon Niche Benchmark v2 — этап O1
+# MPStats Ozon Niche Benchmark v2 — этапы O1–O2
 
 Рыночный бенчмарк **ниш Ozon** из внешней аналитики MPStats.io
 (REST `analytics/v1/oz`). Зеркало WB-контура `download-mpstats-wb-subject-v2`,
@@ -15,6 +15,7 @@
 | `raw.ozon_mpstats_niche_subjects` | `GET /niche/{id}` → `wb_subjects` | мост ниша ↔ WB-предмет (`subject_id`) |
 | `raw.ozon_mpstats_niche_daily` | `POST /niche/by_date` | `niche_id × period_date` (`group_by: day|week|month`; week — начало недели) |
 | `raw.ozon_mpstats_niche_items` | `POST /niche/items` | топ товаров на `snapshot_date` |
+| `raw.ozon_mpstats_niche_sellers` | `POST /niche/sellers` | топ-200 продавцов на `snapshot_date` |
 | `raw.ozon_mpstats_runs` | журнал прогона | полнота среза, машинно проверяемая |
 
 ## Семантика
@@ -30,6 +31,25 @@
   `items`/`balance`/`avg_price`/`rating` — снапшот-на-период.
 - `items`: строки — агрегаты «на `snapshot_date`», окна соседних снапшотов
   перекрываются — `sum()` по `snapshot_date` **запрещён**.
+- `sellers`: ручка отдаёт только **топ-200** продавцов по `revenue` (кап ручки;
+  `total` и пагинации в ответе нет — 1 запрос на нишу). `position` — ранг за
+  окно; **отсутствие строки вне топа ≠ 0**, ранг вне топа не хранится.
+  `seller_id=0` — собственный продавец «Озон», легальная строка (live position=17).
+- Метрики строки продавца — скоуп **ниши**: `items*`/`brands*`/`balance*` —
+  снапшот на `d2` (по контракту ручки/WB-прецеденту; одной пробой не
+  проверяется — гипотеза), `sales*`/`revenue*` — потоки окна. Суммировать
+  продавцов по нишам и по окнам **нельзя** (окна перекрываются).
+  `ogrn` — 13 цифр (ЮЛ) / 15 (ИП), `''` = нет данных, не уникален;
+  `seller_id` — id продавца Ozon, **не** `supplier_id` WB.
+- Доля продавца: сырьё — `seller.revenue` (окно 28д) и
+  `raw.ozon_mpstats_niche_daily.revenue`. **На недельных данных O1 доля —
+  грубый прокси**: `period_date` — начало недели, сумма недель с началом в
+  окне (`period_date BETWEEN snapshot_date-27 AND snapshot_date`) покрывает
+  другое 28-дневное окно (сдвиг 5 дней); точный знаменатель требует дневной
+  гранулярности `by_date` (O1.1). `summary`/топ-200 знаменателем запрещены.
+- `graph*` (4 массива дневной динамики; сумма = соответствующей скалярной
+  метрике) — только в `raw`. `rating`/`comments` — семантика провайдером не
+  описана (гипотеза; live 0..5 / дробное среднее).
 - Мост `niche_subjects` не мержит домены: это связь по общему ключу
   `subject_id` (`public.cards.subject_id` в WB-базе); кросс-БД join не нужен.
 
@@ -57,7 +77,7 @@ WB-ветки `mpstats_runs` в `public`), хотя канон poncho-oz отв�
 
 Один токен на WB и Ozon. Ozon-ветка жжёт свой пул `ozon_external`
 (10 000/день) — с WB-прогоном за квоту не конкурирует.
-Справочник ниш (4 377) ≈ 9 страниц; 2 фокус-ниши ≈ 10 запросов.
+Справочник ниш (4 377) ≈ 9 страниц; 2 фокус-ниши ≈ 10 запросов (8 O1 + 2 продавцов).
 
 ## Запуск
 
@@ -93,8 +113,8 @@ go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
 
 Реестр (10, зеркало WB): `niches_by_date`, `niche_items`, `niche_sellers`,
 `niche_keywords`, `categories_list`, `niche_categories`, `category_daily`,
-`category_sellers`, `keyword_frequency`, `item_keywords`. В O1 исполняются
-первые две; остальные — O2–O5.
+`category_sellers`, `keyword_frequency`, `item_keywords`. В O1–O2 исполняются
+первые три (`niches_by_date`, `niche_items`, `niche_sellers`); остальные — O3–O5.
 
 Наборы — в yaml (`mpstats.phases`): `default` + `sets`. `--phases <набор>`
 из CLI; `full` зашит; опечатка — fail-fast до HTTP; пара

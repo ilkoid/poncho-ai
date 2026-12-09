@@ -23,8 +23,9 @@ mpstats:
   phases:
     default: niches_only
     sets:
-      niches_only:  {skip: [niche_sellers, niche_keywords, categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
+      niches_only:  {skip: [niche_keywords, categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
       full_winter:  {}
+      # catchup = только C-блок (как WB-канон): продавцы не качаются.
       catchup:      {skip: [niches_by_date, niche_items, niche_sellers, niche_keywords, keyword_frequency, item_keywords]}
 
 storage:

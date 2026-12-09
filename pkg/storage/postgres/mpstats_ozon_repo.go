@@ -35,6 +35,7 @@ const (
 	pgOzonNicheSubjectsChunk = 500
 	pgOzonNicheDailyChunk    = 500
 	pgOzonNicheItemsChunk    = 100 // широкие строки (raw JSONB)
+	pgOzonNicheSellersChunk  = 100 // широкие строки (raw JSONB с 4 графиками, ~1.25 КБ)
 )
 
 const insertOzonNichesPrefixSQL = `INSERT INTO raw.ozon_mpstats_niches (
@@ -368,11 +369,114 @@ func (r *PgMpStatsOzonRepo) SaveNicheItems(ctx context.Context, rows []mpstatsoz
 		})
 }
 
+const insertOzonNicheSellersPrefixSQL = `INSERT INTO raw.ozon_mpstats_niche_sellers (
+    niche_id, snapshot_date, seller_id, position, name, ogrn,
+    items, items_with_sells, items_with_sells_percent,
+    brands, brands_with_sells, brands_with_sells_percent,
+    sales, sales_estimated, revenue, revenue_estimated,
+    sales_per_items_average, sales_per_items_with_sells_average,
+    revenue_per_items_average, revenue_per_items_with_sells_average,
+    balance, balance_price, avg_price, rating, comments, raw
+) VALUES `
+
+const insertOzonNicheSellersOnConflictSQL = `
+ON CONFLICT (niche_id, snapshot_date, seller_id) DO UPDATE SET
+    position                             = EXCLUDED.position,
+    name                                 = EXCLUDED.name,
+    ogrn                                 = EXCLUDED.ogrn,
+    items                                = EXCLUDED.items,
+    items_with_sells                     = EXCLUDED.items_with_sells,
+    items_with_sells_percent             = EXCLUDED.items_with_sells_percent,
+    brands                               = EXCLUDED.brands,
+    brands_with_sells                    = EXCLUDED.brands_with_sells,
+    brands_with_sells_percent            = EXCLUDED.brands_with_sells_percent,
+    sales                                = EXCLUDED.sales,
+    sales_estimated                      = EXCLUDED.sales_estimated,
+    revenue                              = EXCLUDED.revenue,
+    revenue_estimated                    = EXCLUDED.revenue_estimated,
+    sales_per_items_average              = EXCLUDED.sales_per_items_average,
+    sales_per_items_with_sells_average   = EXCLUDED.sales_per_items_with_sells_average,
+    revenue_per_items_average            = EXCLUDED.revenue_per_items_average,
+    revenue_per_items_with_sells_average = EXCLUDED.revenue_per_items_with_sells_average,
+    balance                              = EXCLUDED.balance,
+    balance_price                        = EXCLUDED.balance_price,
+    avg_price                            = EXCLUDED.avg_price,
+    rating                               = EXCLUDED.rating,
+    comments                             = EXCLUDED.comments,
+    raw                                  = EXCLUDED.raw,
+    updated_at                           = now()
+`
+
+const ozonNicheSellersCols = 26
+
+// dedupNicheSellerRows — дедуп по (niche_id, snapshot_date, seller_id);
+// возвращает число дубликатов. seller_id=0 ВАЛИДЕН: собственный продавец
+// Ozon «Озон» (live position=17, revenue=105 969 244); в
+// raw.ozon_mpstats_niche_items seller_id=0 встречается 4 и 21 раз у ниш
+// 7530/7545 (psql 09.12), NULL нет. Отбрасываем только строки без id
+// (SellerIDPresent=false — Source такие уже отвергает), отрицательные id и
+// пустые ключи. Дубликат — контрактный дрейф: SaveNicheSellers вернёт
+// ошибку, а не молча потеряет строку.
+func dedupNicheSellerRows(rows []mpstatsozon.NicheSellerRow) (dedup []mpstatsozon.NicheSellerRow, duplicates int) {
+	type key struct {
+		N int64
+		D string
+		S int64
+	}
+	seen := make(map[key]bool, len(rows))
+	dedup = rows[:0:0]
+	for _, row := range rows {
+		k := key{row.NicheID, row.SnapshotDate, row.SellerID}
+		if !row.SellerIDPresent || row.NicheID == 0 || row.SnapshotDate == "" || row.SellerID < 0 {
+			continue
+		}
+		if seen[k] {
+			duplicates++
+			continue
+		}
+		seen[k] = true
+		dedup = append(dedup, row)
+	}
+	return dedup, duplicates
+}
+
+// buildOzonNicheSellerArgs собирает 26 аргументов INSERT в порядке
+// insertOzonNicheSellersPrefixSQL. Вынесен из SaveNicheSellers ради
+// unit-теста порядка/типов без БД: перестановка position/seller_id иначе
+// прошла бы все счётчики колонок и проявилась только живым INSERT.
+func buildOzonNicheSellerArgs(rows []mpstatsozon.NicheSellerRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonNicheSellersCols)
+	for _, row := range rows {
+		args = append(args,
+			row.NicheID, row.SnapshotDate, row.SellerID, row.Position.Int64(), row.Name, row.OGRN,
+			row.Items.Int64(), row.ItemsWithSells.Int64(), row.ItemsWithSellsPercent.Float(),
+			row.Brands.Int64(), row.BrandsWithSells.Int64(), row.BrandsWithSellsPercent.Float(),
+			row.Sales.Int64(), row.SalesEstimated.Int64(), row.Revenue.Float(), row.RevenueEstimated.Float(),
+			row.SalesPerItemsAverage.Float(), row.SalesPerItemsWithSellsAverage.Float(),
+			row.RevenuePerItemsAverage.Float(), row.RevenuePerItemsWithSellsAverage.Float(),
+			row.Balance.Int64(), row.BalancePrice.Float(), row.AvgPrice.Float(),
+			row.Rating.Float(), row.Comments.Float(), []byte(row.Raw),
+		)
+	}
+	return len(rows), args
+}
+
+// SaveNicheSellers upsert-ит топ-200 продавцов ниши. Дубликат ключа —
+// ошибка (контрактный дрейф), а не молчаливая потеря строки.
+func (r *PgMpStatsOzonRepo) SaveNicheSellers(ctx context.Context, rows []mpstatsozon.NicheSellerRow) (int, error) {
+	dedup, dup := dedupNicheSellerRows(rows)
+	if dup > 0 {
+		return 0, fmt.Errorf("niche_sellers: %d дубликатов (niche_id, snapshot_date, seller_id) — контракт ручки изменился", dup)
+	}
+	return ozonSaveRows(r.pool, ctx, "niche_sellers", dedup, pgOzonNicheSellersChunk, ozonNicheSellersCols,
+		insertOzonNicheSellersPrefixSQL, insertOzonNicheSellersOnConflictSQL, buildOzonNicheSellerArgs)
+}
+
 const insertOzonRunsPrefixSQL = `INSERT INTO raw.ozon_mpstats_runs (
     started_at, finished_at, snapshot_date, window_d1, window_d2,
     phase_set, phases_disabled, niches_loaded, niches_fresh, niches_total,
-    focused_niches, bridge_rows, daily_rows, item_rows, errors, status, error
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
+    focused_niches, bridge_rows, daily_rows, item_rows, seller_rows, errors, status, error
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`
 
 // SaveRun пишет журнал прогона. Сборка аргументов — в buildOzonRunArgs
 // (чистая функция, юнит-тестируется без БД).
@@ -384,7 +488,7 @@ func (r *PgMpStatsOzonRepo) SaveRun(ctx context.Context, log mpstatsozon.RunLog)
 	return nil
 }
 
-// buildOzonRunArgs собирает 17 аргументов INSERT-а журнала в порядке
+// buildOzonRunArgs собирает 18 аргументов INSERT-а журнала в порядке
 // insertOzonRunsPrefixSQL. nil PhasesDisabled нормализуется в пустой срез:
 // TEXT[] NOT NULL не принимает SQL NULL — набор без скипов (ниль-список)
 // иначе роняет прогон на записи журнала (эталон WB:
@@ -397,7 +501,7 @@ func buildOzonRunArgs(l mpstatsozon.RunLog) []any {
 	return []any{
 		l.StartedAt, l.FinishedAt, nilIfEmpty(l.SnapshotDate), nilIfEmpty(l.WindowD1), nilIfEmpty(l.WindowD2),
 		l.PhaseSet, disabled, l.NichesLoaded, l.NichesFresh, l.NichesTotal,
-		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.Errors, l.Status, l.Error,
+		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.SellerRows, l.Errors, l.Status, l.Error,
 	}
 }
 
