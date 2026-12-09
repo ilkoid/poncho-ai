@@ -55,7 +55,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		var err error
 		fresh, err = d.writer.NichesFreshSince(ctx, freshSince)
 		if err != nil {
-			return d.finish(start, res, fmt.Errorf("справочник ниш: freshness: %w", err))
+			return d.finish(ctx, start, res, fmt.Errorf("справочник ниш: freshness: %w", err))
 		}
 	}
 	if fresh && !d.opts.RefreshNiches {
@@ -67,7 +67,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		for startRow := 0; startRow < PageSizeMax*1000; startRow += PageSizeMax {
 			page, err := d.source.ListNichesPage(ctx, d2, startRow, startRow+PageSizeMax)
 			if err != nil {
-				return d.finish(start, res, err)
+				return d.finish(ctx, start, res, err)
 			}
 			for i := range page.Rows {
 				page.Rows[i].SnapshotDate = d2
@@ -87,7 +87,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		}
 		saved, err := d.writer.SaveNiches(ctx, niches)
 		if err != nil {
-			return d.finish(start, res, err)
+			return d.finish(ctx, start, res, err)
 		}
 		res.NichesLoaded = saved
 		d.progress("справочник: %d ниш (total=%d)", saved, res.NichesTotal)
@@ -105,18 +105,18 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 	res.FocusedNiches = len(focus)
 	if len(focus) == 0 {
 		d.progress("фокус пуст — прогон завершён (только справочник)")
-		return d.finish(start, res, nil)
+		return d.finish(ctx, start, res, nil)
 	}
 
 	for _, nicheID := range focus {
 		if err := ctx.Err(); err != nil {
-			return d.finish(start, res, err)
+			return d.finish(ctx, start, res, err)
 		}
 		info, err := d.source.NicheInfo(ctx, nicheID)
 		if err != nil {
 			res.addErr(fmt.Sprintf("ниша %d: карточка: %v", nicheID, err))
 			if isQuotaExhausted(err) {
-				return d.finish(start, res, err)
+				return d.finish(ctx, start, res, err)
 			}
 			continue
 		}
@@ -132,7 +132,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		if len(bridge) > 0 {
 			n, err := d.writer.SaveNicheSubjects(ctx, bridge)
 			if err != nil {
-				return d.finish(start, res, err)
+				return d.finish(ctx, start, res, err)
 			}
 			res.BridgeRows += n
 		}
@@ -143,12 +143,12 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 			if err != nil {
 				res.addErr(fmt.Sprintf("ниша %d: by_date: %v", nicheID, err))
 				if isQuotaExhausted(err) {
-					return d.finish(start, res, err)
+					return d.finish(ctx, start, res, err)
 				}
 			} else if len(rows) > 0 {
 				n, err := d.writer.SaveNicheDaily(ctx, rows)
 				if err != nil {
-					return d.finish(start, res, err)
+					return d.finish(ctx, start, res, err)
 				}
 				res.DailyRows += n
 			}
@@ -167,7 +167,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 				if err != nil {
 					res.addErr(fmt.Sprintf("ниша %d: items: %v", nicheID, err))
 					if isQuotaExhausted(err) {
-						return d.finish(start, res, err)
+						return d.finish(ctx, start, res, err)
 					}
 					break
 				}
@@ -190,7 +190,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 			if len(nicheItems) > 0 {
 				n, err := d.writer.SaveNicheItems(ctx, nicheItems)
 				if err != nil {
-					return d.finish(start, res, err)
+					return d.finish(ctx, start, res, err)
 				}
 				res.ItemRows += n
 			}
@@ -203,7 +203,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 			if err != nil {
 				res.addErr(fmt.Sprintf("ниша %d: sellers: %v", nicheID, err))
 				if isQuotaExhausted(err) {
-					return d.finish(start, res, err)
+					return d.finish(ctx, start, res, err)
 				}
 			} else {
 				if len(sellers) > PageSizeMax {
@@ -214,7 +214,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 				if len(sellers) > 0 {
 					n, err := d.writer.SaveNicheSellers(ctx, sellers)
 					if err != nil {
-						return d.finish(start, res, err)
+						return d.finish(ctx, start, res, err)
 					}
 					res.SellerRows += n
 				}
@@ -223,7 +223,7 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		}
 	}
 
-	return d.finish(start, res, nil)
+	return d.finish(ctx, start, res, nil)
 }
 
 // resolveDate — d2 = вчера МСК, если в опциях пусто или «сегодня».
@@ -239,7 +239,7 @@ func (d *Downloader) resolveDate() string {
 // Статус журнала: failed — прогон прерван ошибкой (runErr); errors — прогон
 // дошёл, но были ошибки ниш (main.go завершится с exit 1 — статус честный);
 // ok — без ошибок. Журнал не должен врать «ok» при частичных ошибках.
-func (d *Downloader) finish(start time.Time, res *DownloadResult, runErr error) (*DownloadResult, error) {
+func (d *Downloader) finish(ctx context.Context, start time.Time, res *DownloadResult, runErr error) (*DownloadResult, error) {
 	status := "ok"
 	errText := ""
 	switch {
@@ -269,8 +269,10 @@ func (d *Downloader) finish(start time.Time, res *DownloadResult, runErr error) 
 		Status:         status,
 		Error:          errText,
 	}
-	// Ошибка журнала не должна маскировать основную ошибку прогона.
-	if err := d.writer.SaveRun(context.WithoutCancel(context.Background()), log); err != nil && runErr == nil {
+	// Ошибка журнала не должна маскировать основную ошибку прогона. ctx
+	// вызывающего (contextcheck), но WithoutCancel: журнал обязан записаться
+	// даже при отмене (квота/сигнал) — values сохраняются, отмена снимается.
+	if err := d.writer.SaveRun(context.WithoutCancel(ctx), log); err != nil && runErr == nil {
 		return res, fmt.Errorf("save run log: %w", err)
 	}
 	return res, runErr

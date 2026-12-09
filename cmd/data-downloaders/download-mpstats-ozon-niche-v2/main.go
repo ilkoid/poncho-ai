@@ -119,12 +119,11 @@ func main() {
 
 	var source mpstatsozon.Source
 	var writer mpstatsozon.Writer
-	var cleanup func()
+	cleanup := func() {}
 
 	if *mockMode {
 		source = mpstatsozon.NewMockSource()
 		writer = mpstatsozon.NewDiscardWriter()
-		cleanup = func() {}
 	} else {
 		if wantDB == "" {
 			log.Fatalf("storage.pg_database не задан: укажите базу (ozon_data_test/ozon_data_prod) в config.yaml или флагом --pg-database (env PGDATABASE для Ozon-ветки не принимается)")
@@ -172,9 +171,7 @@ func main() {
 			writer = repo
 		}
 	}
-	if cleanup != nil {
-		defer cleanup()
-	}
+	defer cleanup()
 
 	dl, err := mpstatsozon.NewDownloader(source, writer, opts)
 	if err != nil {
@@ -209,7 +206,7 @@ func phasesDefault(cfg Config) string {
 // loadConfig читает YAML-конфиг.
 func loadConfig(path string) (Config, error) {
 	var cfg Config
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // G304: путь --config задаёт оператор в CLI, не сетевой ввод
 	if err != nil {
 		return cfg, err
 	}
