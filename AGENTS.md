@@ -8,6 +8,16 @@
 - Run focused WB adaptive limiter test: `go test ./pkg/wb/ -run TestAdaptiveRateLimit_ReducesOn429 -v`
 - Build one utility fast: `go build ./cmd/data-analyzers/check-card-consistency/`
 - Build all cmd utilities: `go build ./cmd/...`
+- Lint before push (must match CI): `golangci-lint run --new-from-rev=HEAD^ ./...` — see "Линтер и проверки перед push Go-кода" below.
+
+## Линтер и проверки перед push Go-кода
+- Обязательный минимум перед push: `go build ./...`, `go vet ./...`, `go test ./...`; при изменении `go.mod`/`go.sum` — `go mod tidy -diff` (CI валит расхождение). В CI дополнительно `go test -race` и `govulncheck`.
+- golangci-lint гоняется ЛОКАЛЬНО той же командой, что проверит CI (версия закреплена в `ci.yml` — v2.12.2, конфиг `.golangci.yml`):
+  - изменения ещё не закоммичены: `golangci-lint run --new ./...`
+  - после коммита, перед push: `golangci-lint run --new-from-rev=HEAD^ ./...`
+  - при пуше ПАЧКИ коммитов CI проверяет весь диапазон пуша (`github.event.before`), поэтому локально — база до первого коммита пачки: `golangci-lint run --new-from-rev=<sha-до-пачки> ./...` (с `HEAD^` находки коммитов 1..N-1 не видны — проверено на кейсе O1/O2)
+- Действует храповик (`issues.new-from-rev: HEAD^`): CI валит только находки в ИЗМЕНЁННЫХ строках. Исторический долг (~206 находок: errcheck 50, staticcheck 50, noctx 23, unused 19, exhaustive 16, …) CI не валит и массово не переписывается. Красный CI на push = пропущенный локальный lint (инцидент 09.12, run `6ca0153`: contextcheck×3, gosec G304, staticcheck SA4031×3).
+- Форматирование проверяет `formatters.gofmt` внутри линтера; отдельный `gofmt -l .` покажет и исторические файлы — ориентироваться на изменённые. `//nolint` — только с именем линтера и причиной (`nolintlint`).
 
 ## Pipeline Commands That Matter
 - Full WB refresh — РАЗДЕЛЁН (17.10) на ночной основной + дневной промо-блок на ОБЕИХ машинах:

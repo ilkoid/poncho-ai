@@ -29,11 +29,12 @@ jobs:
     # race-тесты CGO-SQLite на 2 vCPU заметно медленнее локальной машины.
     timeout-minutes: 40
     steps:
-      # fetch-depth: 2 — HEAD^ обязан существовать для храповика
-      # new-from-rev в .golangci.yml (на push-событиях).
+      # fetch-depth: 0 — базе храповика нужен весь диапазон пуша:
+      # github.event.before при пуше пачки коммитов и база PR для
+      # pull_request (см. шаг lint_base). HEAD^ тоже обязан существовать.
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - uses: actions/setup-go@v7.1.0
         with:
@@ -53,10 +54,38 @@ jobs:
       - name: test (race)
         run: go test -race -count=1 ./...
 
+      # База храповика — весь диапазон пуша, а не только последний коммит.
+      # new-from-rev: HEAD^ в .golangci.yml пропускал бы находки в коммитах
+      # 1..N-1, если пуш принёс пачку: CI смотрел бы только дифф HEAD vs HEAD^.
+      # push: github.event.before — SHA remote до пуша (закрывает дыру);
+      # pull_request: база PR. Фоллбек на HEAD^ — первый push ветки
+      # (before = 000…0) или SHA, недоступный после force-push.
+      - name: base revision for lint ratchet
+        id: lint_base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base="$PUSH_BEFORE"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE"
+          fi
+          case "$base" in
+            ""|0000000000000000000000000000000000000000) base=HEAD^ ;;
+          esac
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "lint ratchet: база $base недоступна, фоллбек на HEAD^" >&2
+            base=HEAD^
+          fi
+          echo "rev=$base" >> "$GITHUB_OUTPUT"
+
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
         with:
           version: v2.12.2
+          # CLI-флаг переопределяет issues.new-from-rev из .golangci.yml.
+          args: --new-from-rev=${{ steps.lint_base.outputs.rev }}
 
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
