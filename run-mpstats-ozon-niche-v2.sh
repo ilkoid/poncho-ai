@@ -65,6 +65,19 @@ if [ "${#MISSING[@]}" -gt 0 ]; then
     echo "FAIL: нет переменных: ${MISSING[*]}" >&2
     exit 1
 fi
+
+# ── git pull (non-fatal): свежий код в момент старта. go run собирает рабочее
+#    дерево при каждом запуске, а единственный автоматический pull в чекауте —
+#    ночной 00:05 (download-all-v2.sh): правки, запушенные днём, иначе ждут
+#    сутки. --ff-only: прод-чекаут не должен наживать merge-коммиты; при
+#    дивергенции/сети — WARNING и прогон на старом коде (данные важнее кода). ──
+log "--- git pull ---"
+if git -C "$PONCHO" pull --ff-only 2>&1; then
+    log "git pull OK"
+else
+    log "WARNING: git pull failed, continuing with existing code"
+fi
+
 if ! command -v go >/dev/null 2>&1; then
     echo "FAIL: go не найден в PATH" >&2
     exit 1
