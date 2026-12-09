@@ -173,6 +173,121 @@ type PhasesConfig struct {
 	Sets map[string]PhaseSetConfig `yaml:"sets"`
 }
 
+// MpStatsOzonConfig настраивает Ozon-ветку MPStats (этап O1, 09.12):
+// download-mpstats-ozon-niche-v2. Отдельный тип, потому что дефолт BaseURL
+// у MpStatsConfig захардкожен под WB (…/v1/wb) — общий тип молча увёл бы
+// Ozon-ветку на WB-сервер. Транспортные поля (таймаут, ретраи, темп, квота)
+// повторяют WB-конфиг; фки — Ozon-семантика (ниши вместо предметов).
+//
+// YAML example:
+//
+//	mpstats:
+//	  token_env: "MPSTATS_TOKEN"
+//	  base_url: "https://mpstats.io/api/analytics/v1/oz"
+//	  timeout_seconds: 120      # /niche/items тяжёлая (~13-16 с)
+//	  retry_attempts: 10
+//	  retry_epsilon_ms: 110
+//	  rate_limit_per_min: 30
+//	  quota_retry_abort_sec: 1800
+//	  window_days: 28           # окно среза [d2−(WindowDays−1), d2]
+//	  group_by: "week"          # гранулярность by_date (day|week|month)
+//	  top_items: 1000           # топ товаров ниши (2 страницы × 500)
+//	  niches_ttl_days: 7        # справочник ниш раз в неделю
+//	  niche_allowlist: [7530, 7545]  # фокус-набор ниш (niche_id)
+type MpStatsOzonConfig struct {
+	// TokenEnv — имя env-переменной с токеном (секрет только в .env).
+	TokenEnv string `yaml:"token_env"`
+
+	// BaseURL — сервер Ozon-аналитики (значение servers из OpenAPI-спеки oz).
+	BaseURL string `yaml:"base_url"`
+
+	// TimeoutSeconds — таймаут одного HTTP-запроса (Ozon items тяжёлые → 120).
+	TimeoutSeconds int `yaml:"timeout_seconds"`
+
+	// RetryAttempts — максимум попыток одного запроса (429/5xx/сеть).
+	RetryAttempts int `yaml:"retry_attempts"`
+
+	// RetryEpsilonMs — добавка к Retry-After (канон ε=110мс).
+	RetryEpsilonMs int `yaml:"retry_epsilon_ms"`
+
+	// RateLimitPerMin — мягкий темп запросов в минуту.
+	RateLimitPerMin int `yaml:"rate_limit_per_min"`
+
+	// QuotaRetryAbortSec — порог Retry-After (сек): выше — ErrQuotaExhausted.
+	QuotaRetryAbortSec int `yaml:"quota_retry_abort_sec"`
+
+	// WindowDays — окно среза by_date и items: [d2−(WindowDays−1), d2], d2=вчера.
+	WindowDays int `yaml:"window_days"`
+
+	// GroupBy — гранулярность /niche/by_date (day|week|month; default week).
+	GroupBy string `yaml:"group_by"`
+
+	// TopItems — сколько топ-товаров ниши сохранять (default 1000 = 2×500).
+	TopItems int `yaml:"top_items"`
+
+	// NichesTTLDays — частота перекачки справочника ниш (default 7).
+	NichesTTLDays int `yaml:"niches_ttl_days"`
+
+	// NicheAllowlist — фокус-набор ниш (niche_id). Дефолта НЕТ: пусто =
+	// только справочник, фокус задаётся владельцем (зимний ассортимент 09.12).
+	NicheAllowlist []int64 `yaml:"niche_allowlist"`
+
+	// Phases — реестр фаз и наборы прогонов (как у WB).
+	Phases *PhasesConfig `yaml:"phases"`
+}
+
+// PhaseSets конвертирует наборы yaml в карту «имя → skip-лист» для
+// mpstatsozon.ResolvePhases (nil, если блока phases нет).
+func (c MpStatsOzonConfig) PhaseSets() map[string][]string {
+	if c.Phases == nil {
+		return nil
+	}
+	sets := make(map[string][]string, len(c.Phases.Sets))
+	for name, ps := range c.Phases.Sets {
+		sets[name] = ps.Skip
+	}
+	return sets
+}
+
+// GetDefaults применяет дефолты к нулевым полям.
+func (c MpStatsOzonConfig) GetDefaults() MpStatsOzonConfig {
+	r := c
+	if r.TokenEnv == "" {
+		r.TokenEnv = "MPSTATS_TOKEN"
+	}
+	if r.BaseURL == "" {
+		r.BaseURL = "https://mpstats.io/api/analytics/v1/oz"
+	}
+	if r.TimeoutSeconds <= 0 {
+		r.TimeoutSeconds = 120
+	}
+	if r.RetryAttempts <= 0 {
+		r.RetryAttempts = 10
+	}
+	if r.RetryEpsilonMs <= 0 {
+		r.RetryEpsilonMs = 110
+	}
+	if r.RateLimitPerMin <= 0 {
+		r.RateLimitPerMin = 30
+	}
+	if r.QuotaRetryAbortSec <= 0 {
+		r.QuotaRetryAbortSec = 1800
+	}
+	if r.WindowDays <= 0 {
+		r.WindowDays = 28
+	}
+	if r.GroupBy == "" {
+		r.GroupBy = "week"
+	}
+	if r.TopItems <= 0 {
+		r.TopItems = 1000
+	}
+	if r.NichesTTLDays <= 0 {
+		r.NichesTTLDays = 7
+	}
+	return r
+}
+
 // PhaseSetConfig — один именованный набор: фазы реестра, которые пропускать.
 type PhaseSetConfig struct {
 	Skip []string `yaml:"skip"`

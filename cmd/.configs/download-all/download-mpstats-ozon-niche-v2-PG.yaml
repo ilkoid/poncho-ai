@@ -1,0 +1,35 @@
+# MPStats Ozon Niche Benchmark v2 — прод (PostgreSQL, ОТДЕЛЬНАЯ Ozon-БД
+# ozon_data_prod). Запуск — вручную/кроном на VPS2 (run-mpstats-ozon-niche-v2.sh).
+# Токен НЕ в конфиге: mpstats.token_env → env MPSTATS_TOKEN (poncho-ai/.env).
+# Креды БД — PG_* из poncho-oz/.env (VPS2: 192.168.10.15).
+
+mpstats:
+  token_env: "MPSTATS_TOKEN"
+  base_url: "https://mpstats.io/api/analytics/v1/oz"
+  timeout_seconds: 120            # /niche/items тяжёлая (~13-16 с)
+  retry_attempts: 10
+  retry_epsilon_ms: 110
+  rate_limit_per_min: 30
+  quota_retry_abort_sec: 1800
+  window_days: 28                 # [d2−27, d2], d2=вчера
+  group_by: "week"
+  top_items: 1000                 # 2 страницы × 500
+  niches_ttl_days: 7
+  # Зимний фокус (09.12): куртки/пуховики ж+м. Расширяем списком, без правки кода.
+  niche_allowlist:
+    - 7530
+    - 7545
+  # Реестр фаз (зеркало WB). full зашит в резолвере; опечатка — fail-fast.
+  phases:
+    default: niches_only
+    sets:
+      niches_only:  {skip: [niche_sellers, niche_keywords, categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
+      full_winter:  {}
+      catchup:      {skip: [niches_by_date, niche_items, niche_sellers, niche_keywords, keyword_frequency, item_keywords]}
+
+storage:
+  backend: "postgres"
+  db_path: "/var/db/wb-sales.db"  # не используется (PG-only), для единообразия
+  pg_dsn: ""
+  pg_database: "ozon_data_prod"
+  pg_password_env: "PG_PWD"

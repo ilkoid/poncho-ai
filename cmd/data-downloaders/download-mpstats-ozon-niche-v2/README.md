@@ -1,0 +1,107 @@
+# MPStats Ozon Niche Benchmark v2 — этап O1
+
+Рыночный бенчмарк **ниш Ozon** из внешней аналитики MPStats.io
+(REST `analytics/v1/oz`). Зеркало WB-контура `download-mpstats-wb-subject-v2`,
+но на Ozon-спеках: `/niche/*` вместо `/subject/*`.
+
+## Что пишет
+
+Отдельная **Ozon-БД** (`ozon_data_prod`), схема `raw` (канон poncho-oz
+`docs/db-layers.md`; префикс `ozon_mpstats_`):
+
+| Таблица | Источник | Гранулярность |
+|---|---|---|
+| `raw.ozon_mpstats_niches` | `POST /niche/list` | справочник ниш, снимок на `snapshot_date` |
+| `raw.ozon_mpstats_niche_subjects` | `GET /niche/{id}` → `wb_subjects` | мост ниша ↔ WB-предмет (`subject_id`) |
+| `raw.ozon_mpstats_niche_daily` | `POST /niche/by_date` | `niche_id × period_date` (`group_by: day|week|month`; week — начало недели) |
+| `raw.ozon_mpstats_niche_items` | `POST /niche/items` | топ товаров на `snapshot_date` |
+| `raw.ozon_mpstats_runs` | журнал прогона | полнота среза, машинно проверяемая |
+
+## Семантика
+
+- **fbs НЕ передаётся** (решение владельца 09.12): на Ozon FBO-данные настоящие,
+  `fbs=1` — норма только WB.
+- Окно `[d2−(window_days−1), d2]`, `d2` = вчера (МСК); «сегодня» не передаётся.
+- `by_date`: `period_date` — **начало** периода (для `group_by: week` —
+  понедельник: live 11-09, 11-16, …, 12-07), **не конец**. Края окна частичные:
+  окно 11-11…12-08 даёт неполные недели 11-09…11-15 и 12-07…12-08, поэтому
+  `sum()` по строкам ≠ ровно сумма за окно — для точного окна `group_by: day`
+  или клиппинг периодов. `sales`/`revenue` — потоки (суммировать по окну можно),
+  `items`/`balance`/`avg_price`/`rating` — снапшот-на-период.
+- `items`: строки — агрегаты «на `snapshot_date`», окна соседних снапшотов
+  перекрываются — `sum()` по `snapshot_date` **запрещён**.
+- Мост `niche_subjects` не мержит домены: это связь по общему ключу
+  `subject_id` (`public.cards.subject_id` в WB-базе); кросс-БД join не нужен.
+
+## Справочник ниш (TTL)
+
+`mpstats.niches_ttl_days` (default 7): если `raw.ozon_mpstats_niches`
+обновлялся после `now() − niches_ttl_days`, справочник НЕ перекачивается
+(в журнале `niches_fresh=true`, `niches_loaded=0`). Флаг `--refresh-niches`
+перекачивает принудительно. Полнота перекачки сверяется с `total`: недобор
+(`niches_loaded < niches_total`) — ошибка прогона (exit 1), срез неполон.
+
+## Журнал прогонов
+
+`raw.ozon_mpstats_runs` — одна строка на прогон; `status`:
+`ok` — без ошибок; `errors` — прогон дошёл, но были ошибки ниш
+(`errors > 0`, exit 1); `failed` — прогон прерван (квота/сеть/отмена ctx),
+текст причины в `error`.
+
+Схема выбрана осознанно: журнал лежит в `raw` рядом с фактами (зеркало
+WB-ветки `mpstats_runs` в `public`), хотя канон poncho-oz отводит журналы
+под `ops`. Плюс — один контур для чтения обоих маркетплейсов; цена —
+расхождение с poncho-oz. Перенос в `ops` — отдельным решением до прод-прогона.
+
+## Квоты
+
+Один токен на WB и Ozon. Ozon-ветка жжёт свой пул `ozon_external`
+(10 000/день) — с WB-прогоном за квоту не конкурирует.
+Справочник ниш (4 377) ≈ 9 страниц; 2 фокус-ниши ≈ 10 запросов.
+
+## Запуск
+
+Все команды — **из корня репозитория `poncho-ai`** (рядом лежит `poncho-oz`;
+config лежит в каталоге утилиты, поэтому путь к нему указываем явно).
+
+```bash
+cd ~/dev/poncho-ai   # корень poncho-ai
+
+# mock: ни API, ни БД
+go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
+  --config cmd/data-downloaders/download-mpstats-ozon-niche-v2/config.yaml --mock
+
+# реальный API в тестовую Ozon-БД: токен из poncho-ai/.env,
+# креды PG_* — из соседнего poncho-oz/.env
+set -a; . ./.env; . ../poncho-oz/.env; set +a
+go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
+  --config cmd/data-downloaders/download-mpstats-ozon-niche-v2/config.yaml
+
+# фокус-смоук на 1 нише
+go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
+  --config cmd/data-downloaders/download-mpstats-ozon-niche-v2/config.yaml --limit-niches 1
+
+# принудительно перекачать справочник ниш мимо TTL
+go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
+  --config cmd/data-downloaders/download-mpstats-ozon-niche-v2/config.yaml --refresh-niches
+```
+
+Прод — `run-mpstats-ozon-niche-v2.sh` на VPS2 (креды Ozon-БД из
+`poncho-oz/.env`, токен из `poncho-ai/.env`).
+
+## Фазы
+
+Реестр (10, зеркало WB): `niches_by_date`, `niche_items`, `niche_sellers`,
+`niche_keywords`, `categories_list`, `niche_categories`, `category_daily`,
+`category_sellers`, `keyword_frequency`, `item_keywords`. В O1 исполняются
+первые две; остальные — O2–O5.
+
+Наборы — в yaml (`mpstats.phases`): `default` + `sets`. `--phases <набор>`
+из CLI; `full` зашит; опечатка — fail-fast до HTTP; пара
+`category_daily`+`category_sellers` не разлучается.
+
+## Фокус ниш
+
+`mpstats.niche_allowlist` — список `niche_id`. Пусто = только справочник.
+Текущий состав (09.12, зимний ассортимент): 7530 (жен. куртки/пуховики),
+7545 (муж.). Расширяется правкой списка без изменения кода.

@@ -1,0 +1,448 @@
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ilkoid/poncho-ai/pkg/mpstatsozon"
+)
+
+// Compile-time assertion: PgMpStatsOzonRepo implements mpstatsozon.Writer.
+var _ mpstatsozon.Writer = (*PgMpStatsOzonRepo)(nil)
+
+// PgMpStatsOzonRepo implements mpstatsozon.Writer for PostgreSQL,
+// база ozon_data_test / ozon_data_prod (схема raw, таблицы ozon_mpstats_*).
+type PgMpStatsOzonRepo struct {
+	pool *pgxpool.Pool
+}
+
+// NewPgMpStatsOzonRepo создаёт репозиторий Ozon-ветки.
+func NewPgMpStatsOzonRepo(pool *pgxpool.Pool) *PgMpStatsOzonRepo {
+	return &PgMpStatsOzonRepo{pool: pool}
+}
+
+// InitSchema создаёт Ozon-таблицы (идемпотентно).
+func (r *PgMpStatsOzonRepo) InitSchema(ctx context.Context) error {
+	return initMpStatsOzonSchema(ctx, r.pool)
+}
+
+const (
+	pgOzonNichesChunk        = 500
+	pgOzonNicheSubjectsChunk = 500
+	pgOzonNicheDailyChunk    = 500
+	pgOzonNicheItemsChunk    = 100 // широкие строки (raw JSONB)
+)
+
+const insertOzonNichesPrefixSQL = `INSERT INTO raw.ozon_mpstats_niches (
+    niche_id, category, first_date,
+    items, items_new, items_with_count, items_with_count_percent,
+    items_with_sells, items_with_sells_percent, items_with_sells_percent_count,
+    brands, brands_with_sells, brands_with_sells_percent,
+    sellers, sellers_with_sells, sellers_with_sells_percent,
+    sales, sales_estimated, revenue, revenue_estimated,
+    min_price_final, max_price_final, avg_price_final, median_price_final,
+    min_price_final_with_sells, max_price_final_with_sells,
+    avg_price_final_with_sells, median_price_final_with_sells,
+    avg_rating, avg_rating_with_sells,
+    count_sum, turnover_in_days, revenue_potential, lost_profit, lost_profit_percent,
+    frozen_stocks, frozen_stocks_cost, frozen_stocks_percent,
+    seasonality_level, favorite, snapshot_date, raw
+) VALUES `
+
+const insertOzonNichesOnConflictSQL = `
+ON CONFLICT (niche_id) DO UPDATE SET
+    category                       = EXCLUDED.category,
+    first_date                     = EXCLUDED.first_date,
+    items                          = EXCLUDED.items,
+    items_new                      = EXCLUDED.items_new,
+    items_with_count               = EXCLUDED.items_with_count,
+    items_with_count_percent       = EXCLUDED.items_with_count_percent,
+    items_with_sells               = EXCLUDED.items_with_sells,
+    items_with_sells_percent       = EXCLUDED.items_with_sells_percent,
+    items_with_sells_percent_count = EXCLUDED.items_with_sells_percent_count,
+    brands                         = EXCLUDED.brands,
+    brands_with_sells              = EXCLUDED.brands_with_sells,
+    brands_with_sells_percent      = EXCLUDED.brands_with_sells_percent,
+    sellers                        = EXCLUDED.sellers,
+    sellers_with_sells             = EXCLUDED.sellers_with_sells,
+    sellers_with_sells_percent     = EXCLUDED.sellers_with_sells_percent,
+    sales                          = EXCLUDED.sales,
+    sales_estimated                = EXCLUDED.sales_estimated,
+    revenue                        = EXCLUDED.revenue,
+    revenue_estimated              = EXCLUDED.revenue_estimated,
+    min_price_final                = EXCLUDED.min_price_final,
+    max_price_final                = EXCLUDED.max_price_final,
+    avg_price_final                = EXCLUDED.avg_price_final,
+    median_price_final             = EXCLUDED.median_price_final,
+    min_price_final_with_sells     = EXCLUDED.min_price_final_with_sells,
+    max_price_final_with_sells     = EXCLUDED.max_price_final_with_sells,
+    avg_price_final_with_sells     = EXCLUDED.avg_price_final_with_sells,
+    median_price_final_with_sells  = EXCLUDED.median_price_final_with_sells,
+    avg_rating                     = EXCLUDED.avg_rating,
+    avg_rating_with_sells          = EXCLUDED.avg_rating_with_sells,
+    count_sum                      = EXCLUDED.count_sum,
+    turnover_in_days               = EXCLUDED.turnover_in_days,
+    revenue_potential              = EXCLUDED.revenue_potential,
+    lost_profit                    = EXCLUDED.lost_profit,
+    lost_profit_percent            = EXCLUDED.lost_profit_percent,
+    frozen_stocks                  = EXCLUDED.frozen_stocks,
+    frozen_stocks_cost             = EXCLUDED.frozen_stocks_cost,
+    frozen_stocks_percent          = EXCLUDED.frozen_stocks_percent,
+    seasonality_level              = EXCLUDED.seasonality_level,
+    favorite                       = EXCLUDED.favorite,
+    snapshot_date                  = EXCLUDED.snapshot_date,
+    raw                            = EXCLUDED.raw,
+    updated_at                     = now()
+`
+
+const ozonNichesCols = 42
+
+// SaveNiches upsert-ит справочник ниш.
+func (r *PgMpStatsOzonRepo) SaveNiches(ctx context.Context, rows []mpstatsozon.NicheRow) (int, error) {
+	seen := make(map[int64]bool, len(rows))
+	dedup := rows[:0:0]
+	for _, row := range rows {
+		if row.ID == 0 || seen[row.ID] {
+			continue
+		}
+		seen[row.ID] = true
+		dedup = append(dedup, row)
+	}
+	// Каталог пишем атомарно (одна транзакция на все чанки): иначе частично
+	// сохранённый справочник получал свежий updated_at, TTL 7 дней считал его
+	// свежим и следующие прогоны не перекачивали каталог и не проверяли
+	// покрытие (аудит 09.12, WARNING-2).
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("niches tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	n, err := ozonSaveRows(tx, ctx, "niches", dedup, pgOzonNichesChunk, ozonNichesCols,
+		insertOzonNichesPrefixSQL, insertOzonNichesOnConflictSQL,
+		func(rows []mpstatsozon.NicheRow) (int, []any) {
+			args := make([]any, 0, len(rows)*ozonNichesCols)
+			for _, row := range rows {
+				args = append(args,
+					row.ID, row.Category, nilIfEmpty(row.FirstDate),
+					row.Items.Int64(), row.ItemsNew.Int64(), row.ItemsWithCount.Int64(), row.ItemsWithCountPercent.Float(),
+					row.ItemsWithSells.Int64(), row.ItemsWithSellsPercent.Float(), row.ItemsWithSellsPercentCount.Float(),
+					row.Brands.Int64(), row.BrandsWithSells.Int64(), row.BrandsWithSellsPercent.Float(),
+					row.Sellers.Int64(), row.SellersWithSells.Int64(), row.SellersWithSellsPercent.Float(),
+					row.Sales.Int64(), row.SalesEstimated.Int64(), row.Revenue.Float(), row.RevenueEstimated.Float(),
+					row.MinPriceFinal.Float(), row.MaxPriceFinal.Float(), row.AvgPriceFinal.Float(), row.MedianPriceFinal.Float(),
+					row.MinPriceFinalWithSells.Float(), row.MaxPriceFinalWithSells.Float(),
+					row.AvgPriceFinalWithSells.Float(), row.MedianPriceFinalWithSells.Float(),
+					row.AvgRating.Float(), row.AvgRatingWithSells.Float(),
+					row.CountSum.Int64(), row.TurnoverInDays.Float(), row.RevenuePotential.Float(),
+					row.LostProfit.Float(), row.LostProfitPercent.Float(),
+					row.FrozenStocks.Int64(), row.FrozenStocksCost.Float(), row.FrozenStocksPercent.Float(),
+					row.SeasonalityLevel.Int64(), row.Favorite, row.SnapshotDate, []byte(row.Raw),
+				)
+			}
+			return len(rows), args
+		})
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("niches commit: %w", err)
+	}
+	return n, nil
+}
+
+const insertOzonNicheSubjectsPrefixSQL = `INSERT INTO raw.ozon_mpstats_niche_subjects (
+    niche_id, subject_id, subject_group, subject_name
+) VALUES `
+
+const insertOzonNicheSubjectsOnConflictSQL = `
+ON CONFLICT (niche_id, subject_id) DO UPDATE SET
+    subject_group = EXCLUDED.subject_group,
+    subject_name  = EXCLUDED.subject_name,
+    updated_at    = now()
+`
+
+// SaveNicheSubjects upsert-ит мост ниша↔WB-предмет.
+func (r *PgMpStatsOzonRepo) SaveNicheSubjects(ctx context.Context, rows []mpstatsozon.NicheSubjectRow) (int, error) {
+	type key struct {
+		N int64
+		S int64
+	}
+	seen := make(map[key]bool, len(rows))
+	dedup := rows[:0:0]
+	for _, row := range rows {
+		k := key{row.NicheID, row.SubjectID}
+		if row.NicheID == 0 || row.SubjectID == 0 || seen[k] {
+			continue
+		}
+		seen[k] = true
+		dedup = append(dedup, row)
+	}
+	return ozonSaveRows(r.pool, ctx, "niche_subjects", dedup, pgOzonNicheSubjectsChunk, 4,
+		insertOzonNicheSubjectsPrefixSQL, insertOzonNicheSubjectsOnConflictSQL,
+		func(rows []mpstatsozon.NicheSubjectRow) (int, []any) {
+			args := make([]any, 0, len(rows)*4)
+			for _, row := range rows {
+				args = append(args, row.NicheID, row.SubjectID, row.SubjectGroup, row.SubjectName)
+			}
+			return len(rows), args
+		})
+}
+
+const insertOzonNicheDailyPrefixSQL = `INSERT INTO raw.ozon_mpstats_niche_daily (
+    niche_id, period_date, balance, balance_price, avg_price,
+    items, items_with_sells, brands, brands_with_sells, sellers, sellers_with_sells,
+    sales, sales_estimated, revenue, revenue_estimated, comments, rating, avg_sale_price, raw
+) VALUES `
+
+const insertOzonNicheDailyOnConflictSQL = `
+ON CONFLICT (niche_id, period_date) DO UPDATE SET
+    balance            = EXCLUDED.balance,
+    balance_price      = EXCLUDED.balance_price,
+    avg_price          = EXCLUDED.avg_price,
+    items              = EXCLUDED.items,
+    items_with_sells   = EXCLUDED.items_with_sells,
+    brands             = EXCLUDED.brands,
+    brands_with_sells  = EXCLUDED.brands_with_sells,
+    sellers            = EXCLUDED.sellers,
+    sellers_with_sells = EXCLUDED.sellers_with_sells,
+    sales              = EXCLUDED.sales,
+    sales_estimated    = EXCLUDED.sales_estimated,
+    revenue            = EXCLUDED.revenue,
+    revenue_estimated  = EXCLUDED.revenue_estimated,
+    comments           = EXCLUDED.comments,
+    rating             = EXCLUDED.rating,
+    avg_sale_price     = EXCLUDED.avg_sale_price,
+    raw                = EXCLUDED.raw,
+    updated_at         = now()
+`
+
+const ozonNicheDailyCols = 19
+
+// SaveNicheDaily upsert-ит строки агрегатов ниши.
+func (r *PgMpStatsOzonRepo) SaveNicheDaily(ctx context.Context, rows []mpstatsozon.NicheDailyRow) (int, error) {
+	type key struct {
+		N int64
+		P string
+	}
+	seen := make(map[key]bool, len(rows))
+	dedup := rows[:0:0]
+	for _, row := range rows {
+		k := key{row.NicheID, row.PeriodDate}
+		if row.NicheID == 0 || row.PeriodDate == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		dedup = append(dedup, row)
+	}
+	return ozonSaveRows(r.pool, ctx, "niche_daily", dedup, pgOzonNicheDailyChunk, ozonNicheDailyCols,
+		insertOzonNicheDailyPrefixSQL, insertOzonNicheDailyOnConflictSQL,
+		func(rows []mpstatsozon.NicheDailyRow) (int, []any) {
+			args := make([]any, 0, len(rows)*ozonNicheDailyCols)
+			for _, row := range rows {
+				args = append(args,
+					row.NicheID, row.PeriodDate, row.Balance.Int64(), row.BalancePrice.Float(), row.AvgPrice.Float(),
+					row.Items.Int64(), row.ItemsWithSells.Int64(), row.Brands.Int64(), row.BrandsWithSells.Int64(),
+					row.Sellers.Int64(), row.SellersWithSells.Int64(),
+					row.Sales.Int64(), row.SalesEstimated.Int64(), row.Revenue.Float(), row.RevenueEstimated.Float(),
+					row.Comments.Float(), row.Rating.Float(), row.AvgSalePrice.Float(), []byte(row.Raw),
+				)
+			}
+			return len(rows), args
+		})
+}
+
+const insertOzonNicheItemsPrefixSQL = `INSERT INTO raw.ozon_mpstats_niche_items (
+    niche_id, snapshot_date, nm_id, name, brand, seller, seller_id, category,
+    category_position, categories_count, final_price, final_price_average,
+    final_price_min, final_price_max, final_price_median, start_price, ozon_card_price,
+    balance, balance_fbs, days_in_stock, days_in_site, sales, sales_estimated,
+    sales_per_day_average, sales_per_comments, revenue, revenue_estimated, days_with_sales,
+    average_if_in_stock, revenue_potential, revenue_average, lost_profit, lost_profit_percent,
+    percent_from_revenue, model_id, model_revenue, model_revenue_percent, comments,
+    comments_for_period, rating, is_fbs, sku_first_date, picscount, hasvideo, turnover_days,
+    turnover_once, frozen_stocks, frozen_stocks_cost, frozen_stocks_percent, warehouses_count,
+    name_length, raw
+) VALUES `
+
+const insertOzonNicheItemsOnConflictSQL = `
+ON CONFLICT (niche_id, snapshot_date, nm_id) DO UPDATE SET
+    name                  = EXCLUDED.name,
+    brand                 = EXCLUDED.brand,
+    seller                = EXCLUDED.seller,
+    seller_id             = EXCLUDED.seller_id,
+    category              = EXCLUDED.category,
+    category_position     = EXCLUDED.category_position,
+    categories_count      = EXCLUDED.categories_count,
+    final_price           = EXCLUDED.final_price,
+    final_price_average   = EXCLUDED.final_price_average,
+    final_price_min       = EXCLUDED.final_price_min,
+    final_price_max       = EXCLUDED.final_price_max,
+    final_price_median    = EXCLUDED.final_price_median,
+    start_price           = EXCLUDED.start_price,
+    ozon_card_price       = EXCLUDED.ozon_card_price,
+    balance               = EXCLUDED.balance,
+    balance_fbs           = EXCLUDED.balance_fbs,
+    days_in_stock         = EXCLUDED.days_in_stock,
+    days_in_site          = EXCLUDED.days_in_site,
+    sales                 = EXCLUDED.sales,
+    sales_estimated       = EXCLUDED.sales_estimated,
+    sales_per_day_average = EXCLUDED.sales_per_day_average,
+    sales_per_comments    = EXCLUDED.sales_per_comments,
+    revenue               = EXCLUDED.revenue,
+    revenue_estimated     = EXCLUDED.revenue_estimated,
+    days_with_sales       = EXCLUDED.days_with_sales,
+    average_if_in_stock   = EXCLUDED.average_if_in_stock,
+    revenue_potential     = EXCLUDED.revenue_potential,
+    revenue_average       = EXCLUDED.revenue_average,
+    lost_profit           = EXCLUDED.lost_profit,
+    lost_profit_percent   = EXCLUDED.lost_profit_percent,
+    percent_from_revenue  = EXCLUDED.percent_from_revenue,
+    model_id              = EXCLUDED.model_id,
+    model_revenue         = EXCLUDED.model_revenue,
+    model_revenue_percent = EXCLUDED.model_revenue_percent,
+    comments              = EXCLUDED.comments,
+    comments_for_period   = EXCLUDED.comments_for_period,
+    rating                = EXCLUDED.rating,
+    is_fbs                = EXCLUDED.is_fbs,
+    sku_first_date        = EXCLUDED.sku_first_date,
+    picscount             = EXCLUDED.picscount,
+    hasvideo              = EXCLUDED.hasvideo,
+    turnover_days         = EXCLUDED.turnover_days,
+    turnover_once         = EXCLUDED.turnover_once,
+    frozen_stocks         = EXCLUDED.frozen_stocks,
+    frozen_stocks_cost    = EXCLUDED.frozen_stocks_cost,
+    frozen_stocks_percent = EXCLUDED.frozen_stocks_percent,
+    warehouses_count      = EXCLUDED.warehouses_count,
+    name_length           = EXCLUDED.name_length,
+    raw                   = EXCLUDED.raw,
+    updated_at            = now()
+`
+
+const ozonNicheItemsCols = 52
+
+// SaveNicheItems upsert-ит товары ниши.
+func (r *PgMpStatsOzonRepo) SaveNicheItems(ctx context.Context, rows []mpstatsozon.NicheItemRow) (int, error) {
+	type key struct {
+		N int64
+		D string
+		I int64
+	}
+	seen := make(map[key]bool, len(rows))
+	dedup := rows[:0:0]
+	for _, row := range rows {
+		k := key{row.NicheID, row.SnapshotDate, row.NMID}
+		if row.NMID == 0 || row.SnapshotDate == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		dedup = append(dedup, row)
+	}
+	return ozonSaveRows(r.pool, ctx, "niche_items", dedup, pgOzonNicheItemsChunk, ozonNicheItemsCols,
+		insertOzonNicheItemsPrefixSQL, insertOzonNicheItemsOnConflictSQL,
+		func(rows []mpstatsozon.NicheItemRow) (int, []any) {
+			args := make([]any, 0, len(rows)*ozonNicheItemsCols)
+			for _, row := range rows {
+				args = append(args,
+					row.NicheID, row.SnapshotDate, row.NMID, row.Name, row.Brand, row.Seller,
+					row.SellerID.Int64(), row.Category, row.CategoryPosition.Int64(), row.CategoriesCount.Int64(),
+					row.FinalPrice.Float(), row.FinalPriceAverage.Float(), row.FinalPriceMin.Float(),
+					row.FinalPriceMax.Float(), row.FinalPriceMedian.Float(), row.StartPrice.Float(), row.OzonCardPrice.Float(),
+					row.Balance.Int64(), row.BalanceFBS.Int64(), row.DaysInStock.Int64(), row.DaysInSite.Int64(),
+					row.Sales.Int64(), row.SalesEstimated.Int64(), row.SalesPerDayAverage.Float(),
+					row.SalesPerComments.Float(), row.Revenue.Float(), row.RevenueEstimated.Float(),
+					row.DaysWithSales.Int64(), row.AverageIfInStock.Float(), row.RevenuePotential.Float(),
+					row.RevenueAverage.Float(), row.LostProfit.Float(), row.LostProfitPercent.Float(),
+					row.PercentFromRevenue.Float(), row.ModelID.Int64(), row.ModelRevenue.Float(),
+					row.ModelRevenuePercent.Float(), row.Comments.Int64(), row.CommentsForPeriod.Int64(),
+					row.Rating.Float(), row.IsFBS.Int64(), nilIfEmpty(row.SKUFirstDate), row.PicsCount.Int64(),
+					row.HasVideo.Int64(), row.TurnoverDays.Float(), row.TurnoverOnce.Float(),
+					row.FrozenStocks.Int64(), row.FrozenStocksCost.Float(), row.FrozenStocksPercent.Float(),
+					row.WarehousesCount.Int64(), row.NameLength.Int64(), []byte(row.Raw),
+				)
+			}
+			return len(rows), args
+		})
+}
+
+const insertOzonRunsPrefixSQL = `INSERT INTO raw.ozon_mpstats_runs (
+    started_at, finished_at, snapshot_date, window_d1, window_d2,
+    phase_set, phases_disabled, niches_loaded, niches_fresh, niches_total,
+    focused_niches, bridge_rows, daily_rows, item_rows, errors, status, error
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
+
+// SaveRun пишет журнал прогона. Сборка аргументов — в buildOzonRunArgs
+// (чистая функция, юнит-тестируется без БД).
+func (r *PgMpStatsOzonRepo) SaveRun(ctx context.Context, log mpstatsozon.RunLog) error {
+	_, err := r.pool.Exec(ctx, insertOzonRunsPrefixSQL, buildOzonRunArgs(log)...)
+	if err != nil {
+		return fmt.Errorf("save ozon run: %w", err)
+	}
+	return nil
+}
+
+// buildOzonRunArgs собирает 17 аргументов INSERT-а журнала в порядке
+// insertOzonRunsPrefixSQL. nil PhasesDisabled нормализуется в пустой срез:
+// TEXT[] NOT NULL не принимает SQL NULL — набор без скипов (ниль-список)
+// иначе роняет прогон на записи журнала (эталон WB:
+// mpstats_repo.go SaveRun). Вынесено из SaveRun для unit-теста без БД.
+func buildOzonRunArgs(l mpstatsozon.RunLog) []any {
+	disabled := l.PhasesDisabled
+	if disabled == nil {
+		disabled = []string{}
+	}
+	return []any{
+		l.StartedAt, l.FinishedAt, nilIfEmpty(l.SnapshotDate), nilIfEmpty(l.WindowD1), nilIfEmpty(l.WindowD2),
+		l.PhaseSet, disabled, l.NichesLoaded, l.NichesFresh, l.NichesTotal,
+		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.Errors, l.Status, l.Error,
+	}
+}
+
+// NichesFreshSince — обновлялся ли справочник ниш после t (TTL-гард).
+func (r *PgMpStatsOzonRepo) NichesFreshSince(ctx context.Context, t time.Time) (bool, error) {
+	var fresh bool
+	err := r.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM raw.ozon_mpstats_niches WHERE updated_at > $1)`, t).Scan(&fresh)
+	return fresh, err
+}
+
+// ozonExecer — минимальный интерфейс Exec, общий для *pgxpool.Pool и pgx.Tx.
+// Нужен, чтобы один и тот же чанк-цикл работал и вне, и внутри транзакции.
+type ozonExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+// ozonSaveRows — общий чанк-dedup-exec цикл (аналогичен mpstats_repo.saveRows).
+func ozonSaveRows[T any](
+	exec ozonExecer,
+	ctx context.Context, label string, rows []T, chunk, cols int,
+	prefix, onConflict string, build func([]T) (int, []any),
+) (int, error) {
+	total := 0
+	for start := 0; start < len(rows); start += chunk {
+		end := start + chunk
+		if end > len(rows) {
+			end = len(rows)
+		}
+		part := rows[start:end]
+		n, args := build(part)
+		query := BuildMultiRowInsert(prefix, onConflict, n, cols)
+		tag, err := exec.Exec(ctx, query, args...)
+		if err != nil {
+			return total, fmt.Errorf("%s: %w", label, err)
+		}
+		total += int(tag.RowsAffected())
+	}
+	return total, nil
+}
+
+// nilIfEmpty — пустая строка в NULL (для DATE/TEXT-полей, которых может не быть).
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}

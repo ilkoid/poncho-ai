@@ -76,6 +76,18 @@ func NewClient(opts ClientOptions) *Client {
 	}
 }
 
+// PostJSON — публичная обёртка над postJSON для внешних доменов на том же
+// клиенте (Ozon-ветка MPStats, pkg/mpstatsozon: тот же хост/токен/ретраи,
+// другой base_url). Поведение 1:1 с приватным postJSON.
+func (c *Client) PostJSON(ctx context.Context, path string, query url.Values, body any, out any) error {
+	return c.postJSON(ctx, path, query, body, out)
+}
+
+// GetJSON — публичная обёртка над getJSON (см. PostJSON).
+func (c *Client) GetJSON(ctx context.Context, path string, query url.Values, out any) error {
+	return c.getJSON(ctx, path, query, out)
+}
+
 // postJSON выполняет POST к пути API: простые параметры в query,
 // AG-Grid-обвязка (startRow/endRow/sortModel) — в JSON-body
 // (официальная дока body-parameters; живые пробы 04.12 подтвердили оба канала).

@@ -1,0 +1,333 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Ozon-ветка MPStats (этап O1, 09.12): таблицы в отдельной Ozon-БД
+// (ozon_data_test / ozon_data_prod), схема слоя raw — канон poncho-oz
+// docs/db-layers.md: «слой = PG-схема, домен = префикс таблицы». Префикс
+// ozon_ (домен Ozon) + mpstats (источник) + сущность.
+//
+// ensureOzonSchemas создаёт схемы слоёв идемпотентно (как ensureSchemas в
+// poncho-oz/pkg/storage/postgres/layers.go): разметка слоёв видна с первого
+// дня. Каждый DDL — отдельный Exec (pgx в extended protocol выполняет только
+// первый statement многооператорной строки).
+const (
+	ozonSchemaRaw       = "raw"
+	ozonSchemaAnalytics = "analytics"
+	ozonSchemaRecs      = "recs"
+	ozonSchemaCfg       = "cfg"
+	ozonSchemaOps       = "ops"
+)
+
+var ozonLayerSchemas = []string{ozonSchemaRaw, ozonSchemaAnalytics, ozonSchemaRecs, ozonSchemaCfg, ozonSchemaOps}
+
+func ensureOzonSchemas(ctx context.Context, pool *pgxpool.Pool) error {
+	for _, s := range ozonLayerSchemas {
+		if _, err := pool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", s)); err != nil {
+			return fmt.Errorf("create schema %s: %w", s, err)
+		}
+	}
+	return nil
+}
+
+// ozonMpStatsNichesTableSQL — справочник ниш Ozon (POST /niche/list).
+// Снимок «последний срез» на snapshot_date; raw — исходный JSON строки.
+const ozonMpStatsNichesTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_niches (
+    niche_id                         BIGINT PRIMARY KEY,
+    category                         TEXT NOT NULL DEFAULT '',
+    first_date                       TEXT,
+    items                            BIGINT,
+    items_new                        BIGINT,
+    items_with_count                 BIGINT,
+    items_with_count_percent         NUMERIC(8,2),
+    items_with_sells                 BIGINT,
+    items_with_sells_percent         NUMERIC(8,2),
+    items_with_sells_percent_count   NUMERIC(8,2),
+    brands                           BIGINT,
+    brands_with_sells                BIGINT,
+    brands_with_sells_percent        NUMERIC(8,2),
+    sellers                          BIGINT,
+    sellers_with_sells               BIGINT,
+    sellers_with_sells_percent       NUMERIC(8,2),
+    sales                            BIGINT,
+    sales_estimated                  BIGINT,
+    revenue                          NUMERIC(20,2),
+    revenue_estimated                NUMERIC(20,2),
+    min_price_final                  NUMERIC(14,2),
+    max_price_final                  NUMERIC(14,2),
+    avg_price_final                  NUMERIC(14,2),
+    median_price_final               NUMERIC(14,2),
+    min_price_final_with_sells       NUMERIC(14,2),
+    max_price_final_with_sells       NUMERIC(14,2),
+    avg_price_final_with_sells       NUMERIC(14,2),
+    median_price_final_with_sells    NUMERIC(14,2),
+    avg_rating                       NUMERIC(5,2),
+    avg_rating_with_sells            NUMERIC(5,2),
+    count_sum                        BIGINT,
+    turnover_in_days                 NUMERIC(12,2),
+    revenue_potential                NUMERIC(20,2),
+    lost_profit                      NUMERIC(20,2),
+    lost_profit_percent              NUMERIC(8,2),
+    frozen_stocks                    BIGINT,
+    frozen_stocks_cost               NUMERIC(20,2),
+    frozen_stocks_percent            NUMERIC(8,2),
+    seasonality_level                BIGINT,
+    favorite                         BOOLEAN NOT NULL DEFAULT FALSE,
+    snapshot_date                    DATE NOT NULL,
+    raw                              JSONB NOT NULL,
+    updated_at                       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+`
+
+const ozonMpStatsNichesIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niches_snapshot ON raw.ozon_mpstats_niches (snapshot_date);
+`
+
+// ozonMpStatsNicheSubjectsTableSQL — мост ниша Ozon → WB-предмет
+// (GET /niche/{id} → wb_subjects). subject_id — общий ключ с
+// public.cards.subject_id в WB-базе; кросс-БД join не делаем.
+const ozonMpStatsNicheSubjectsTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_niche_subjects (
+    niche_id        BIGINT NOT NULL,
+    subject_id      BIGINT NOT NULL,
+    subject_group   TEXT NOT NULL DEFAULT '',
+    subject_name    TEXT NOT NULL DEFAULT '',
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (niche_id, subject_id)
+);
+`
+
+// ozonMpStatsNicheDailyTableSQL — агрегаты ниши за период (POST /niche/by_date).
+// period_date — НАЧАЛО периода (для group_by=week — понедельник; live:
+// 11-09, 11-16, …, 12-07), НЕ конец. Первый/последний периоды окна частичные —
+// sum() по строкам ≠ ровно сумма за окно; точное окно — group_by=day или
+// клиппинг периодов. upsert по (niche_id, period_date) идемпотентен. ПОТОКИ
+// (можно суммировать по окну): sales, revenue, revenue_estimated,
+// sales_estimated. СНАПШОТ-НА-ПЕРИОД (НЕ суммировать): balance*, avg_price,
+// items*, brands*, sellers*, comments, rating, avg_sale_price.
+const ozonMpStatsNicheDailyTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_niche_daily (
+    niche_id            BIGINT NOT NULL,
+    period_date         DATE   NOT NULL,
+    balance             BIGINT,
+    balance_price       NUMERIC(20,2),
+    avg_price           NUMERIC(14,2),
+    items               BIGINT,
+    items_with_sells    BIGINT,
+    brands              BIGINT,
+    brands_with_sells   BIGINT,
+    sellers             BIGINT,
+    sellers_with_sells  BIGINT,
+    sales               BIGINT,
+    sales_estimated     BIGINT,
+    revenue             NUMERIC(20,2),
+    revenue_estimated   NUMERIC(20,2),
+    comments            NUMERIC(14,2),
+    rating              NUMERIC(5,2),
+    avg_sale_price      NUMERIC(14,2),
+    raw                 JSONB NOT NULL,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (niche_id, period_date)
+);
+`
+
+const ozonMpStatsNicheDailyIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_daily_date ON raw.ozon_mpstats_niche_daily (period_date);
+`
+
+// ozonMpStatsNicheItemsTableSQL — топ-товаров ниши (POST /niche/items) на
+// snapshot_date. Окна соседних снапшотов перекрываются — sum() по
+// snapshot_date запрещён. Графовые массивы (graph, price_graph, ...) и
+// url/thumb целиком в raw.
+const ozonMpStatsNicheItemsTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_niche_items (
+    niche_id               BIGINT NOT NULL,
+    snapshot_date          DATE   NOT NULL,
+    nm_id                  BIGINT NOT NULL,
+    name                   TEXT NOT NULL DEFAULT '',
+    brand                  TEXT NOT NULL DEFAULT '',
+    seller                 TEXT NOT NULL DEFAULT '',
+    seller_id              BIGINT,
+    category               TEXT NOT NULL DEFAULT '',
+    category_position      BIGINT,
+    categories_count       BIGINT,
+    final_price            NUMERIC(14,2),
+    final_price_average    NUMERIC(14,2),
+    final_price_min        NUMERIC(14,2),
+    final_price_max        NUMERIC(14,2),
+    final_price_median     NUMERIC(14,2),
+    start_price            NUMERIC(14,2),
+    ozon_card_price        NUMERIC(14,2),
+    balance                BIGINT,
+    balance_fbs            BIGINT,
+    days_in_stock          BIGINT,
+    days_in_site           BIGINT,
+    sales                  BIGINT,
+    sales_estimated        BIGINT,
+    sales_per_day_average  NUMERIC(14,2),
+    sales_per_comments     NUMERIC(14,2),
+    revenue                NUMERIC(20,2),
+    revenue_estimated      NUMERIC(20,2),
+    days_with_sales        BIGINT,
+    average_if_in_stock    NUMERIC(14,2),
+    revenue_potential      NUMERIC(20,2),
+    revenue_average        NUMERIC(20,2),
+    lost_profit            NUMERIC(20,2),
+    lost_profit_percent    NUMERIC(8,2),
+    percent_from_revenue   NUMERIC(8,2),
+    model_id               BIGINT,
+    model_revenue          NUMERIC(20,2),
+    model_revenue_percent  NUMERIC(8,2),
+    comments               BIGINT,
+    comments_for_period    BIGINT,
+    rating                 NUMERIC(5,2),
+    is_fbs                 BIGINT,
+    sku_first_date         TEXT,
+    picscount              BIGINT,
+    hasvideo               BIGINT,
+    turnover_days          NUMERIC(14,2),
+    turnover_once          NUMERIC(14,2),
+    frozen_stocks          BIGINT,
+    frozen_stocks_cost     NUMERIC(20,2),
+    frozen_stocks_percent  NUMERIC(8,2),
+    warehouses_count       BIGINT,
+    name_length            BIGINT,
+    raw                    JSONB NOT NULL,
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (niche_id, snapshot_date, nm_id)
+);
+`
+
+const ozonMpStatsNicheItemsNmIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_items_nm ON raw.ozon_mpstats_niche_items (nm_id);
+`
+
+// ozonMpStatsRunsTableSQL — журнал прогонов (машинно-проверяемая полнота среза).
+const ozonMpStatsRunsTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_runs (
+    id               BIGSERIAL PRIMARY KEY,
+    started_at       TIMESTAMPTZ NOT NULL,
+    finished_at      TIMESTAMPTZ NOT NULL,
+    snapshot_date    DATE,
+    window_d1        DATE,
+    window_d2        DATE,
+    phase_set        TEXT NOT NULL DEFAULT '',
+    phases_disabled  TEXT[] NOT NULL DEFAULT '{}',
+    niches_loaded    BIGINT NOT NULL DEFAULT 0,
+    niches_fresh     BOOLEAN NOT NULL DEFAULT FALSE,
+    niches_total     BIGINT NOT NULL DEFAULT 0,
+    focused_niches   BIGINT NOT NULL DEFAULT 0,
+    bridge_rows      BIGINT NOT NULL DEFAULT 0,
+    daily_rows       BIGINT NOT NULL DEFAULT 0,
+    item_rows        BIGINT NOT NULL DEFAULT 0,
+    errors           BIGINT NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'ok',  -- ok | errors | failed: errors = прогон дошёл, были ошибки ниш; failed = прерван
+    error            TEXT NOT NULL DEFAULT ''
+);
+`
+
+// initMpStatsOzonSchema создаёт Ozon-таблицы. Каждый DDL — отдельный Exec.
+func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	if err := ensureOzonSchemas(ctx, pool); err != nil {
+		return err
+	}
+	for _, stmt := range []struct {
+		name string
+		sql  string
+	}{
+		{"ozon_mpstats_niches", ozonMpStatsNichesTableSQL},
+		{"idx_ozon_mpstats_niches_snapshot", ozonMpStatsNichesIndexSQL},
+		{"ozon_mpstats_niche_subjects", ozonMpStatsNicheSubjectsTableSQL},
+		{"ozon_mpstats_niche_daily", ozonMpStatsNicheDailyTableSQL},
+		{"idx_ozon_mpstats_niche_daily_date", ozonMpStatsNicheDailyIndexSQL},
+		{"ozon_mpstats_niche_items", ozonMpStatsNicheItemsTableSQL},
+		{"idx_ozon_mpstats_niche_items_nm", ozonMpStatsNicheItemsNmIndexSQL},
+		{"ozon_mpstats_runs", ozonMpStatsRunsTableSQL},
+	} {
+		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
+			return fmt.Errorf("%s: %w", stmt.name, err)
+		}
+	}
+	if err := migrateOzonNicheItemsDecimalFields(ctx, pool); err != nil {
+		return err
+	}
+	return grantOzonMpStatsReadonly(ctx, pool)
+}
+
+// ozonNicheItemsDecimalCols — поля /niche/items, дробные в API (спека:
+// average_if_in_stock 131.97, turnover_days 20.3, turnover_once 1.88).
+// Ранний DDL объявлял их BIGINT — у 57–65% строк терялась дробная часть.
+var ozonNicheItemsDecimalCols = []string{"average_if_in_stock", "turnover_days", "turnover_once"}
+
+// migrateOzonNicheItemsDecimalFields приводит колонки к NUMERIC(14,2), если в
+// уже созданной БД они остались BIGINT (создание таблицы IF NOT EXISTS тип
+// существующей колонки не меняет). Идемпотентно: повторный запуск видит
+// data_type=numeric и ничего не делает. Каждый ALTER — отдельным Exec (канон:
+// pgx в extended protocol исполняет только первый statement строки).
+func migrateOzonNicheItemsDecimalFields(ctx context.Context, pool *pgxpool.Pool) error {
+	const table = "ozon_mpstats_niche_items"
+	for _, col := range ozonNicheItemsDecimalCols {
+		var dataType string
+		err := pool.QueryRow(ctx, `
+SELECT data_type FROM information_schema.columns
+WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
+			ozonSchemaRaw, table, col).Scan(&dataType)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue // таблицы/колонки нет — CREATE TABLE выше создал её с новым типом
+		}
+		if err != nil {
+			return fmt.Errorf("inspect %s.%s: %w", table, col, err)
+		}
+		if dataType != "bigint" {
+			continue
+		}
+		if _, err := pool.Exec(ctx, fmt.Sprintf(
+			`ALTER TABLE raw.%s ALTER COLUMN %s TYPE NUMERIC(14,2)`, table, col)); err != nil {
+			return fmt.Errorf("migrate %s.%s to NUMERIC(14,2): %w", table, col, err)
+		}
+	}
+	return nil
+}
+
+// grantOzonMpStatsReadonly выдаёт SELECT на Ozon-таблицы read-only ролям из
+// env ANALYTICAL_RO_ROLES (default mcp_ro; пустое = гранты off; отсутствующие
+// в pg_roles пропускаются). USAGE на схему raw выдаём явно — в Ozon-БД
+// PUBLIC-дефолта на новые схемы не гарантируем.
+func grantOzonMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
+	for _, role := range analyticalRORoles() {
+		var exists bool
+		if err := pool.QueryRow(ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)`, role).
+			Scan(&exists); err != nil {
+			return fmt.Errorf("check role %s: %w", role, err)
+		}
+		if !exists {
+			continue
+		}
+		if _, err := pool.Exec(ctx,
+			fmt.Sprintf(`GRANT USAGE ON SCHEMA raw TO %s`, quoteIdent(role))); err != nil {
+			return fmt.Errorf("grant usage on raw to %s: %w", role, err)
+		}
+		for _, table := range []string{
+			"ozon_mpstats_niches",
+			"ozon_mpstats_niche_subjects",
+			"ozon_mpstats_niche_daily",
+			"ozon_mpstats_niche_items",
+			"ozon_mpstats_runs",
+		} {
+			if _, err := pool.Exec(ctx,
+				fmt.Sprintf(`GRANT SELECT ON TABLE raw.%s TO %s`, table, quoteIdent(role))); err != nil {
+				return fmt.Errorf("grant %s to %s: %w", table, role, err)
+			}
+		}
+	}
+	return nil
+}

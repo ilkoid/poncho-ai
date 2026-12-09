@@ -1,0 +1,220 @@
+// download-mpstats-ozon-niche-v2 — рыночный бенчмарк ниши Ozon из внешней
+// аналитики MPStats.io (REST analytics/v1/oz), этап O1 (09.12, зеркало
+// download-mpstats-wb-subject-v2): справочник ниш (/niche/list), карточка
+// ниши с мостом к нашим WB-предметам (/niche/{id} → wb_subjects), агрегаты
+// ниши (/niche/by_date) и топ-товаров (/niche/items) за окно 28д по
+// фокус-набору ниш (mpstats.niche_allowlist)
+// → RAW-таблицы raw.ozon_mpstats_* в ОТДЕЛЬНОЙ Ozon-БД (ozon_data_prod/test).
+//
+// V2-архитектура: логика в pkg/mpstatsozon/, это тонкий CLI-драйвер.
+// PG-only. Правило доменов: WB-данные и Ozon-данные — РАЗНЫЕ базы.
+//
+// Семантика: fbs НЕ передаётся (на Ozon FBO-данные настоящие); срез
+// [d2−27, d2], d2=вчера; Ozon-квота — отдельный пул ozon_external.
+//
+// ⚠️ Mock safety: --mock = MockSource + DiscardWriter — ноль API, ноль БД.
+//
+// Usage:
+//
+//	go run . --mock                                        # mock: нет API, нет БД
+//	go run . --dry-run --pg-database ozon_data_test        # реальный API, без записи
+//	go run . --config config.yaml --limit-niches 1         # смоук на 1 нише
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/ilkoid/poncho-ai/pkg/config"
+	"github.com/ilkoid/poncho-ai/pkg/dllog"
+	"github.com/ilkoid/poncho-ai/pkg/mpstats"
+	"github.com/ilkoid/poncho-ai/pkg/mpstatsozon"
+	"github.com/ilkoid/poncho-ai/pkg/storage/postgres"
+	"gopkg.in/yaml.v3"
+)
+
+// Config — YAML-конфигурация утилиты.
+type Config struct {
+	MpStats config.MpStatsOzonConfig `yaml:"mpstats"`
+	Storage config.V2StorageConfig   `yaml:"storage"`
+}
+
+func main() {
+	configPath := flag.String("config", "config.yaml", "Path to config.yaml")
+	pgDatabase := flag.String("pg-database", "", "PostgreSQL database (overrides config/env; Ozon: ozon_data_test/prod)")
+	mockMode := flag.Bool("mock", false, "Mock source + discard writer (no API, no DB)")
+	dryRun := flag.Bool("dry-run", false, "Fetch data but skip DB writes")
+	date := flag.String("date", "", "Snapshot date d2 YYYY-MM-DD (default: yesterday; «сегодня» сдвигается на вчера)")
+	limitNiches := flag.Int("limit-niches", 0, "Process only first N focus niches (smoke; 0 = all)")
+	phasesName := flag.String("phases", "", "Phase set name (full|catchup|positions|nofocus|nocategories or from yaml; default: mpstats.phases.default)")
+	topItems := flag.Int("top-items", 0, "Top items per niche to save (0 = config default 1000)")
+	refreshNiches := flag.Bool("refresh-niches", false, "Перекачать справочник ниш даже при свежем по TTL (niches_ttl_days)")
+	flag.Parse()
+
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
+	// Намерение по базе фиксируем ДО GetDefaults: env PGDATABASE перекрывает
+	// yaml pg_database молча (pgconfig.go), для Ozon-ветки это недопустимо —
+	// иначе VerifyDatabase сравнивал бы env с env, и защита от записи Ozon-
+	// данных в чужую БД не работала бы. wantDB — база из флага или yaml.
+	// Проверка пустоты и env-гард — только в non-mock ветке ниже: --mock
+	// обязан работать без настроек БД и не зависеть от ambient PGDATABASE.
+	yamlDB := cfg.Storage.PgDatabase
+	wantDB := *pgDatabase
+	if wantDB == "" {
+		wantDB = yamlDB
+	}
+
+	cfg.MpStats = cfg.MpStats.GetDefaults()
+	cfg.Storage = cfg.Storage.GetDefaults()
+	cfg.Storage.Backend = "postgres" // PG-only (канон PG-first для новых загрузчиков)
+
+	if *pgDatabase != "" {
+		cfg.Storage.PgDatabase = *pgDatabase
+	}
+
+	if *topItems > 0 {
+		cfg.MpStats.TopItems = *topItems
+	}
+
+	// Резолв набора фаз: CLI > mpstats.phases.default > full.
+	phases, err := mpstatsozon.ResolvePhases(*phasesName, phasesDefault(cfg), cfg.MpStats.PhaseSets())
+	if err != nil {
+		log.Fatalf("phases: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	started := time.Now()
+	dllog.PrintHeader("MPStats Ozon Niche Benchmark v2", dllog.HeaderField{Key: "DB", Value: cfg.Storage.DisplayDB()})
+
+	opts := mpstatsozon.DownloadOptions{
+		Date:           *date,
+		WindowDays:     cfg.MpStats.WindowDays,
+		GroupBy:        cfg.MpStats.GroupBy,
+		TopItems:       cfg.MpStats.TopItems,
+		NicheAllowlist: cfg.MpStats.NicheAllowlist,
+		NichesTTLDays:  cfg.MpStats.NichesTTLDays,
+		RefreshNiches:  *refreshNiches,
+		Phases:         phases,
+		OnProgress: func(format string, args ...any) {
+			dllog.Progress(0, 0, "ozon", fmt.Sprintf(format, args...), time.Now())
+		},
+	}
+
+	// Фокус-набор ограничиваем для смоука.
+	if *limitNiches > 0 && len(opts.NicheAllowlist) > *limitNiches {
+		opts.NicheAllowlist = opts.NicheAllowlist[:*limitNiches]
+	}
+
+	var source mpstatsozon.Source
+	var writer mpstatsozon.Writer
+	var cleanup func()
+
+	if *mockMode {
+		source = mpstatsozon.NewMockSource()
+		writer = mpstatsozon.NewDiscardWriter()
+		cleanup = func() {}
+	} else {
+		if wantDB == "" {
+			log.Fatalf("storage.pg_database не задан: укажите базу (ozon_data_test/ozon_data_prod) в config.yaml или флагом --pg-database (env PGDATABASE для Ozon-ветки не принимается)")
+		}
+		// Гард env PGDATABASE: GetEffectiveDSN повторно зовёт GetDefaults и
+		// применяет env последним — перекрывает даже флаг. При расхождении с
+		// целевой базой падаем до подключения: Ozon-данные в чужую БД не должны.
+		if envDB := os.Getenv("PGDATABASE"); envDB != "" && envDB != wantDB {
+			log.Fatalf("env PGDATABASE=%q расходится с целевой базой %q (config/--pg-database) — для Ozon-ветки это запрещено (уберите PGDATABASE из окружения)", envDB, wantDB)
+		}
+		token := os.Getenv(cfg.MpStats.TokenEnv)
+		if token == "" {
+			log.Fatalf("токен MPStats не найден: env %s пуст (секрет только в .env)", cfg.MpStats.TokenEnv)
+		}
+		client := mpstats.NewClient(mpstats.ClientOptions{
+			Token:      token,
+			BaseURL:    cfg.MpStats.BaseURL,
+			Timeout:    time.Duration(cfg.MpStats.TimeoutSeconds) * time.Second,
+			Attempts:   cfg.MpStats.RetryAttempts,
+			Epsilon:    time.Duration(cfg.MpStats.RetryEpsilonMs) * time.Millisecond,
+			RatePerMin: cfg.MpStats.RateLimitPerMin,
+			QuotaAbort: time.Duration(cfg.MpStats.QuotaRetryAbortSec) * time.Second,
+		})
+		source = mpstatsozon.NewRESTSource(client)
+
+		dsn, err := cfg.Storage.GetEffectiveDSN()
+		if err != nil {
+			log.Fatalf("dsn: %v", err)
+		}
+		pool, err := postgres.NewPool(ctx, dsn)
+		if err != nil {
+			log.Fatalf("pg connect: %v", err)
+		}
+		cleanup = pool.Close
+		if err := postgres.VerifyDatabase(ctx, pool.DB(), wantDB); err != nil {
+			log.Fatalf("db check: %v", err)
+		}
+		if *dryRun {
+			writer = mpstatsozon.NewDiscardWriter()
+		} else {
+			repo := postgres.NewPgMpStatsOzonRepo(pool.DB())
+			if err := repo.InitSchema(ctx); err != nil {
+				log.Fatalf("init schema: %v", err)
+			}
+			writer = repo
+		}
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+
+	dl, err := mpstatsozon.NewDownloader(source, writer, opts)
+	if err != nil {
+		log.Fatalf("downloader: %v", err)
+	}
+	res, err := dl.Run(ctx)
+
+	if res != nil {
+		dllog.Done(time.Since(started), "ниш справочник=%d (total=%d) фокус=%d мост=%d by_date=%d товаров=%d ошибок=%d набор=%s",
+			res.NichesLoaded, res.NichesTotal, res.FocusedNiches, res.BridgeRows,
+			res.DailyRows, res.ItemRows, res.Errors, phases.Label())
+		for _, m := range res.ErrMessages {
+			log.Printf("  err: %s", m)
+		}
+	}
+	if err != nil {
+		log.Fatalf("прогон: %v", err)
+	}
+	if res != nil && res.Errors > 0 {
+		log.Fatalf("honest FAIL: %d ошибок ниш", res.Errors)
+	}
+}
+
+// phasesDefault возвращает имя набора по умолчанию из yaml (пусто = full).
+func phasesDefault(cfg Config) string {
+	if cfg.MpStats.Phases == nil {
+		return ""
+	}
+	return cfg.MpStats.Phases.Default
+}
+
+// loadConfig читает YAML-конфиг.
+func loadConfig(path string) (Config, error) {
+	var cfg Config
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	if err := yaml.Unmarshal(b, &cfg); err != nil {
+		return cfg, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return cfg, nil
+}
