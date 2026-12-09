@@ -257,4 +257,6 @@ cmd/fix-utilities/fix-card-dimensions-v1.5/*.yaml
 /mail-notify
 /card-early-diagnostics
 /card-health-dashboard
+/download-mpstats-wb-subject-v2
+/download-mpstats-ozon-niche-v2
 /.fill-dims.lock
