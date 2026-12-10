@@ -173,7 +173,7 @@ type PhasesConfig struct {
 	Sets map[string]PhaseSetConfig `yaml:"sets"`
 }
 
-// MpStatsOzonConfig настраивает Ozon-ветку MPStats (этап O1, 09.12):
+// MpStatsOzonConfig настраивает Ozon-ветку MPStats (этапы O1–O3, 09.12):
 // download-mpstats-ozon-niche-v2. Отдельный тип, потому что дефолт BaseURL
 // у MpStatsConfig захардкожен под WB (…/v1/wb) — общий тип молча увёл бы
 // Ozon-ветку на WB-сервер. Транспортные поля (таймаут, ретраи, темп, квота)
@@ -192,6 +192,7 @@ type PhasesConfig struct {
 //	  window_days: 28           # окно среза [d2−(WindowDays−1), d2]
 //	  group_by: "week"          # гранулярность by_date (day|week|month)
 //	  top_items: 1000           # топ товаров ниши (2 страницы × 500)
+//	  top_keywords: 1000        # топ фраз ниши по count (кап 5000)
 //	  niches_ttl_days: 7        # справочник ниш раз в неделю
 //	  niche_allowlist: [7530, 7545]  # фокус-набор ниш (niche_id)
 type MpStatsOzonConfig struct {
@@ -224,6 +225,10 @@ type MpStatsOzonConfig struct {
 
 	// TopItems — сколько топ-товаров ниши сохранять (default 1000 = 2×500).
 	TopItems int `yaml:"top_items"`
+
+	// TopKeywords — сколько фраз ниши сохранять (default 1000, кап 5000 =
+	// кап ручки /niche/keywords; зеркало WB top_keywords).
+	TopKeywords int `yaml:"top_keywords"`
 
 	// NichesTTLDays — частота перекачки справочника ниш (default 7).
 	NichesTTLDays int `yaml:"niches_ttl_days"`
@@ -281,6 +286,13 @@ func (c MpStatsOzonConfig) GetDefaults() MpStatsOzonConfig {
 	}
 	if r.TopItems <= 0 {
 		r.TopItems = 1000
+	}
+	if r.TopKeywords <= 0 {
+		r.TopKeywords = 1000
+	}
+	// Потолок 5000 — кап ручки /niche/keywords (не PageSizeMax=500!).
+	if r.TopKeywords > 5000 {
+		r.TopKeywords = 5000
 	}
 	if r.NichesTTLDays <= 0 {
 		r.NichesTTLDays = 7

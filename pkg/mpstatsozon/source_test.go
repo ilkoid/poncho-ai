@@ -3,6 +3,7 @@ package mpstatsozon
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -300,5 +301,105 @@ func TestNicheSellers_NullAndStringNumbers(t *testing.T) {
 	}
 	if !r.SellerIDPresent || r.SellerID != 514254 {
 		t.Errorf("id: seller_id=%d present=%v", r.SellerID, r.SellerIDPresent)
+	}
+}
+
+// TestNicheKeywords_DecodeAndRaw — контракт запроса (POST, path/d1/d2, без
+// fbs/currency/filters, тело {}) и декодер живой формы: efficiency числом и
+// дробью через num, слова как строки-числа, words[] в строки не протекает,
+// служебные поля (niche/snapshot/period) заполняет Source, Raw сохранён.
+func TestNicheKeywords_DecodeAndRaw(t *testing.T) {
+	var gotPath, gotBody string
+	var gotMethod string
+	src := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		q := r.URL.Query()
+		if q.Get("path") != "7530" || q.Get("d1") != "2026-11-11" || q.Get("d2") != "2026-12-08" {
+			t.Errorf("query: %s", r.URL.RawQuery)
+		}
+		for _, forbidden := range []string{"fbs", "currency", "currency_rate", "filters"} {
+			if q.Has(forbidden) {
+				t.Errorf("%s НЕ должен передаваться на Ozon, query=%s", forbidden, r.URL.RawQuery)
+			}
+		}
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("body read: %v", err)
+		}
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"queries":[
+		  {"word":"куртка мужская зимняя","count":193147,"wb_count":0,"items_count":12,"efficiency":16095},
+		  {"word":"пуховик","count":"53305","wb_count":"120000","items_count":"8","efficiency":"311.89"}
+		],"words":[{"word":"куртка","count":193147,"keys":["куртка мужская зимняя"]}]}`))
+	})
+	rows, err := src.NicheKeywords(context.Background(), 7530, "2026-11-11", "2026-12-08")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if gotPath != "/niche/keywords" || gotMethod != http.MethodPost {
+		t.Errorf("path=%q method=%q, want POST /niche/keywords", gotPath, gotMethod)
+	}
+	if strings.TrimSpace(gotBody) != "{}" {
+		t.Errorf("body = %q, want {}", gotBody)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2 (words[] не должен протекать в строки)", len(rows))
+	}
+
+	intEff := rows[0]
+	if intEff.Word != "куртка мужская зимняя" || intEff.Count.Int64() != 193147 ||
+		intEff.WBCount.Int64() != 0 || intEff.ItemsCount.Int64() != 12 ||
+		intEff.Efficiency.Float() != 16095 {
+		t.Errorf("строка с целым efficiency: %+v", intEff)
+	}
+	if intEff.NicheID != 7530 || intEff.SnapshotDate != "2026-12-08" ||
+		intEff.PeriodStart != "2026-11-11" || intEff.PeriodEnd != "2026-12-08" {
+		t.Errorf("служебные поля: niche=%d snapshot=%q period=%q..%q",
+			intEff.NicheID, intEff.SnapshotDate, intEff.PeriodStart, intEff.PeriodEnd)
+	}
+	if len(intEff.Raw) == 0 || !strings.Contains(string(intEff.Raw), "куртка мужская зимняя") {
+		t.Errorf("Raw должен хранить исходный объект queries[i]: %q", intEff.Raw)
+	}
+
+	fracEff := rows[1]
+	if fracEff.Efficiency.Float() != 311.89 || fracEff.Count.Int64() != 53305 ||
+		fracEff.WBCount.Int64() != 120000 || fracEff.ItemsCount.Int64() != 8 {
+		t.Errorf("строка с дробным efficiency/строковыми числами: %+v", fracEff)
+	}
+}
+
+// TestNicheKeywords_Empty — {"queries":[]} — валидная пустая выдача (0 строк,
+// без ошибки); отсутствие ключа и null — контрактный дрейф (не молчаливые
+// 0 строк: пустая ниша не должна затирать снапшот).
+func TestNicheKeywords_Empty(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"empty array", `{"queries":[]}`, false},
+		{"no key", `{}`, true},
+		{"null", `{"queries":null}`, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			src := newTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(c.body))
+			})
+			rows, err := src.NicheKeywords(context.Background(), 7530, "2026-11-11", "2026-12-08")
+			if c.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "ответ без queries") {
+					t.Fatalf("err = %v, want «ответ без queries»", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err: %v", err)
+			}
+			if len(rows) != 0 {
+				t.Errorf("rows = %d, want 0", len(rows))
+			}
+		})
 	}
 }

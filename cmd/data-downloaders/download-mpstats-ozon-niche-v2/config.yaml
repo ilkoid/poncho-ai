@@ -14,6 +14,7 @@ mpstats:
   window_days: 28                 # [d2−27, d2]
   group_by: "week"                # родной шаг by_date
   top_items: 1000                 # 2 страницы × 500
+  top_keywords: 1000              # топ фраз по count (кап 5000)
   niches_ttl_days: 7
   # Зимний фокус (09.12): куртки/пуховики ж+м — мост wb_subjects ложится
   # на наши WB-предметы 168/172/174.
@@ -21,7 +22,7 @@ mpstats:
   phases:
     default: niches_only          # смоук: только нишевые фазы
     sets:
-      niches_only: {skip: [niche_keywords, categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
+      niches_only: {skip: [categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
       full_winter: {}             # всё, когда включим O3–O5
 
 storage:

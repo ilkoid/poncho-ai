@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Ozon-ветка MPStats (этап O1, 09.12): таблицы в отдельной Ozon-БД
+// Ozon-ветка MPStats (этапы O1–O3, 09.12): таблицы в отдельной Ozon-БД
 // (ozon_data_test / ozon_data_prod), схема слоя raw — канон poncho-oz
 // docs/db-layers.md: «слой = PG-схема, домен = префикс таблицы». Префикс
 // ozon_ (домен Ozon) + mpstats (источник) + сущность.
@@ -256,6 +256,37 @@ CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_sellers_seller
     ON raw.ozon_mpstats_niche_sellers (seller_id);
 `
 
+// ozonMpStatsNicheKeywordsTableSQL — поисковые запросы ниши (POST
+// /niche/keywords) на snapshot_date: храним топ-N по count (top_keywords,
+// дефолт 1000) среди ≤5000 выданных ручкой; words[] (производная морфология,
+// 78% объёма ответа) не декодируется и не хранится. COMMENT фиксирует
+// инварианты: окна метрик, запрет sum(), канонический efficiency, потеря
+// морфологии, snapshot replace той же даты, дрейф live↔спека.
+const ozonMpStatsNicheKeywordsTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_niche_keywords (
+    niche_id      BIGINT NOT NULL,
+    snapshot_date DATE   NOT NULL,
+    word          TEXT   NOT NULL,
+    count         BIGINT,
+    wb_count      BIGINT,
+    items_count   INTEGER,
+    efficiency    NUMERIC(14,2),
+    period_start  DATE   NOT NULL,
+    period_end    DATE   NOT NULL,
+    raw           JSONB  NOT NULL,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (niche_id, snapshot_date, word)
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_niche_keywords IS
+    'Поисковые запросы ниши Ozon MPStats (RAW, /niche/keywords, снапшот на snapshot_date=d2 вызова): зерно (niche_id, snapshot_date, word). Ручка отдаёт ДО 5000 queries (live-наблюдение: ровно 5000 на больших нишах; в спеке кап/пагинация не описаны, total не возвращается), порядок count desc; храним только топ-top_keywords (дефолт 1000) — ОТСУТСТВИЕ фразы ≠ 0: она ниже среза top_keywords либо отсечена капом 5000, полный состав ниши не гарантируется. Снапшот ТОЙ ЖЕ даты заменяется целиком атомарно (DELETE+INSERT в одной транзакции): набор строк = ровно текущий ответ, строки, выпавшие из топа, НЕ накапливаются; снапшоты ДРУГИХ дат append-only и не удаляются; пустой (или целиком пустой по word) ответ снапшот НЕ затирает. sum() по snapshot_date и суммирование одной фразы по нескольким нишам ЗАПРЕЩЕНЫ (снапшоты, шкалы и метрики привязаны к нише). count — частотность запроса в нише (методика провайдера не документирована), wb_count — частотность «на WB», ДРУГАЯ шкала; count и wb_count — внутреннее окно MPStats на snapshot_date (d2), d1 на них НЕ влияет (по отчёту разведки: 4249/4260 общих слов сохранили count при 28д→7д); wb_count=0 валиден (~10%: 501/5000) и хранится как 0, не NULL. items_count — товаров ниши, показывавшихся по фразе ЗА ОКНО ВЫЗОВА [period_start, period_end]; зависит от ниши и от d1 (по отчёту разведки: 28д→7д изменил items_count у 4865/5000, медиана отношения 0.72). efficiency = count/items_count — метрика ТОГО ЖЕ окна вызова; хранится КАНОНИЧЕСКОЕ значение из ответа, НЕ пересчитывать round() локально: API округляет не HALF_UP (53/5000 расходятся с round(count/items_count,2) на 0.01: шуба count=53305/items=8 → API 6663.12, HALF_UP 6663.13; с НЕокруглённым count/items_count расхождение ≤0.005 у 5000/5000); NUMERIC(14,2) хранит ответ без потерь; при аналитике деление гардить (items_count=0 в пробе не встречался). period_start/period_end — параметры вызова d1/d2, т.е. окно числителя items_count/efficiency; окно count/wb_count — внутреннее окно MPStats на d2. window_days зафиксирован 28: смена окна переопределяет items_count/efficiency и состав топа, а replace перезапишет снапшот той же даты — менять только с новой датой снапшота или миграцией. words[] (леммы и формы, 78% декодированного объёма ответа) НЕ хранится — потеря морфологии осознанна и из БД не восстанавливается. Покрытие среза: топ-1000 = 75.31% Σcount ВОЗВРАЩЁННЫХ 5000 (НЕ всей ниши!), топ-2000 = 85.91% (проба 09.12, ниша 7530); ниже WB (87–89%), т.к. ниша шире предмета — не выдавать за покрытие ниши. Дрейф live↔спека: в примере /niche/keywords (analytics-oz.yaml) есть query_cluster и нет efficiency; live отдаёт efficiency 5000/5000 и не отдаёт query_cluster (efficiency документирован только у /niche/summary/keywords); источник истины — live.';
+`
+
+const ozonMpStatsNicheKeywordsWordIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_keywords_word
+    ON raw.ozon_mpstats_niche_keywords (word);
+`
+
 // ozonMpStatsRunsTableSQL — журнал прогонов (машинно-проверяемая полнота среза).
 const ozonMpStatsRunsTableSQL = `
 CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_runs (
@@ -288,6 +319,13 @@ const ozonRunsAddSellerRowsSQL = `
 ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS seller_rows BIGINT NOT NULL DEFAULT 0;
 `
 
+// ozonRunsAddKeywordRowsSQL — идемпотентная миграция журнала (O3). DEFAULT 0
+// сохраняет совместимость: старый бинарь (18-колоночный INSERT) продолжает
+// работать — свойство отката.
+const ozonRunsAddKeywordRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS keyword_rows BIGINT NOT NULL DEFAULT 0;
+`
+
 // initMpStatsOzonSchema создаёт Ozon-таблицы. Каждый DDL — отдельный Exec.
 func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := ensureOzonSchemas(ctx, pool); err != nil {
@@ -306,8 +344,11 @@ func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"idx_ozon_mpstats_niche_items_nm", ozonMpStatsNicheItemsNmIndexSQL},
 		{"ozon_mpstats_niche_sellers", ozonMpStatsNicheSellersTableSQL},
 		{"idx_ozon_mpstats_niche_sellers_seller", ozonMpStatsNicheSellersSellerIndexSQL},
+		{"ozon_mpstats_niche_keywords", ozonMpStatsNicheKeywordsTableSQL},
+		{"idx_ozon_mpstats_niche_keywords_word", ozonMpStatsNicheKeywordsWordIndexSQL},
 		{"ozon_mpstats_runs", ozonMpStatsRunsTableSQL},
 		{"ozon_mpstats_runs_seller_rows", ozonRunsAddSellerRowsSQL},
+		{"ozon_mpstats_runs_keyword_rows", ozonRunsAddKeywordRowsSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
@@ -379,6 +420,7 @@ func grantOzonMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 			"ozon_mpstats_niche_daily",
 			"ozon_mpstats_niche_items",
 			"ozon_mpstats_niche_sellers",
+			"ozon_mpstats_niche_keywords",
 			"ozon_mpstats_runs",
 		} {
 			if _, err := pool.Exec(ctx,

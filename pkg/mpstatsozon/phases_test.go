@@ -86,3 +86,28 @@ func TestAllPhases_TenAndOrder(t *testing.T) {
 		t.Errorf("канонический порядок нарушен: %v", ph)
 	}
 }
+
+// TestBuiltinPhaseSets_KeywordGate — после O3 фазу niche_keywords скипают
+// только catchup и positions; nofocus/nocategories её исполняют (их
+// заявленная семантика «всё, кроме категорий/фокуса»). Ожидание
+// зафиксировано явно: расширение поведения наборов не должно быть случайным.
+func TestBuiltinPhaseSets_KeywordGate(t *testing.T) {
+	cases := []struct {
+		name string
+		skip bool
+	}{
+		{"catchup", true},
+		{"positions", true},
+		{"nofocus", false},
+		{"nocategories", false},
+	}
+	for _, c := range cases {
+		ps, err := ResolvePhases(c.name, "", nil)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := ps.Skip(PhaseNicheKeywords); got != c.skip {
+			t.Errorf("%s: Skip(niche_keywords) = %v, want %v", c.name, got, c.skip)
+		}
+	}
+}

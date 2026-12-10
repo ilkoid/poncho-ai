@@ -200,6 +200,38 @@ func (s *RESTSource) NicheSellers(ctx context.Context, nicheID int64, d1, d2 str
 	return rows, nil
 }
 
+// NicheKeywords — поисковые запросы ниши за [d1, d2] (POST /niche/keywords).
+// Ответ — объект {queries, words}: queries до капа 5000 (live: ровно 5000 на
+// больших нишах), sorted count desc;
+// words не декодируем (производная морфология, 78% декодированного объёма).
+// Тело {} — как в пробах 09.12 (nil-body на этой ручке не проверялся);
+// fbs/currency/currency_rate/filters не передаём (решение владельца).
+func (s *RESTSource) NicheKeywords(ctx context.Context, nicheID int64, d1, d2 string) ([]NicheKeywordRow, error) {
+	q := url.Values{
+		"path": {strconv.FormatInt(nicheID, 10)},
+		"d1":   {d1},
+		"d2":   {d2},
+	}
+	var resp struct {
+		Queries *[]NicheKeywordRow `json:"queries"`
+	}
+	if err := s.sinplePost(ctx, "/niche/keywords", q, json.RawMessage(`{}`), &resp); err != nil {
+		return nil, fmt.Errorf("niche/keywords %d: %w", nicheID, err)
+	}
+	// Указатель различает [] (пустая выдача — валидна) и null/отсутствие ключа
+	// (контрактный дрейф: ручка всегда отдаёт массив) — не молчаливые 0 строк.
+	if resp.Queries == nil {
+		return nil, fmt.Errorf("niche/keywords %d: ответ без queries — контракт ручки изменился", nicheID)
+	}
+	for i := range *resp.Queries {
+		(*resp.Queries)[i].NicheID = nicheID
+		(*resp.Queries)[i].SnapshotDate = d2
+		(*resp.Queries)[i].PeriodStart = d1
+		(*resp.Queries)[i].PeriodEnd = d2
+	}
+	return *resp.Queries, nil
+}
+
 // sinplePost — POST с телом любого типа через клиент MPStats.
 func (s *RESTSource) sinplePost(ctx context.Context, path string, q url.Values, body any, out any) error {
 	return s.client.PostJSON(ctx, path, q, body, out)

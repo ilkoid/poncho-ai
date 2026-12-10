@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -36,6 +37,7 @@ const (
 	pgOzonNicheDailyChunk    = 500
 	pgOzonNicheItemsChunk    = 100 // широкие строки (raw JSONB)
 	pgOzonNicheSellersChunk  = 100 // широкие строки (raw JSONB с 4 графиками, ~1.25 КБ)
+	pgOzonNicheKeywordsChunk = 500 // строки компактные (~114 Б raw), эталон WB
 )
 
 const insertOzonNichesPrefixSQL = `INSERT INTO raw.ozon_mpstats_niches (
@@ -472,11 +474,109 @@ func (r *PgMpStatsOzonRepo) SaveNicheSellers(ctx context.Context, rows []mpstats
 		insertOzonNicheSellersPrefixSQL, insertOzonNicheSellersOnConflictSQL, buildOzonNicheSellerArgs)
 }
 
+const insertOzonNicheKeywordsPrefixSQL = `INSERT INTO raw.ozon_mpstats_niche_keywords (
+    niche_id, snapshot_date, word, count, wb_count, items_count, efficiency,
+    period_start, period_end, raw
+) VALUES `
+
+// insertOzonNicheKeywordsOnConflictSQL — страховка: после DELETE конфликтов
+// быть не должно, но upsert делает повторный чанк безопасным. period_start/
+// period_end обновляются вместе с метриками: окно в строке не должно врать,
+// если окно сменили.
+const insertOzonNicheKeywordsOnConflictSQL = `
+ON CONFLICT (niche_id, snapshot_date, word) DO UPDATE SET
+    count        = EXCLUDED.count,
+    wb_count     = EXCLUDED.wb_count,
+    items_count  = EXCLUDED.items_count,
+    efficiency   = EXCLUDED.efficiency,
+    period_start = EXCLUDED.period_start,
+    period_end   = EXCLUDED.period_end,
+    raw          = EXCLUDED.raw,
+    updated_at   = now()
+`
+
+const ozonNicheKeywordsCols = 10
+
+// buildOzonNicheKeywordArgs собирает 10 аргументов INSERT в порядке
+// insertOzonNicheKeywordsPrefixSQL. Вынесен из SaveNicheKeywords ради
+// unit-теста порядка/типов без БД.
+func buildOzonNicheKeywordArgs(rows []mpstatsozon.NicheKeywordRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonNicheKeywordsCols)
+	for _, row := range rows {
+		args = append(args,
+			row.NicheID, row.SnapshotDate, row.Word,
+			row.Count.Int64(), row.WBCount.Int64(), row.ItemsCount.Int64(), row.Efficiency.Float(),
+			row.PeriodStart, row.PeriodEnd, []byte(row.Raw),
+		)
+	}
+	return len(rows), args
+}
+
+// SaveNicheKeywords заменяет снапшот поисковых запросов ниши: DELETE
+// (nicheID, snapshotDate) + INSERT rows в одной транзакции. Снапшоты других
+// дат не трогаются; при ошибке любого чанка — rollback, старый снапшот
+// остаётся нетронутым. Пустой (в т.ч. после dedup) набор не делает DELETE —
+// снапшот не затирается. nicheID/snapshotDate задают область замены явно:
+// строки обязаны им соответствовать, иначе DELETE одной области + INSERT
+// чужой = потеря данных. Дубли word (contract drift) снимаются
+// детерминированно, first-wins: ON CONFLICT в одном INSERT дал бы PG-ошибку
+// «cannot affect row a second time».
+func (r *PgMpStatsOzonRepo) SaveNicheKeywords(ctx context.Context, nicheID int64, snapshotDate string, rows []mpstatsozon.NicheKeywordRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	for _, row := range rows {
+		if row.NicheID != nicheID || row.SnapshotDate != snapshotDate {
+			return 0, fmt.Errorf(
+				"niche_keywords: строка (%d, %q) вне области замены (%d, %q) — контракт записи нарушен",
+				row.NicheID, row.SnapshotDate, nicheID, snapshotDate)
+		}
+	}
+	seen := make(map[string]bool, len(rows))
+	dedup := make([]mpstatsozon.NicheKeywordRow, 0, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.Word) == "" {
+			continue
+		}
+		if seen[row.Word] {
+			continue
+		}
+		seen[row.Word] = true
+		dedup = append(dedup, row)
+	}
+	// Post-dedup guard: ответ целиком из пустых word не должен выполнить
+	// DELETE и заменить снапшот пустым набором (keyword_rows=0, status=ok —
+	// ложное «всё хорошо»). Вторая линия защиты, независимо от Downloader.
+	if len(dedup) == 0 {
+		return 0, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("niche_keywords tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM raw.ozon_mpstats_niche_keywords WHERE niche_id = $1 AND snapshot_date = $2`,
+		nicheID, snapshotDate); err != nil {
+		return 0, fmt.Errorf("niche_keywords delete: %w", err)
+	}
+	n, err := ozonSaveRows(tx, ctx, "niche_keywords", dedup, pgOzonNicheKeywordsChunk, ozonNicheKeywordsCols,
+		insertOzonNicheKeywordsPrefixSQL, insertOzonNicheKeywordsOnConflictSQL, buildOzonNicheKeywordArgs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("niche_keywords commit: %w", err)
+	}
+	return n, nil
+}
+
 const insertOzonRunsPrefixSQL = `INSERT INTO raw.ozon_mpstats_runs (
     started_at, finished_at, snapshot_date, window_d1, window_d2,
     phase_set, phases_disabled, niches_loaded, niches_fresh, niches_total,
-    focused_niches, bridge_rows, daily_rows, item_rows, seller_rows, errors, status, error
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`
+    focused_niches, bridge_rows, daily_rows, item_rows, seller_rows, keyword_rows, errors, status, error
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`
 
 // SaveRun пишет журнал прогона. Сборка аргументов — в buildOzonRunArgs
 // (чистая функция, юнит-тестируется без БД).
@@ -488,7 +588,7 @@ func (r *PgMpStatsOzonRepo) SaveRun(ctx context.Context, log mpstatsozon.RunLog)
 	return nil
 }
 
-// buildOzonRunArgs собирает 18 аргументов INSERT-а журнала в порядке
+// buildOzonRunArgs собирает 19 аргументов INSERT-а журнала в порядке
 // insertOzonRunsPrefixSQL. nil PhasesDisabled нормализуется в пустой срез:
 // TEXT[] NOT NULL не принимает SQL NULL — набор без скипов (ниль-список)
 // иначе роняет прогон на записи журнала (эталон WB:
@@ -501,7 +601,7 @@ func buildOzonRunArgs(l mpstatsozon.RunLog) []any {
 	return []any{
 		l.StartedAt, l.FinishedAt, nilIfEmpty(l.SnapshotDate), nilIfEmpty(l.WindowD1), nilIfEmpty(l.WindowD2),
 		l.PhaseSet, disabled, l.NichesLoaded, l.NichesFresh, l.NichesTotal,
-		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.SellerRows, l.Errors, l.Status, l.Error,
+		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.SellerRows, l.KeywordRows, l.Errors, l.Status, l.Error,
 	}
 }
 

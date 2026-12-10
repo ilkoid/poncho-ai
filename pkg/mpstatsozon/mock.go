@@ -15,6 +15,7 @@ type DiscardWriter struct {
 	NicheDaily    int
 	NicheItems    int
 	NicheSellers  int
+	NicheKeywords int
 	Runs          int
 }
 
@@ -53,6 +54,12 @@ func (w *DiscardWriter) SaveNicheSellers(_ context.Context, rows []NicheSellerRo
 	return len(rows), nil
 }
 
+// SaveNicheKeywords — no-op (snapshot replace без БД не эмулируется).
+func (w *DiscardWriter) SaveNicheKeywords(_ context.Context, _ int64, _ string, rows []NicheKeywordRow) (int, error) {
+	w.NicheKeywords += len(rows)
+	return len(rows), nil
+}
+
 // SaveRun — no-op.
 func (w *DiscardWriter) SaveRun(_ context.Context, _ RunLog) error {
 	w.Runs++
@@ -67,12 +74,13 @@ func (w *DiscardWriter) NichesFreshSince(_ context.Context, _ time.Time) (bool, 
 
 // MockSource — детерминированный источник для --mock и тестов.
 type MockSource struct {
-	NichesTotal     int
-	NicheRows       []NicheRow
-	Info            map[int64]NicheInfo
-	DailyRows       int // строк by_date на нишу
-	ItemsPerPage    int // товаров на страницу items
-	SellersPerNiche int // продавцов на нишу в mock-выдаче
+	NichesTotal      int
+	NicheRows        []NicheRow
+	Info             map[int64]NicheInfo
+	DailyRows        int // строк by_date на нишу
+	ItemsPerPage     int // товаров на страницу items
+	SellersPerNiche  int // продавцов на нишу в mock-выдаче
+	KeywordsPerNiche int // фраз на нишу в mock-выдаче (дефолт в NewMockSource)
 }
 
 var _ Source = (*MockSource)(nil)
@@ -104,9 +112,10 @@ func NewMockSource() *MockSource {
 				{SubjectID: 172, SubjectGroup: "Куртки и пуховики мужские", SubjectName: "Одежда/Мужская одежда/Верхняя одежда мужская/Куртки и пуховики мужские"},
 			}},
 		},
-		DailyRows:       4,
-		ItemsPerPage:    5,
-		SellersPerNiche: 3,
+		DailyRows:        4,
+		ItemsPerPage:     5,
+		SellersPerNiche:  3,
+		KeywordsPerNiche: 6,
 	}
 }
 
@@ -195,5 +204,37 @@ func (m *MockSource) NicheSellers(_ context.Context, nicheID int64, d1, d2 strin
 		})
 	}
 	_ = d1
+	return rows, nil
+}
+
+// NicheKeywords отдаёт KeywordsPerNiche детерминированных фраз ниши:
+// Count строго положительный и убывающий (1000−i для i=0..N−1), ItemsCount≥1,
+// одна строка с WBCount=0 (валидный 0 другой шкалы); служебные поля заполнены
+// по контракту Source (иначе capture-writer-тесты увидят пустые даты).
+func (m *MockSource) NicheKeywords(_ context.Context, nicheID int64, d1, d2 string) ([]NicheKeywordRow, error) {
+	rows := make([]NicheKeywordRow, 0, m.KeywordsPerNiche)
+	for i := 0; i < m.KeywordsPerNiche; i++ {
+		count := float64(1000 - i)
+		items := float64(10 + i)
+		row := NicheKeywordRow{
+			NicheID:      nicheID,
+			SnapshotDate: d2,
+			PeriodStart:  d1,
+			PeriodEnd:    d2,
+			Word:         fmt.Sprintf("mock запрос %d", i),
+			Count:        NumOf(count),
+			ItemsCount:   NumOf(items),
+			Efficiency:   NumOf(count / items),
+		}
+		if i != 1 { // одна строка с валидным 0 (другая шкала)
+			row.WBCount = NumOf(count * 2)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"word": row.Word, "count": count, "wb_count": row.WBCount.Float(),
+			"items_count": items, "efficiency": row.Efficiency.Float(),
+		})
+		row.Raw = raw
+		rows = append(rows, row)
+	}
 	return rows, nil
 }

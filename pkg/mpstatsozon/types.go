@@ -1,11 +1,12 @@
 // Package mpstatsozon — v2-загрузчик рыночного бенчмарка НИШИ Ozon из внешней
 // аналитики MPStats.io (REST-канал analytics/v1/oz, PG-only).
 //
-// Зеркало WB-контура pkg/mpstats (этапы O1–O2, 09.12): справочник ниш
+// Зеркало WB-контура pkg/mpstats (этапы O1–O3, 09.12): справочник ниш
 // (/niche/list), карточка ниши с мостом к нашим WB-предметам (/niche/{id} →
 // wb_subjects[].subject_id), дневные/недельные агрегаты ниши (/niche/by_date),
-// топ-товаров ниши (/niche/items) и топ-200 продавцов (/niche/sellers) за окно
-// 28д по фокус-набору ниш (mpstats.niche_allowlist).
+// топ-товаров ниши (/niche/items), топ-200 продавцов (/niche/sellers) и
+// поисковые запросы ниши (/niche/keywords) за окно 28д по фокус-набору ниш
+// (mpstats.niche_allowlist).
 //
 // Семантика (пробы 09.12, аналитика-oz.yaml):
 //   - fbs НЕ передаётся (решение владельца 09.12: на Ozon FBO-данные настоящие,
@@ -15,6 +16,9 @@
 //     avg_price/comments/rating — снапшот-на-день.
 //   - items: строки — 28д-агрегаты «на snapshot_date», окна соседних снапшотов
 //     перекрываются — потребителям sum() по snapshot_date запрещён.
+//   - keywords: ручка отдаёт до 5000 queries (кап, total/пагинации нет);
+//     храним топ-N по count (top_keywords, дефолт 1000), поэтому отсутствие
+//     фразы ≠ 0; words[] (производная морфология, 78% объёма) не декодируем.
 //   - Мост ниша↔WB-предмет (wb_subjects) — справочник клиента: он не мержит
 //     WB и Ozon (правило доменов), а связывает их по общему ключу subject_id.
 //
@@ -32,6 +36,11 @@ import (
 
 // PageSizeMax — потолок окна AG-Grid (startRow..endRow) за один вызов.
 const PageSizeMax = 500
+
+// KeywordsCap — кап ручки /niche/keywords: до 5000 queries независимо от
+// параметров (live-наблюдение: ровно 5000 на больших нишах; в спеке кап и
+// пагинация не описаны — зеркало WB pkg/mpstats/types.go KeywordsCap).
+const KeywordsCap = 5000
 
 // num — число, которое MPStats шлёт то числом, то строкой. Все числовые поля
 // API декодируются через num; точность double достаточна (≤ ~1e12 < 2^53).
@@ -332,6 +341,41 @@ func (r *NicheSellerRow) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// NicheKeywordRow — поисковый запрос ниши (POST /niche/keywords), снапшот
+// «на snapshot_date». Зерно: (niche_id, snapshot_date, word).
+//
+// Ручка отдаёт до капа 5000 queries (live: ровно 5000 на больших нишах;
+// total/пагинации нет), sorted count desc; d1 влияет только на items_count
+// (и производный efficiency); words[] — производная кластеризация
+// (78% декодированного объёма) — не декодируется; query_cluster из примера
+// спеки в live отсутствует (устаревший пример — см. пакетный COMMENT).
+type NicheKeywordRow struct {
+	NicheID      int64  // заполняет Source (path)
+	SnapshotDate string // = d2, заполняет Source
+	PeriodStart  string // = d1
+	PeriodEnd    string // = d2
+
+	Word       string `json:"word"`        // PK-часть
+	Count      num    `json:"count"`       // частотность в нише
+	WBCount    num    `json:"wb_count"`    // частотность «на WB» — другая шкала
+	ItemsCount num    `json:"items_count"` // товаров ниши по фразе за окно
+	Efficiency num    `json:"efficiency"`  // count/items_count; int при целом
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON декодирует строку и сохраняет её исходный JSON в Raw.
+func (r *NicheKeywordRow) UnmarshalJSON(b []byte) error {
+	type alias NicheKeywordRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = NicheKeywordRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
 // NichePage — обложка одной страницы /niche/list.
 type NichePage struct {
 	Rows  []NicheRow
@@ -381,6 +425,11 @@ type Source interface {
 	// выдачу: live при endRow=500 вернула ровно 200 строк, total/пагинации
 	// в ответе нет — 1 запрос на нишу.
 	NicheSellers(ctx context.Context, nicheID int64, d1, d2 string) ([]NicheSellerRow, error)
+
+	// NicheKeywords возвращает поисковые запросы ниши за [d1, d2]
+	// (POST /niche/keywords). Ручка отдаёт до капа 5000 queries, total/
+	// пагинации нет — 1 запрос на нишу.
+	NicheKeywords(ctx context.Context, nicheID int64, d1, d2 string) ([]NicheKeywordRow, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -405,6 +454,13 @@ type Writer interface {
 	// SaveNicheSellers upsert-ит продавцов ниши (идемпотентно по PK).
 	SaveNicheSellers(ctx context.Context, rows []NicheSellerRow) (int, error)
 
+	// SaveNicheKeywords заменяет снапшот поисковых запросов ниши:
+	// DELETE (nicheID, snapshotDate) + INSERT rows в одной транзакции.
+	// nicheID/snapshotDate задают область замены явно; строки обязаны им
+	// соответствовать (проверка в репозитории). Пустой (после dedup) набор
+	// не делает DELETE — снапшот не затирается.
+	SaveNicheKeywords(ctx context.Context, nicheID int64, snapshotDate string, rows []NicheKeywordRow) (int, error)
+
 	// SaveRun пишет журнал прогона (mpstats_ozon_runs).
 	SaveRun(ctx context.Context, log RunLog) error
 }
@@ -425,6 +481,10 @@ type DownloadOptions struct {
 	// TopItems — сколько топ-товаров ниши сохранять (2 страницы × 500 = 1000
 	// по умолчанию; потолок AG-Grid 500 на страницу).
 	TopItems int
+
+	// TopKeywords — сколько фраз ниши сохранять (default 1000, кап 5000 =
+	// кап ручки /niche/keywords; зеркало WB top_keywords).
+	TopKeywords int
 
 	// NicheAllowlist — фокус-набор ниш (niche_id). Пусто = только справочник.
 	NicheAllowlist []int64
@@ -453,6 +513,7 @@ type DownloadResult struct {
 	DailyRows     int  // строк by_date
 	ItemRows      int  // строк товаров ниши
 	SellerRows    int  // строк продавцов ниши
+	KeywordRows   int  // строк поисковых запросов ниши (после top-N и dedup)
 
 	// PhasesDisabled — отключённые набором фазы (--phases / mpstats.phases).
 	PhasesDisabled []string
@@ -485,6 +546,7 @@ type RunLog struct {
 	DailyRows      int
 	ItemRows       int
 	SellerRows     int
+	KeywordRows    int
 	Errors         int
 	Status         string // ok | errors | failed (errors = прогон дошёл, но были ошибки ниш)
 	Error          string

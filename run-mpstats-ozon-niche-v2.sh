@@ -1,6 +1,6 @@
 #!/bin/bash
 # run-mpstats-ozon-niche-v2.sh — ежедневный рыночный бенчмарк ниш Ozon из
-# MPStats на VPS2 (этапы O1–O2): download-mpstats-ozon-niche-v2 → RAW-таблицы
+# MPStats на VPS2 (этапы O1–O3): download-mpstats-ozon-niche-v2 → RAW-таблицы
 # raw.ozon_mpstats_* в ОТДЕЛЬНОЙ Ozon-БД (ozon_data_prod).
 #
 # Креды разделены (решение 09.12):
@@ -12,7 +12,8 @@
 # (07:35) за квоту не конкурирует.
 #
 # Слот: 11:00 — после WB download-all-v2 (00:05), MPStats WB (07:35) и
-# промо (10:00-…); утилита лёгкая (2 ниши ≈ 10 (8 O1 + 2 продавцов)), пересечение с промо
+# промо (10:00-…); утилита лёгкая (2 ниши ≈ 12 запросов: 8 O1 + 2 продавцов
+# + 2 keywords), пересечение с промо
 # некритично. Upsert идемпотентен — ручной перезапуск безопасен.
 #
 # Usage: bash run-mpstats-ozon-niche-v2.sh [EXTRA-флаги утилиты]

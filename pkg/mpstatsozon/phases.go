@@ -7,12 +7,12 @@ import (
 )
 
 // Phase — имя фазы прогона Ozon-ветки (зеркало WB pkg/mpstats/phases.go,
-// этап O1). Имена стабильны навсегда: контракт между yaml-конфигами,
+// этапы O1–O3). Имена стабильны навсегда: контракт между yaml-конфигами,
 // CLI-флагом --phases и журналом mpstats_ozon_runs.
 type Phase string
 
-// Реестр фаз (10, зеркало WB; O1 исполняет первые две + справочник/мост,
-// остальные объявлены для O2–O5).
+// Реестр фаз (10, зеркало WB; O1–O3 исполняют нишевые фазы (by_date, items,
+// sellers, keywords) + справочник/мост, остальные объявлены для O4–O5).
 const (
 	PhaseNichesByDate     Phase = "niches_by_date"    // /niche/by_date
 	PhaseNicheItems       Phase = "niche_items"       // /niche/items

@@ -3,10 +3,12 @@ package mpstatsozon
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 )
 
-// Downloader исполняет прогон Ozon-ветки MPStats (этап O1).
+// Downloader исполняет прогон Ozon-ветки MPStats (этапы O1–O3).
 type Downloader struct {
 	source Source
 	writer Writer
@@ -26,6 +28,12 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 	}
 	if opts.TopItems <= 0 {
 		opts.TopItems = 1000
+	}
+	if opts.TopKeywords <= 0 {
+		opts.TopKeywords = 1000
+	}
+	if opts.TopKeywords > KeywordsCap {
+		opts.TopKeywords = KeywordsCap
 	}
 	if opts.GroupBy == "" {
 		opts.GroupBy = "week"
@@ -221,6 +229,44 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 				d.progress("ниша %d: %d продавцов", nicheID, len(sellers))
 			}
 		}
+
+		// keywords — поисковые запросы ниши; 1 запрос, кап 5000, сохраняем топ-N.
+		if !d.opts.Phases.Skip(PhaseNicheKeywords) {
+			rows, err := d.source.NicheKeywords(ctx, nicheID, d1, d2)
+			if err != nil {
+				res.addErr(fmt.Sprintf("ниша %d: keywords: %v", nicheID, err))
+				if isQuotaExhausted(err) {
+					return d.finish(ctx, start, res, err)
+				}
+			} else {
+				if len(rows) > KeywordsCap {
+					res.addErr(fmt.Sprintf("ниша %d: keywords: %d строк при капе %d — контракт ручки изменился",
+						nicheID, len(rows), KeywordsCap))
+				}
+				uniq, dups, blanks := dedupKeywordRows(rows)
+				if dups > 0 {
+					res.addErr(fmt.Sprintf("ниша %d: keywords: %d дубликатов word — контракт ручки изменился",
+						nicheID, dups))
+				}
+				if blanks > 0 {
+					res.addErr(fmt.Sprintf("ниша %d: keywords: %d пустых word — контракт ручки изменился",
+						nicheID, blanks))
+				}
+				kws := d.topKeywords(uniq)
+				if len(kws) > 0 {
+					// snapshot replace внутри (nicheID, d2): строки прошлого ответа
+					// этой же даты удаляются в той же транзакции — накопления нет.
+					// Пустой после dedup набор сюда не доходит — снапшот не затирается.
+					n, err := d.writer.SaveNicheKeywords(ctx, nicheID, d2, kws)
+					if err != nil {
+						return d.finish(ctx, start, res, err)
+					}
+					res.KeywordRows += n
+				}
+				d.progress("ниша %d: %d фраз (из %d выданных, топ-%d по count)",
+					nicheID, len(kws), len(rows), d.opts.TopKeywords)
+			}
+		}
 	}
 
 	return d.finish(ctx, start, res, nil)
@@ -265,6 +311,7 @@ func (d *Downloader) finish(ctx context.Context, start time.Time, res *DownloadR
 		DailyRows:      res.DailyRows,
 		ItemRows:       res.ItemRows,
 		SellerRows:     res.SellerRows,
+		KeywordRows:    res.KeywordRows,
 		Errors:         res.Errors,
 		Status:         status,
 		Error:          errText,
@@ -284,6 +331,42 @@ func (r *DownloadResult) addErr(msg string) {
 	if len(r.ErrMessages) < 20 {
 		r.ErrMessages = append(r.ErrMessages, msg)
 	}
+}
+
+// dedupKeywordRows дедуплицирует фразы по word (ниша/снапшот внутри вызова
+// фиксированы) и отдельно считает пустые (пробельные) word. Сохраняется
+// ПЕРВОЕ вхождение — детерминированное правило по порядку ответа: live API
+// сортирует count desc, но сортировка не контракт спеки, поэтому first-wins
+// = детерминизм, а не гарантия «первое = максимум»; расхождение вскрывается
+// через dups (addErr). Пустые word отбрасываются: иначе такой ответ заменил
+// бы снапшот пустым набором.
+func dedupKeywordRows(rows []NicheKeywordRow) (uniq []NicheKeywordRow, dups, blanks int) {
+	seen := make(map[string]bool, len(rows))
+	uniq = make([]NicheKeywordRow, 0, len(rows))
+	for _, row := range rows {
+		if strings.TrimSpace(row.Word) == "" {
+			blanks++
+			continue
+		}
+		if seen[row.Word] {
+			dups++
+			continue
+		}
+		seen[row.Word] = true
+		uniq = append(uniq, row)
+	}
+	return uniq, dups, blanks
+}
+
+// topKeywords возвращает топ-TopKeywords фраз по count desc. Live выдача уже
+// отсортирована, но это не контракт спеки — сортируем локально как страховку;
+// sort.SliceStable — детерминированный порядок у равных count (эталон WB).
+func (d *Downloader) topKeywords(rows []NicheKeywordRow) []NicheKeywordRow {
+	if len(rows) > d.opts.TopKeywords {
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Count > rows[j].Count })
+		rows = rows[:d.opts.TopKeywords]
+	}
+	return rows
 }
 
 func (d *Downloader) progress(format string, args ...any) {

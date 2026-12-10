@@ -1,9 +1,10 @@
 // download-mpstats-ozon-niche-v2 — рыночный бенчмарк ниши Ozon из внешней
-// аналитики MPStats.io (REST analytics/v1/oz), этапы O1–O2 (09.12, зеркало
+// аналитики MPStats.io (REST analytics/v1/oz), этапы O1–O3 (09.12, зеркало
 // download-mpstats-wb-subject-v2): справочник ниш (/niche/list), карточка
 // ниши с мостом к нашим WB-предметам (/niche/{id} → wb_subjects), агрегаты
-// ниши (/niche/by_date), топ-товаров (/niche/items) и продавцов (/niche/sellers)
-// за окно 28д по фокус-набору ниш (mpstats.niche_allowlist)
+// ниши (/niche/by_date), топ-товаров (/niche/items), продавцов (/niche/sellers)
+// и поисковые запросы (/niche/keywords) за окно 28д по фокус-набору ниш
+// (mpstats.niche_allowlist)
 // → RAW-таблицы raw.ozon_mpstats_* в ОТДЕЛЬНОЙ Ozon-БД (ozon_data_prod/test).
 //
 // V2-архитектура: логика в pkg/mpstatsozon/, это тонкий CLI-драйвер.
@@ -54,6 +55,7 @@ func main() {
 	limitNiches := flag.Int("limit-niches", 0, "Process only first N focus niches (smoke; 0 = all)")
 	phasesName := flag.String("phases", "", "Phase set name (full|catchup|positions|nofocus|nocategories or from yaml; default: mpstats.phases.default)")
 	topItems := flag.Int("top-items", 0, "Top items per niche to save (0 = config default 1000)")
+	topKeywords := flag.Int("top-keywords", 0, "Top keywords per niche to save (0 = config default 1000; cap 5000)")
 	refreshNiches := flag.Bool("refresh-niches", false, "Перекачать справочник ниш даже при свежем по TTL (niches_ttl_days)")
 	flag.Parse()
 
@@ -85,6 +87,9 @@ func main() {
 	if *topItems > 0 {
 		cfg.MpStats.TopItems = *topItems
 	}
+	if *topKeywords > 0 {
+		cfg.MpStats.TopKeywords = *topKeywords
+	}
 
 	// Резолв набора фаз: CLI > mpstats.phases.default > full.
 	phases, err := mpstatsozon.ResolvePhases(*phasesName, phasesDefault(cfg), cfg.MpStats.PhaseSets())
@@ -103,6 +108,7 @@ func main() {
 		WindowDays:     cfg.MpStats.WindowDays,
 		GroupBy:        cfg.MpStats.GroupBy,
 		TopItems:       cfg.MpStats.TopItems,
+		TopKeywords:    cfg.MpStats.TopKeywords,
 		NicheAllowlist: cfg.MpStats.NicheAllowlist,
 		NichesTTLDays:  cfg.MpStats.NichesTTLDays,
 		RefreshNiches:  *refreshNiches,
@@ -180,9 +186,9 @@ func main() {
 	res, err := dl.Run(ctx)
 
 	if res != nil {
-		dllog.Done(time.Since(started), "ниш справочник=%d (total=%d) фокус=%d мост=%d by_date=%d товаров=%d продавцов=%d ошибок=%d набор=%s",
+		dllog.Done(time.Since(started), "ниш справочник=%d (total=%d) фокус=%d мост=%d by_date=%d товаров=%d продавцов=%d фраз=%d ошибок=%d набор=%s",
 			res.NichesLoaded, res.NichesTotal, res.FocusedNiches, res.BridgeRows,
-			res.DailyRows, res.ItemRows, res.SellerRows, res.Errors, phases.Label())
+			res.DailyRows, res.ItemRows, res.SellerRows, res.KeywordRows, res.Errors, phases.Label())
 		for _, m := range res.ErrMessages {
 			log.Printf("  err: %s", m)
 		}

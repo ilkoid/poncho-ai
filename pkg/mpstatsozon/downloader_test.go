@@ -107,6 +107,9 @@ func TestDownloader_HappyPath(t *testing.T) {
 	if res.SellerRows != 6 { // 2 ниши × 3 mock-продавца
 		t.Errorf("sellers=%d, want 6", res.SellerRows)
 	}
+	if res.KeywordRows != 12 { // 2 ниши × 6 mock-фраз (регресс-гард O1–O2 выше)
+		t.Errorf("keywords=%d, want 12", res.KeywordRows)
+	}
 	if res.Errors != 0 {
 		t.Errorf("errors=%d: %v", res.Errors, res.ErrMessages)
 	}
@@ -232,6 +235,9 @@ func TestDownloader_RunLogCaptured(t *testing.T) {
 	}
 	if lg.SellerRows != 3 { // 1 ниша × 3 mock-продавца
 		t.Errorf("SellerRows = %d, want 3", lg.SellerRows)
+	}
+	if lg.KeywordRows != 6 { // 1 ниша × 6 mock-фраз
+		t.Errorf("KeywordRows = %d, want 6", lg.KeywordRows)
 	}
 	if len(lg.PhasesDisabled) != 0 {
 		t.Errorf("PhasesDisabled = %v, want пусто", lg.PhasesDisabled)
@@ -389,5 +395,196 @@ func TestDownloader_SellersQuotaAbort(t *testing.T) {
 	}
 	if res.SellerRows != 0 {
 		t.Errorf("seller=%d, want 0", res.SellerRows)
+	}
+}
+
+// keywordsCapture — Writer, перехватывающий SaveNicheKeywords (вызовы,
+// области замены и строки); остальное — no-op из DiscardWriter.
+type keywordsCapture struct {
+	DiscardWriter
+	calls  int
+	niches []int64
+	dates  []string
+	rows   [][]NicheKeywordRow
+}
+
+var _ Writer = (*keywordsCapture)(nil)
+
+func (w *keywordsCapture) SaveNicheKeywords(_ context.Context, nicheID int64, snapshotDate string, rows []NicheKeywordRow) (int, error) {
+	w.calls++
+	w.niches = append(w.niches, nicheID)
+	w.dates = append(w.dates, snapshotDate)
+	w.rows = append(w.rows, rows)
+	return len(rows), nil
+}
+
+// keywordRowsSource подменяет NicheKeywords готовым набором (остальное —
+// MockSource); служебные поля заполняются как RESTSource.
+type keywordRowsSource struct {
+	*MockSource
+	rows []NicheKeywordRow
+}
+
+func (s *keywordRowsSource) NicheKeywords(_ context.Context, nicheID int64, d1, d2 string) ([]NicheKeywordRow, error) {
+	out := make([]NicheKeywordRow, len(s.rows))
+	copy(out, s.rows)
+	for i := range out {
+		out[i].NicheID = nicheID
+		out[i].SnapshotDate = d2
+		out[i].PeriodStart = d1
+		out[i].PeriodEnd = d2
+	}
+	return out, nil
+}
+
+// TestDownloader_TopKeywords — mock 6 фраз, TopKeywords=3 → 3 на нишу в
+// порядке count desc; порядок ответа не контракт — перевёрнутый источник
+// тоже даёт топ по count (локальная страховочная сортировка).
+func TestDownloader_TopKeywords(t *testing.T) {
+	w := &keywordsCapture{}
+	dl, _ := NewDownloader(NewMockSource(), w, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10, TopKeywords: 3,
+		NicheAllowlist: []int64{7530, 7545}, Phases: PhaseSet{Name: PhaseSetFull},
+	})
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.KeywordRows != 6 || w.calls != 2 {
+		t.Fatalf("keywords=%d calls=%d, want 6/2", res.KeywordRows, w.calls)
+	}
+	wantCounts := []float64{1000, 999, 998}
+	for _, saved := range w.rows {
+		if len(saved) != 3 {
+			t.Fatalf("сохранено %d фраз, want 3", len(saved))
+		}
+		for i, want := range wantCounts {
+			if got := saved[i].Count.Float(); got != want {
+				t.Errorf("позиция %d: count=%v, want %v", i, got, want)
+			}
+			if saved[i].NicheID == 0 || saved[i].SnapshotDate != "2026-12-08" ||
+				saved[i].PeriodStart != "2026-11-11" || saved[i].PeriodEnd != "2026-12-08" {
+				t.Errorf("служебные поля не заполнены: %+v", saved[i])
+			}
+		}
+	}
+
+	// Ответ отсортирован по возрастанию count — топ-2 должен дать high, mid.
+	rev := &keywordRowsSource{MockSource: NewMockSource(), rows: []NicheKeywordRow{
+		{Word: "low", Count: NumOf(1)},
+		{Word: "mid", Count: NumOf(50)},
+		{Word: "high", Count: NumOf(100)},
+	}}
+	w2 := &keywordsCapture{}
+	dl2, _ := NewDownloader(rev, w2, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10, TopKeywords: 2,
+		NicheAllowlist: []int64{7530},
+	})
+	res2, err := dl2.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run rev: %v", err)
+	}
+	if res2.Errors != 0 || res2.KeywordRows != 2 || len(w2.rows) != 1 {
+		t.Fatalf("rev: errors=%d keywords=%d calls=%d", res2.Errors, res2.KeywordRows, len(w2.rows))
+	}
+	if w2.rows[0][0].Word != "high" || w2.rows[0][1].Word != "mid" {
+		t.Errorf("топ-2 по count desc: %q, %q", w2.rows[0][0].Word, w2.rows[0][1].Word)
+	}
+}
+
+// TestDownloader_KeywordDups — дубль word в ответе: honest FAIL (addErr),
+// но уникальные строки сохраняются (first-wins по порядку ответа).
+func TestDownloader_KeywordDups(t *testing.T) {
+	src := &keywordRowsSource{MockSource: NewMockSource(), rows: []NicheKeywordRow{
+		{Word: "куртка", Count: NumOf(100)},
+		{Word: "куртка", Count: NumOf(1)},
+		{Word: "пуховик", Count: NumOf(50)},
+	}}
+	w := &keywordsCapture{}
+	dl, _ := NewDownloader(src, w, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10,
+		NicheAllowlist: []int64{7530},
+	})
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.Errors != 1 || len(res.ErrMessages) == 0 || !strings.Contains(res.ErrMessages[0], "дубликатов word") {
+		t.Fatalf("errors=%d msgs=%v, want 1 «дубликатов word»", res.Errors, res.ErrMessages)
+	}
+	if res.KeywordRows != 2 || w.calls != 1 || len(w.rows[0]) != 2 {
+		t.Fatalf("сохранено ошибкой: keywords=%d calls=%d rows=%d", res.KeywordRows, w.calls, len(w.rows))
+	}
+	if w.rows[0][0].Word != "куртка" || w.rows[0][0].Count.Float() != 100 {
+		t.Errorf("first-wins нарушен: %+v", w.rows[0][0])
+	}
+}
+
+// TestDownloader_KeywordCapDrift — 5001 строка при капе 5000: addErr (дрейф
+// контракта), не паника; данные топ-N всё равно сохраняются.
+func TestDownloader_KeywordCapDrift(t *testing.T) {
+	src := NewMockSource()
+	src.KeywordsPerNiche = KeywordsCap + 1
+	w := &keywordsCapture{}
+	dl, _ := NewDownloader(src, w, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10,
+		NicheAllowlist: []int64{7530},
+	})
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.Errors != 1 || len(res.ErrMessages) == 0 || !strings.Contains(res.ErrMessages[0], "при капе") {
+		t.Fatalf("errors=%d msgs=%v, want 1 «при капе»", res.Errors, res.ErrMessages)
+	}
+	if res.KeywordRows != 1000 { // дефолт TopKeywords
+		t.Errorf("keywords=%d, want 1000 (дефолт top_keywords)", res.KeywordRows)
+	}
+}
+
+// TestDownloader_KeywordEmpty — пустой ответ (queries: []) — валидная пустая
+// ниша: 0 строк, без ошибки, writer НЕ вызывается (снапшот не затирается).
+func TestDownloader_KeywordEmpty(t *testing.T) {
+	src := &keywordRowsSource{MockSource: NewMockSource()}
+	w := &keywordsCapture{}
+	dl, _ := NewDownloader(src, w, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10,
+		NicheAllowlist: []int64{7530},
+	})
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.Errors != 0 || res.KeywordRows != 0 {
+		t.Errorf("errors=%d keywords=%d, want 0/0", res.Errors, res.KeywordRows)
+	}
+	if w.calls != 0 || w.NicheKeywords != 0 {
+		t.Errorf("writer вызван на пустом ответе: calls=%d n=%d — снапшот затрётся", w.calls, w.NicheKeywords)
+	}
+}
+
+// TestDownloader_KeywordBlankWord — ответ только с пробельными word:
+// addErr «пустой word» (контрактный дрейф), writer НЕ вызывается,
+// снапшот не удаляется (repo-guard — вторая линия).
+func TestDownloader_KeywordBlankWord(t *testing.T) {
+	src := &keywordRowsSource{MockSource: NewMockSource(), rows: []NicheKeywordRow{
+		{Word: "   ", Count: NumOf(1), ItemsCount: NumOf(1)},
+		{Word: "", Count: NumOf(1)},
+	}}
+	w := &keywordsCapture{}
+	dl, _ := NewDownloader(src, w, DownloadOptions{
+		Date: "2026-12-08", WindowDays: 28, TopItems: 10,
+		NicheAllowlist: []int64{7530},
+	})
+	res, err := dl.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.Errors != 1 || len(res.ErrMessages) == 0 || !strings.Contains(res.ErrMessages[0], "пустых word") {
+		t.Fatalf("errors=%d msgs=%v, want 1 «пустых word»", res.Errors, res.ErrMessages)
+	}
+	if res.KeywordRows != 0 || w.calls != 0 || w.NicheKeywords != 0 {
+		t.Errorf("blank-набор не должен доходить до writer: keywords=%d calls=%d n=%d",
+			res.KeywordRows, w.calls, w.NicheKeywords)
 	}
 }
