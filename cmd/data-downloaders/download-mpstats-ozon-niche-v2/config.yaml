@@ -23,14 +23,26 @@ mpstats:
   # категория→ниши TTL нет — срез каждый прогон), кап фокуса C3.
   max_categories: 200
   categories_ttl_days: 7
+  # Блок D O5 (семантика поиска): кап слов D1 200 (WB 600), топ-25 слов
+  # на нишу (WB 3), фокус D2 — 100 SKU по MAX(revenue) последнего niche_items.
+  keywords_max_words: 200
+  keyword_seed_top_per_niche: 25
+  keywords_watchlist: []
+  keyword_frequency_ttl_days: 7
+  item_keywords_top_skus: 100
+  item_keywords_ttl_days: 7
+  item_keywords_sku_allowlist: []
   phases:
     default: niches_only          # смоук: только нишевые фазы
     sets:
       niches_only: {skip: [categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
-      full_winter: {}             # всё, когда включим O3–O5
-      # catchup = только C-блок (паритет с прод-yaml): категорийный контур
-      # без нишевых фаз; после O4 реально качает 4 категорийные фазы.
-      catchup: {skip: [niches_by_date, niche_items, niche_sellers, niche_keywords, keyword_frequency, item_keywords]}
+      full_winter: {}             # все 10 фаз (O1–O5)
+      # catchup = C-блок O4 + D-блок O5: полный апдейт без нишевых фаз
+      # (паритет с прод-yaml).
+      catchup: {skip: [niches_by_date, niche_items, niche_sellers, niche_keywords]}
+      # keywords_only — дешёвый смоук O5: только D1/D2, всё остальное скипнуто
+      # (обе категорийные пары — вместе, резолвер пары доволен).
+      keywords_only: {skip: [niches_by_date, niche_items, niche_sellers, niche_keywords, categories_list, niche_categories, category_daily, category_sellers]}
 
 storage:
   backend: "postgres"

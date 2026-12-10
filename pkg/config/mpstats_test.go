@@ -194,3 +194,54 @@ mpstats:
 			def.KeywordsWatchlist, def.ItemKeywordsSKUAllowlist)
 	}
 }
+
+// TestMpStatsOzonDBlock — блок D O5 Ozon-конфига: 7 ключей читаются, дефолты
+// плана §2.6 применяются к нулевым полям, списки дефолта не получают.
+func TestMpStatsOzonDBlock(t *testing.T) {
+	path := writeMpStatsCfg(t, `
+mpstats:
+  window_days: 28
+  keywords_max_words: 300
+  keyword_seed_top_per_niche: 40
+  keywords_watchlist: ["куртка", "пуховик"]
+  keyword_frequency_ttl_days: 14
+  item_keywords_top_skus: 150
+  item_keywords_ttl_days: 3
+  item_keywords_sku_allowlist: [5421314738, 5421314739]
+`)
+	var cfg struct {
+		MpStats MpStatsOzonConfig `yaml:"mpstats"`
+	}
+	if err := LoadYAML(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	m := cfg.MpStats
+	if m.KeywordsMaxWords != 300 || m.KeywordSeedTopPerNiche != 40 ||
+		m.KeywordFrequencyTTLDays != 14 || m.ItemKeywordsTopSKUs != 150 || m.ItemKeywordsTTLDays != 3 {
+		t.Errorf("O5-ключи не прочитаны: %+v", m)
+	}
+	if len(m.KeywordsWatchlist) != 2 || m.KeywordsWatchlist[0] != "куртка" {
+		t.Errorf("keywords_watchlist = %v", m.KeywordsWatchlist)
+	}
+	if len(m.ItemKeywordsSKUAllowlist) != 2 || m.ItemKeywordsSKUAllowlist[0] != 5421314738 {
+		t.Errorf("item_keywords_sku_allowlist = %v", m.ItemKeywordsSKUAllowlist)
+	}
+
+	// Пустой блок → дефолты плана: 200/25/7/100/7, списки nil.
+	path = writeMpStatsCfg(t, "mpstats:\n  window_days: 28\n")
+	var cfg2 struct {
+		MpStats MpStatsOzonConfig `yaml:"mpstats"`
+	}
+	if err := LoadYAML(path, &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	def := cfg2.MpStats.GetDefaults()
+	if def.KeywordsMaxWords != 200 || def.KeywordSeedTopPerNiche != 25 ||
+		def.KeywordFrequencyTTLDays != 7 || def.ItemKeywordsTopSKUs != 100 || def.ItemKeywordsTTLDays != 7 {
+		t.Errorf("O5-дефолты: %+v, want 200/25/7/100/7", def)
+	}
+	if def.KeywordsWatchlist != nil || def.ItemKeywordsSKUAllowlist != nil {
+		t.Errorf("списки O5 не должны получать дефолт: %v / %v",
+			def.KeywordsWatchlist, def.ItemKeywordsSKUAllowlist)
+	}
+}

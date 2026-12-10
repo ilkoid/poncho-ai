@@ -23,6 +23,13 @@ type DiscardWriter struct {
 	CategoryNiches  int
 	CategoryDaily   int
 	CategorySellers int
+
+	// Блок D O5 — имена = полям RunLog.
+	KeywordWords            int
+	KeywordFreqRows         int
+	ItemKeywordSkus         int
+	ItemKeywordRows         int
+	ItemKeywordPositionRows int
 }
 
 var _ Writer = (*DiscardWriter)(nil)
@@ -131,6 +138,50 @@ func (w *DiscardWriter) SaveCategoryDaily(_ context.Context, rows []CategoryDail
 func (w *DiscardWriter) SaveCategorySellers(_ context.Context, rows []CategorySellerRow) (int, error) {
 	w.CategorySellers += len(rows)
 	return len(rows), nil
+}
+
+// ============================================================================
+// Блок D O5 (фазы D1/D2) — no-op счётчики и контракт TTL «всегда протухший».
+// ============================================================================
+
+// SaveKeywordFrequency — no-op: слово считается перекачанным, точки — записанными.
+func (w *DiscardWriter) SaveKeywordFrequency(_ context.Context, _ string, rows []KeywordFrequencyRow) (int, error) {
+	w.KeywordWords++
+	w.KeywordFreqRows += len(rows)
+	return len(rows), nil
+}
+
+// KeywordFrequencyStaleSince — обязательный контракт mock: «всегда протухший»
+// (весь входной список). Без него mock-прогон скипнул бы D1 по TTL и счётчики
+// остались бы нулями (парный контракт к NichesFreshSince=false).
+func (w *DiscardWriter) KeywordFrequencyStaleSince(_ context.Context, words []string, _ time.Time) ([]string, error) {
+	return append([]string(nil), words...), nil
+}
+
+// LoadFrequencySeed — no-op: seed D1 в mock строится из памяти прогона.
+func (w *DiscardWriter) LoadFrequencySeed(_ context.Context, _ []int64, _ int) ([]NicheWordSeed, error) {
+	return nil, nil
+}
+
+// SaveItemKeywords — no-op: SKU и строки слов считаются; позиции — по NonNil.
+func (w *DiscardWriter) SaveItemKeywords(_ context.Context, _ int64, _ string, rows []ItemKeywordRow) (int, error) {
+	w.ItemKeywordSkus++
+	w.ItemKeywordRows += len(rows)
+	for i := range rows {
+		w.ItemKeywordPositionRows += rows[i].Positions.NonNil()
+	}
+	return len(rows), nil
+}
+
+// ItemKeywordsStaleSince — «всегда протухший»: весь входной список ID
+// (иначе mock/dry-run скипнул бы D2 по TTL).
+func (w *DiscardWriter) ItemKeywordsStaleSince(_ context.Context, nmIDs []int64, _ time.Time) ([]int64, error) {
+	return append([]int64(nil), nmIDs...), nil
+}
+
+// LoadFocusSKUs — no-op: фокус D2 в mock строится из памяти прогона.
+func (w *DiscardWriter) LoadFocusSKUs(_ context.Context, _ []int64, _ int) ([]SkuFocus, error) {
+	return nil, nil
 }
 
 // MockSource — детерминированный источник для --mock и тестов.
@@ -408,6 +459,93 @@ func (m *MockSource) CategoryByDate(_ context.Context, path, d1, d2, groupBy str
 		})
 	}
 	return rows, nil
+}
+
+// ============================================================================
+// Блок D O5 (D1/D2) — детерминированная mock-выдача.
+// ============================================================================
+
+// mockFrequencyEnd — фиксированный конец mock-ряда D1 (воскресенье перед
+// съёмкой конвейера 2026-12-08). Не зависит от даты прогона — детерминизм.
+const mockFrequencyEnd = "2026-12-07"
+
+// KeywordFrequency отдаёт 12 недельных точек (понедельники), убывающие от
+// 12000, Frequency задан (null не нужен). Порядок — desc, как у live.
+func (m *MockSource) KeywordFrequency(_ context.Context, keyword string) ([]KeywordFrequencyRow, error) {
+	keyword = normalizeKeyword(keyword)
+	if keyword == "" {
+		return nil, fmt.Errorf("mock keywords/frequency: пустой keyword")
+	}
+	const n = 12
+	rows := make([]KeywordFrequencyRow, 0, n)
+	for i := 0; i < n; i++ {
+		date := shiftDate(mockFrequencyEnd, -7*i)
+		freq := float64(12000 - i*300)
+		rows = append(rows, KeywordFrequencyRow{
+			Keyword:   keyword,
+			Date:      date,
+			Frequency: NullableNumOf(freq),
+			Raw:       json.RawMessage(fmt.Sprintf(`{"date":%q,"frequency":%d}`, date, int64(freq))),
+		})
+	}
+	return rows, nil
+}
+
+// ItemKeywords отдаёт 6 слов SKU: Positions длиной окна (28 при окне
+// конвейера), ведущие null у каждого слова (null ≠ 0), одна строка с nil внутри
+// массива гарантирована; AvgPosition = floor(mean(ненулевых)) — инвариант §3.2
+// соблюдается и на mock. Count убывает с индексом слова, но в ответе строки
+// НЕ отсортированы (детерминированная перестановка) — проверка локальной
+// сортировки в Downloader.
+func (m *MockSource) ItemKeywords(_ context.Context, nmID int64, d1, d2 string) ([]ItemKeywordRow, error) {
+	if nmID <= 0 {
+		return nil, fmt.Errorf("mock items/keywords: некорректный id=%d", nmID)
+	}
+	days, err := keywordWindowDays(d1, d2)
+	if err != nil {
+		return nil, fmt.Errorf("mock items/keywords %d: %w", nmID, err)
+	}
+	const nWords = 6
+	rows := make([]ItemKeywordRow, 0, nWords)
+	for i := 0; i < nWords; i++ {
+		positions := make(posList, days)
+		var sum, cnt int64
+		for j := 0; j < days; j++ {
+			if j < i { // ведущие null: слово ещё не в выдаче
+				continue
+			}
+			v := int32((i + 1) + j%4)
+			positions[j] = &v
+			sum += int64(v)
+			cnt++
+		}
+		avg := float64(0)
+		if cnt > 0 {
+			avg = float64(sum / cnt) // floor(mean) для целых
+		}
+		row := ItemKeywordRow{
+			NMID:         nmID,
+			SnapshotDate: d2,
+			WindowD1:     d1,
+			WindowD2:     d2,
+			Query:        fmt.Sprintf("mock слово %d", i),
+			Count:        NumOf(float64(600 - i*100)),
+			Total:        NumOf(0),
+			AvgPosition:  NumOf(avg),
+			Positions:    positions,
+			Raw: json.RawMessage(fmt.Sprintf(
+				`{"query":"mock слово %d","count":%d,"total":0,"avg_position":%d}`,
+				i, 600-i*100, int64(avg))),
+		}
+		rows = append(rows, row)
+	}
+	// Детерминированная перестановка: ответ не отсортирован по count.
+	order := []int{2, 0, 5, 1, 4, 3}
+	out := make([]ItemKeywordRow, 0, len(rows))
+	for _, idx := range order {
+		out = append(out, rows[idx])
+	}
+	return out, nil
 }
 
 // CategorySellers отдаёт CategorySellersRows продавцов категории.

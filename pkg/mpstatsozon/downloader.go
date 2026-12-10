@@ -47,6 +47,22 @@ func NewDownloader(source Source, writer Writer, opts DownloadOptions) (*Downloa
 	if opts.CategoriesTTLDays <= 0 {
 		opts.CategoriesTTLDays = 7 // как у WB (categories_ttl_days)
 	}
+	// Блок D O5: дефолты плана §2.6 (страховка к GetDefaults).
+	if opts.KeywordsMaxWords <= 0 {
+		opts.KeywordsMaxWords = 200
+	}
+	if opts.KeywordSeedTopPerNiche <= 0 {
+		opts.KeywordSeedTopPerNiche = 25
+	}
+	if opts.KeywordFrequencyTTLDays <= 0 {
+		opts.KeywordFrequencyTTLDays = 7
+	}
+	if opts.ItemKeywordsTopSKUs <= 0 {
+		opts.ItemKeywordsTopSKUs = 100
+	}
+	if opts.ItemKeywordsTTLDays <= 0 {
+		opts.ItemKeywordsTTLDays = 7
+	}
 	return &Downloader{source: source, writer: writer, opts: opts}, nil
 }
 
@@ -68,6 +84,9 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 		nichePaths: make(map[int64]string),
 		dict:       make(map[string]string),
 	}
+	// sem — память прогона для фаз D O5 (seed/фокус из этого прогона, если
+	// нишевые фазы качались; иначе — из БД). Нужна и в --dry-run/--mock.
+	sem := &semState{}
 
 	// 1) Справочник ниш: TTL-гард (свежий справочник не перекачиваем) +
 	// пагинация до Total, кэп — страховка от бесконечного цикла.
@@ -221,6 +240,16 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 					return d.finish(ctx, start, res, err)
 				}
 				res.ItemRows += n
+				// O5/D2: фокус следующей фазы — из памяти прогона (те же
+				// строки, что в БД; отсечку top_skus применит
+				// focusFromNicheItems так же, как SQL LIMIT).
+				for i := range nicheItems {
+					sem.nicheItems = append(sem.nicheItems, SkuFocus{
+						NmID:   nicheItems[i].NMID,
+						Weight: nicheItems[i].Revenue.Float(),
+					})
+				}
+				sem.skusFromRun = true
 			}
 			d.progress("ниша %d: %d товаров", nicheID, got)
 		}
@@ -282,6 +311,16 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 						return d.finish(ctx, start, res, err)
 					}
 					res.KeywordRows += n
+					// O5/D1: seed следующей фазы — из памяти прогона (сохранённый
+					// топ-N; per-niche отсечку применит buildWordSeedOzon).
+					for _, kw := range kws {
+						sem.nicheWords = append(sem.nicheWords, NicheWordSeed{
+							NicheID: nicheID,
+							Word:    kw.Word,
+							Count:   kw.Count.Float(),
+						})
+					}
+					sem.wordsFromRun = true
 				}
 				d.progress("ниша %d: %d фраз (из %d выданных, топ-%d по count)",
 					nicheID, len(kws), len(rows), d.opts.TopKeywords)
@@ -294,6 +333,16 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 	// недельные бакеты и топ-200 продавцов категорий. При niches_only
 	// (прод-дефолт) все 4 фазы скипнуты — поведение O1–O3 не меняется.
 	if err := d.runCategoryPhase(ctx, d1, d2, state, res); err != nil {
+		return d.finish(ctx, start, res, err)
+	}
+
+	// 4) Блок D O5 (D1→D2, порядок реестра): частотность слов и слова/позиции
+	// фокус-SKU. Гейты скипа стоят ДО любых чтений БД/HTTP: при niches_only
+	// (прод-дефолт) обе фазы скипнуты — поведение O1–O4 не меняется.
+	if err := d.runKeywordFrequencyPhase(ctx, sem, res); err != nil {
+		return d.finish(ctx, start, res, err)
+	}
+	if err := d.runItemKeywordsPhase(ctx, d1, d2, sem, res); err != nil {
 		return d.finish(ctx, start, res, err)
 	}
 
@@ -878,9 +927,16 @@ func (d *Downloader) finish(ctx context.Context, start time.Time, res *DownloadR
 		CategoryNicheRows:  res.CategoryNicheRows,
 		CategoryDailyRows:  res.CategoryDailyRows,
 		CategorySellerRows: res.CategorySellerRows,
-		Errors:             res.Errors,
-		Status:             status,
-		Error:              errText,
+
+		KeywordWords:            res.KeywordWords,
+		KeywordFreqRows:         res.KeywordFreqRows,
+		ItemKeywordSkus:         res.ItemKeywordSkus,
+		ItemKeywordRows:         res.ItemKeywordRows,
+		ItemKeywordPositionRows: res.ItemKeywordPositionRows,
+
+		Errors: res.Errors,
+		Status: status,
+		Error:  errText,
 	}
 	// Ошибка журнала не должна маскировать основную ошибку прогона. ctx
 	// вызывающего (contextcheck), но WithoutCancel: журнал обязан записаться

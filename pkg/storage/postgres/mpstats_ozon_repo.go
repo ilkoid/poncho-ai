@@ -44,6 +44,10 @@ const (
 	pgOzonNicheCategoriesChunk = 200 // широкие raw с графами
 	pgOzonCategoryDailyChunk   = 500
 	pgOzonCategorySellersChunk = 200
+
+	// Блок D O5 (этапы D1–D2).
+	pgOzonKeywordFrequencyChunk = 500
+	pgOzonItemKeywordsChunk     = 200 // широкие raw с массивом positions
 )
 
 const insertOzonNichesPrefixSQL = `INSERT INTO raw.ozon_mpstats_niches (
@@ -1119,13 +1123,346 @@ func (r *PgMpStatsOzonRepo) SaveCategorySellers(ctx context.Context, rows []mpst
 	return n, nil
 }
 
+// ============================================================================
+// Блок D O5 (этапы D1–D2): ряд частотности слова и слова/позиции SKU.
+// ============================================================================
+
+const insertOzonKeywordFrequencyPrefixSQL = `INSERT INTO raw.ozon_mpstats_keyword_frequency (
+    keyword, date, frequency, raw
+) VALUES `
+
+// insertOzonKeywordFrequencyOnConflictSQL — upsert точки ряда: ретроспективные
+// правки провайдера применяются; fetched_at = now() на затронутых строках —
+// маркер свежести СЛОВА для TTL. Точки, выпавшие из ответа, не удаляются.
+const insertOzonKeywordFrequencyOnConflictSQL = `
+ON CONFLICT (keyword, date) DO UPDATE SET
+    frequency  = EXCLUDED.frequency,
+    raw        = EXCLUDED.raw,
+    fetched_at = now()
+`
+
+const ozonKeywordFrequencyCols = 4
+
+// buildOzonKeywordFrequencyArgs собирает 4 аргумента INSERT в порядке
+// insertOzonKeywordFrequencyPrefixSQL. frequency — nullableNum: null уходит
+// SQL NULL (не 0); raw — исходный JSON элемента.
+func buildOzonKeywordFrequencyArgs(rows []mpstatsozon.KeywordFrequencyRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonKeywordFrequencyCols)
+	for _, row := range rows {
+		args = append(args, row.Keyword, row.Date, row.Frequency.Int64Ptr(), []byte(row.Raw))
+	}
+	return len(rows), args
+}
+
+// SaveKeywordFrequency upsert-ит точки ряда слова ОДНОЙ транзакцией на все
+// чанки: частичная запись обновила бы MAX(fetched_at) при усечённом ряде, и
+// слово считалось бы свежим с дырой. Пустой (после dedup) набор → 0, nil:
+// DELETE не делается, fetched_at не двигается (пустой ответ оставляет слово
+// протухшим). Дубли дат — first-wins (контрактный дрейф считает Downloader).
+func (r *PgMpStatsOzonRepo) SaveKeywordFrequency(ctx context.Context, keyword string, rows []mpstatsozon.KeywordFrequencyRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	seen := make(map[string]bool, len(rows))
+	dedup := make([]mpstatsozon.KeywordFrequencyRow, 0, len(rows))
+	for _, row := range rows {
+		date := strings.TrimSpace(row.Date)
+		if date == "" || seen[date] {
+			continue
+		}
+		seen[date] = true
+		row.Keyword = keyword
+		row.Date = date
+		dedup = append(dedup, row)
+	}
+	if len(dedup) == 0 {
+		return 0, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("keyword_frequency tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	n, err := ozonSaveRows(tx, ctx, "keyword_frequency", dedup, pgOzonKeywordFrequencyChunk, ozonKeywordFrequencyCols,
+		insertOzonKeywordFrequencyPrefixSQL, insertOzonKeywordFrequencyOnConflictSQL, buildOzonKeywordFrequencyArgs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("keyword_frequency commit: %w", err)
+	}
+	return n, nil
+}
+
+// KeywordFrequencyStaleSince — STALE-подмножество слов: нет строки или
+// MAX(fetched_at) < cutoff (TTL per word, D1; гейт ДО запросов). Слово без
+// строк всегда stale: пустой ответ не двигает fetched_at.
+func (r *PgMpStatsOzonRepo) KeywordFrequencyStaleSince(ctx context.Context, words []string, cutoff time.Time) ([]string, error) {
+	if len(words) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+SELECT keyword, MAX(fetched_at)
+FROM raw.ozon_mpstats_keyword_frequency
+WHERE keyword = ANY($1)
+GROUP BY keyword`, words)
+	if err != nil {
+		return nil, fmt.Errorf("keyword frequency staleness: %w", err)
+	}
+	defer rows.Close()
+	fresh := make(map[string]bool, len(words))
+	for rows.Next() {
+		var kw string
+		var last time.Time
+		if err := rows.Scan(&kw, &last); err != nil {
+			return nil, fmt.Errorf("scan keyword frequency staleness: %w", err)
+		}
+		if !last.Before(cutoff) {
+			fresh[kw] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("keyword frequency staleness: %w", err)
+	}
+	var stale []string
+	for _, w := range words {
+		if !fresh[w] {
+			stale = append(stale, w)
+		}
+	}
+	return stale, nil
+}
+
+// LoadFrequencySeed возвращает seed D1: топ-K слов (count desc, tie word)
+// ПОСЛЕДНЕГО среза /niche/keywords каждой ниши из nicheIDs (per-niche
+// MAX(snapshot_date), прецедент LoadFocusCategories); пустой nicheIDs → nil.
+// Ранг по count — В ПРЕДЕЛАХ ниши: шкала count между нишами несопоставима.
+func (r *PgMpStatsOzonRepo) LoadFrequencySeed(ctx context.Context, nicheIDs []int64, topPerNiche int) ([]mpstatsozon.NicheWordSeed, error) {
+	if len(nicheIDs) == 0 {
+		return nil, nil
+	}
+	if topPerNiche <= 0 {
+		topPerNiche = 25
+	}
+	rows, err := r.pool.Query(ctx, `
+WITH latest AS (
+    SELECT niche_id, MAX(snapshot_date) AS d
+    FROM raw.ozon_mpstats_niche_keywords
+    WHERE niche_id = ANY($2)
+    GROUP BY niche_id
+), ranked AS (
+    SELECT k.niche_id, k.word, k.count,
+           ROW_NUMBER() OVER (PARTITION BY k.niche_id ORDER BY k.count DESC, k.word) AS rn
+    FROM raw.ozon_mpstats_niche_keywords k
+    JOIN latest l ON k.niche_id = l.niche_id AND k.snapshot_date = l.d
+)
+SELECT niche_id, word, COALESCE(count, 0)
+FROM ranked WHERE rn <= $1
+ORDER BY niche_id, rn`, topPerNiche, nicheIDs)
+	if err != nil {
+		return nil, fmt.Errorf("load frequency seed: %w", err)
+	}
+	defer rows.Close()
+	var out []mpstatsozon.NicheWordSeed
+	for rows.Next() {
+		var s mpstatsozon.NicheWordSeed
+		if err := rows.Scan(&s.NicheID, &s.Word, &s.Count); err != nil {
+			return nil, fmt.Errorf("scan frequency seed: %w", err)
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+const insertOzonItemKeywordsPrefixSQL = `INSERT INTO raw.ozon_mpstats_item_keywords (
+    nm_id, snapshot_date, query, rank, count, total, avg_position,
+    positions, positions_len, window_d1, window_d2, words_total, raw
+) VALUES `
+
+// insertOzonItemKeywordsOnConflictSQL — страховка: после DELETE области
+// конфликтов быть не должно, но upsert делает повторный чанк безопасным.
+const insertOzonItemKeywordsOnConflictSQL = `
+ON CONFLICT (nm_id, snapshot_date, query) DO UPDATE SET
+    rank          = EXCLUDED.rank,
+    count         = EXCLUDED.count,
+    total         = EXCLUDED.total,
+    avg_position  = EXCLUDED.avg_position,
+    positions     = EXCLUDED.positions,
+    positions_len = EXCLUDED.positions_len,
+    window_d1     = EXCLUDED.window_d1,
+    window_d2     = EXCLUDED.window_d2,
+    words_total   = EXCLUDED.words_total,
+    raw           = EXCLUDED.raw,
+    updated_at    = now()
+`
+
+const ozonItemKeywordsCols = 13
+
+// buildOzonItemKeywordArgs собирает 13 аргументов INSERT в порядке
+// insertOzonItemKeywordsPrefixSQL. positions — JSONB (null-элементы
+// сохраняются), positions_len = длина массива; rank обязателен (назначает
+// Downloader после локальной сортировки count desc).
+func buildOzonItemKeywordArgs(rows []mpstatsozon.ItemKeywordRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonItemKeywordsCols)
+	for _, row := range rows {
+		args = append(args,
+			row.NMID, row.SnapshotDate, row.Query, row.Rank,
+			row.Count.Int64(), row.Total.Int64(), row.AvgPosition.Float(),
+			row.Positions.JSONArg(), row.Positions.Len(),
+			row.WindowD1, row.WindowD2, row.WordsTotal, []byte(row.Raw),
+		)
+	}
+	return len(rows), args
+}
+
+// SaveItemKeywords заменяет срез области (nmID, snapshotDate): DELETE +
+// INSERT в одной транзакции (повторный прогон той же даты не оставляет слова
+// прошлого ответа). Строки обязаны соответствовать области; дубликат query —
+// ошибка (второй рубеж: Downloader уже считает дубли в Errors); пустой query
+// пропускается; rank <= 0 — ошибка (Downloader обязан назначить сортировку).
+// Пустой (после отбора) набор DELETE не делает — срез не затирается.
+func (r *PgMpStatsOzonRepo) SaveItemKeywords(ctx context.Context, nmID int64, snapshotDate string, rows []mpstatsozon.ItemKeywordRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	seen := make(map[string]bool, len(rows))
+	dedup := make([]mpstatsozon.ItemKeywordRow, 0, len(rows))
+	for _, row := range rows {
+		if row.NMID != nmID || row.SnapshotDate != snapshotDate {
+			return 0, fmt.Errorf(
+				"item_keywords: строка (%d, %q) вне области замены (%d, %q) — контракт записи нарушен",
+				row.NMID, row.SnapshotDate, nmID, snapshotDate)
+		}
+		q := strings.TrimSpace(row.Query)
+		if q == "" {
+			continue
+		}
+		if seen[q] {
+			return 0, fmt.Errorf("item_keywords %d@%s: дубликат query=%q — контракт ручки изменился",
+				nmID, snapshotDate, row.Query)
+		}
+		if row.Rank <= 0 {
+			return 0, fmt.Errorf("item_keywords %d@%s: rank не назначен (query=%q) — нарушен порядок записи",
+				nmID, snapshotDate, row.Query)
+		}
+		seen[q] = true
+		dedup = append(dedup, row)
+	}
+	if len(dedup) == 0 {
+		return 0, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("item_keywords tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM raw.ozon_mpstats_item_keywords WHERE nm_id = $1 AND snapshot_date = $2`,
+		nmID, snapshotDate); err != nil {
+		return 0, fmt.Errorf("item_keywords delete: %w", err)
+	}
+	n, err := ozonSaveRows(tx, ctx, "item_keywords", dedup, pgOzonItemKeywordsChunk, ozonItemKeywordsCols,
+		insertOzonItemKeywordsPrefixSQL, insertOzonItemKeywordsOnConflictSQL, buildOzonItemKeywordArgs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("item_keywords commit: %w", err)
+	}
+	return n, nil
+}
+
+// ItemKeywordsStaleSince — STALE-подмножество SKU: нет снапшота или
+// MAX(updated_at) < cutoff (TTL per SKU, D2). TTL по МАРКЕРУ СЪЁМКИ, не по
+// snapshot_date: при --date-бэкфилле snapshot_date уходит в прошлое, и TTL по
+// дате снапшота считал бы SKU протухшим вечно.
+func (r *PgMpStatsOzonRepo) ItemKeywordsStaleSince(ctx context.Context, nmIDs []int64, cutoff time.Time) ([]int64, error) {
+	if len(nmIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `
+SELECT nm_id, MAX(updated_at)
+FROM raw.ozon_mpstats_item_keywords
+WHERE nm_id = ANY($1)
+GROUP BY nm_id`, nmIDs)
+	if err != nil {
+		return nil, fmt.Errorf("item keywords staleness: %w", err)
+	}
+	defer rows.Close()
+	fresh := make(map[int64]bool, len(nmIDs))
+	for rows.Next() {
+		var id int64
+		var last time.Time
+		if err := rows.Scan(&id, &last); err != nil {
+			return nil, fmt.Errorf("scan item keywords staleness: %w", err)
+		}
+		if !last.Before(cutoff) {
+			fresh[id] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("item keywords staleness: %w", err)
+	}
+	var stale []int64
+	for _, id := range nmIDs {
+		if !fresh[id] {
+			stale = append(stale, id)
+		}
+	}
+	return stale, nil
+}
+
+// LoadFocusSKUs возвращает фокус D2: топ limit по MAX(revenue) ПОСЛЕДНЕГО
+// снапшота /niche/items КАЖДОЙ ниши из nicheIDs. MAX, а не SUM: один товар
+// живёт в нескольких нишах — SUM дал бы двойной счёт; SUM по snapshot_date
+// запрещён контрактом таблицы. Вес = revenue окна вызова [d1,d2] (в таблице
+// окно не хранится) — эвристика выбора, не хранимая метрика. nicheIDs пуст → nil.
+func (r *PgMpStatsOzonRepo) LoadFocusSKUs(ctx context.Context, nicheIDs []int64, limit int) ([]mpstatsozon.SkuFocus, error) {
+	if len(nicheIDs) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := r.pool.Query(ctx, `
+WITH latest AS (
+    SELECT niche_id, MAX(snapshot_date) AS d
+    FROM raw.ozon_mpstats_niche_items
+    WHERE niche_id = ANY($2)
+    GROUP BY niche_id
+)
+SELECT i.nm_id, COALESCE(MAX(i.revenue), 0) AS weight
+FROM raw.ozon_mpstats_niche_items i
+JOIN latest l ON i.niche_id = l.niche_id AND i.snapshot_date = l.d
+GROUP BY i.nm_id
+ORDER BY weight DESC, i.nm_id
+LIMIT $1`, limit, nicheIDs)
+	if err != nil {
+		return nil, fmt.Errorf("load focus skus: %w", err)
+	}
+	defer rows.Close()
+	var out []mpstatsozon.SkuFocus
+	for rows.Next() {
+		var f mpstatsozon.SkuFocus
+		if err := rows.Scan(&f.NmID, &f.Weight); err != nil {
+			return nil, fmt.Errorf("scan focus sku: %w", err)
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
 const insertOzonRunsPrefixSQL = `INSERT INTO raw.ozon_mpstats_runs (
     started_at, finished_at, snapshot_date, window_d1, window_d2,
     phase_set, phases_disabled, niches_loaded, niches_fresh, niches_total,
     focused_niches, bridge_rows, daily_rows, item_rows, seller_rows, keyword_rows,
     categories_rows, niche_category_rows, category_daily_rows, category_seller_rows,
-    errors, status, error
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`
+    keyword_words, keyword_freq_rows, item_keyword_skus, item_keyword_rows,
+    item_keyword_position_rows, errors, status, error
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
+          $21,$22,$23,$24,$25,$26,$27,$28)`
 
 // SaveRun пишет журнал прогона. Сборка аргументов — в buildOzonRunArgs
 // (чистая функция, юнит-тестируется без БД).
@@ -1137,13 +1474,14 @@ func (r *PgMpStatsOzonRepo) SaveRun(ctx context.Context, log mpstatsozon.RunLog)
 	return nil
 }
 
-// buildOzonRunArgs собирает 23 аргумента INSERT-а журнала в порядке
+// buildOzonRunArgs собирает 28 аргументов INSERT-а журнала в порядке
 // insertOzonRunsPrefixSQL. nil PhasesDisabled нормализуется в пустой срез:
 // TEXT[] NOT NULL не принимает SQL NULL — набор без скипов (ниль-список)
 // иначе роняет прогон на записи журнала (эталон WB:
 // mpstats_repo.go SaveRun). Вынесено из SaveRun для unit-теста без БД.
-// Счётчики O4 (categories_rows, niche_category_rows, category_daily_rows,
-// category_seller_rows) стоят между keyword_rows (args[15]) и errors (args[20]).
+// Порядок: O4-счётчики args[16..19], O5-счётчики args[20..24] (между
+// category_seller_rows и errors), errors=args[25], status=args[26],
+// error=args[27].
 func buildOzonRunArgs(l mpstatsozon.RunLog) []any {
 	disabled := l.PhasesDisabled
 	if disabled == nil {
@@ -1154,6 +1492,7 @@ func buildOzonRunArgs(l mpstatsozon.RunLog) []any {
 		l.PhaseSet, disabled, l.NichesLoaded, l.NichesFresh, l.NichesTotal,
 		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.SellerRows, l.KeywordRows,
 		l.CategoryRows, l.CategoryNicheRows, l.CategoryDailyRows, l.CategorySellerRows,
+		l.KeywordWords, l.KeywordFreqRows, l.ItemKeywordSkus, l.ItemKeywordRows, l.ItemKeywordPositionRows,
 		l.Errors, l.Status, l.Error,
 	}
 }

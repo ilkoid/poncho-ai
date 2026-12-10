@@ -502,6 +502,95 @@ CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_category_sellers_seller
     ON raw.ozon_mpstats_category_sellers (seller_id);
 `
 
+// ============================================================================
+// O5 (семантика поиска Ozon): ряд частотности слова (D1), слова и позиции
+// фокус-SKU (D2) и производное представление позиций по дням (view, вариант B).
+// ============================================================================
+
+// ozonMpStatsKeywordFrequencyTableSQL — ряд частотности слова
+// (GET /keywords/frequency, D1). Окна вызова у ручки нет — колонок окна нет;
+// fetched_at — маркер свежести СЛОВА (TTL), точка ряда недельная.
+const ozonMpStatsKeywordFrequencyTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_keyword_frequency (
+    keyword     TEXT        NOT NULL,   -- слово как отправлено (lower+trim)
+    date        DATE        NOT NULL,   -- точка ряда: понедельник, недельный шаг
+    frequency   BIGINT,                 -- частотность на дату; NULL = провайдер не дал (null ≠ 0)
+    fetched_at  TIMESTAMPTZ NOT NULL DEFAULT now(), -- маркер свежести СЛОВА (TTL)
+    raw         JSONB       NOT NULL,   -- исходный элемент {date, frequency}
+    PRIMARY KEY (keyword, date)
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_keyword_frequency IS
+    'Ряд частотности слова Ozon MPStats (RAW, O5/D1, GET /keywords/frequency, единственный параметр keyword): зерно (keyword, date). Ручка БЕЗ d1/d2 и окна — колонок окна в таблице нет. Ряд — ПОЛНАЯ история слова плоским массивом {date, frequency}, порядок ответа desc (новейшая первой), НЕДЕЛЬНЫЙ шаг (проба 10.12: 148/148 точек — понедельники, 2024-02-12…2026-12-07, span 1029 = 147×7). Свежая точка 2026-12-07 при съёмке 10.12 — отставание 3 дня НОРМАЛЬНО для недельного шага; гард «свежо = вчера» (формулировка WB) для этой ручки неверен — TTL считается по fetched_at, не по MAX(date). 148 точек — кап глубины провайдера, а не доказанное начало истории слова (проба второго слова «ботинки» тоже дала 148, §6.0); не публиковать «вся история»/«глубина истории» как факт. frequency — частотность запроса на дату (шкала провайдера), НЕ показы и НЕ поток; sum(frequency) по ОДНОМУ слову за окно осмыслен (еженедельные точки), суммирование РАЗНЫХ слов запрещено (шкалы слов несопоставимы). Ряд слова перезаписывается upsert-ом (ретроспективные правки провайдера применяются); точки, выпавшие из ответа, НЕ удаляются — накопленная серия может быть длиннее текущего ответа (история не теряется). Пустой ответ не двигает fetched_at (строк нет) → слово остаётся протухшим и будет перекачано; отдельной таблицы свежести нет. TTL: слово качается, если MAX(fetched_at) < now() − keyword_frequency_ttl_days. Запись — все чанки одной транзакцией: частичная запись обновила бы MAX(fetched_at) при усечённом ряде.';
+`
+
+const ozonMpStatsKeywordFrequencyDateIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_keyword_frequency_date
+    ON raw.ozon_mpstats_keyword_frequency (date);
+`
+
+// ozonMpStatsItemKeywordsTableSQL — слова SKU с позициями по дням окна
+// (GET /items/{id}/keywords, D2). positions — JSONB: null-элементы сохраняются
+// (null = слова не было в выдаче, null ≠ 0); positions_len — длина массива;
+// window_* — разметка позиций (дат в ответе ручки нет).
+const ozonMpStatsItemKeywordsTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_item_keywords (
+    nm_id          BIGINT   NOT NULL,   -- id товара Ozon (path-параметр id)
+    snapshot_date  DATE     NOT NULL,   -- d2 вызова
+    query          TEXT     NOT NULL,   -- поисковый запрос
+    rank           INTEGER,             -- наша сортировка count desc (1 = лидер)
+    count          BIGINT,              -- внутренний индекс MPStats (НЕ дни/показы)
+    total          BIGINT,              -- ответное total; в пробах всегда 0
+    avg_position   NUMERIC(10,2),       -- каноническое avg_position ответа
+    positions      JSONB    NOT NULL,   -- массив по дням окна: число или null; [] если пусто
+    positions_len  SMALLINT NOT NULL,   -- длина массива = d2−d1+1 (28 в пробе)
+    window_d1      DATE     NOT NULL,   -- окно вызова; index i ↔ window_d1 + i (index 0 = d1, §6.0)
+    window_d2      DATE     NOT NULL,
+    words_total    INTEGER,             -- число строк записанного среза SKU (ручка без total/пагинации)
+    raw            JSONB    NOT NULL,   -- исходный элемент {query,count,total,avg_position,positions}
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),  -- маркер съёмки (TTL)
+    PRIMARY KEY (nm_id, snapshot_date, query)
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_item_keywords IS
+    'Слова и позиции SKU Ozon MPStats (RAW, O5/D2, GET /items/{id}/keywords): зерно (nm_id, snapshot_date, query). id — товар Ozon (path), d1/d2 передаются ВСЕГДА явно: дефолтное окно ручки — 30/31 день и не совпадает с окном конвейера (28); пустые d1/d2 — ошибка Source до HTTP. Ответ — ГОЛЫЙ массив {query,count,total,avg_position,positions}; конверта и пагинации НЕТ (проба: 330 строк одним вызовом) — в отличие от WB ({startRow,endRow,total,data:{dates,words}}). positions — позиция слова в выдаче по дням окна; null = слова НЕ БЫЛО в выдаче в этот день (sparse, null ≠ 0); длина массива = d2−d1+1 (28/28 во всех 330 строках явной пробы). Индекс i ↔ window_d1 + i: index 0 = d1 ДОКАЗАН 10.12 (§6.0: A[1:] == B[:-1] у 326/326 общих query), view размечает window_d1 + ord − 1. Окно в строке обязательно: дат в ответе нет, без window_* позиции не разметить. avg_position == floor(mean(ненулевых positions)) — 330/330 и 333/333; хранится КАНОНИЧЕСКОЕ значение ответа, НЕ пересчитывать локально. count — внутренний индекс MPStats для ранжирования, НЕ дни/показы/частотность; в ответе НЕ отсортирован — rank = наша сортировка count desc (tie query). total — наблюдаемо 0 во всех 663 строках обеих проб; семантика не описана, это НЕ WB total_found — не интерпретировать. words_total — число строк ЗАПИСАННОГО среза SKU (ответ после отбора пустых/дублей; ручка без total и пагинации) → полноту проверить нельзя; ровно 500/1000/2000 строк — подозрение на обрезку (лог-warning, не доказано); отсутствие слова в срезе ≠ 0. Срез области (nm_id, snapshot_date) заменяется ЦЕЛИКОМ (DELETE+INSERT в одной транзакции); пустой ответ срез НЕ затирает; снапшоты других дат append-only. sum()/avg() по snapshot_date ЗАПРЕЩЕНЫ (окна соседних снапшотов перекрываются; строки — ранжирование на снапшот, не поток); count/avg_position/positions привязаны к окну вызова — смена window_days меняет смысл positions_len. snapshot_date (= d2) и window_d2 дублируют одно значение — осознанный дубль: snapshot_date — зерно истории снапшотов (область replace), window_* — разметка positions. Вес фокуса D2 = revenue строки niche_items окна вызова [d1,d2] (в niche_items окно не хранится): при смене window_days веса разных срезов несопоставимы; вес — эвристика выбора, не хранится. Дневного потока видимости нет: Ozon не отдаёт data.dates; /items/{id}/search_stats — 8 скаляров за период, не ряд (O6).';
+`
+
+const ozonMpStatsItemKeywordsQueryIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_item_keywords_query
+    ON raw.ozon_mpstats_item_keywords (query);
+`
+
+const ozonMpStatsItemKeywordsSnapshotIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_item_keywords_snapshot
+    ON raw.ozon_mpstats_item_keywords (snapshot_date);
+`
+
+// ozonItemKeywordPositionViewSQL — производное представление позиций по датам
+// (утв. вариант B §5/г): разворот positions через WITH ORDINALITY, только
+// ненулевые (null = слова не было в выдаче); дата = window_d1 + ord − 1
+// (index 0 = d1 подтверждён §6.0, 326/326). Сырьё (JSONB) не мигрирует.
+//
+// Схема — ozonSchemaAnalytics («analytics»): это существующий аналитический
+// слой Ozon-БД (его создаёт ensureOzonSchemas тем же списком озёрных схем
+// raw/analytics/recs/cfg/ops), а НЕ «analytical» — такой схемы в Ozon-БД нет
+// (блокер аудита B1: view в несуществующей схеме ронял InitSchema).
+// Подставляем константу, чтобы имя схемы не разъезжалось с ensureOzonSchemas.
+var ozonItemKeywordPositionViewSQL = fmt.Sprintf(`
+CREATE OR REPLACE VIEW %[1]s.ozon_item_keyword_position_daily AS
+SELECT k.nm_id,
+       k.snapshot_date,
+       k.query,
+       (k.window_d1 + (v.ord - 1)::int) AS date,
+       (v.val #>> '{}')::int AS position
+FROM raw.ozon_mpstats_item_keywords k,
+     LATERAL jsonb_array_elements(k.positions) WITH ORDINALITY AS v(val, ord)
+WHERE jsonb_typeof(v.val) <> 'null';
+
+COMMENT ON VIEW %[1]s.ozon_item_keyword_position_daily IS
+    'Позиции слов SKU Ozon по дням окна (ANALYTICAL-слой Ozon-БД, схема analytics; производное от raw.ozon_mpstats_item_keywords, вариант B): строка = (nm_id, snapshot_date, query, date, position) для НЕНУЛЕВЫХ позиций (null = слова не было в выдаче, null ≠ 0 — строки на такой день нет). date = window_d1 + ord − 1, где ord — порядковый номер элемента positions (WITH ORDINALITY); index 0 = d1 доказан 10.12 (§6.0: A[1:] == B[:-1] у 326/326 общих query). Инвариант сверки: count(view) = Σ NonNil(positions) по тем же снапшотам. Сырьё остаётся JSONB (состав элементов не контракт, null сохраняется без искажений); позиции разных снапшотов перекрываются окнами — sum()/avg() по snapshot_date запрещены; view отвечает «позиция слова на дату в рамках снапшота», не поток.';
+`, ozonSchemaAnalytics)
+
 // ozonMpStatsRunsTableSQL — журнал прогонов (машинно-проверяемая полнота среза).
 const ozonMpStatsRunsTableSQL = `
 CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_runs (
@@ -560,6 +649,29 @@ const ozonRunsAddCategorySellerRowsSQL = `
 ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS category_seller_rows BIGINT NOT NULL DEFAULT 0;
 `
 
+// ozonRunsAddKeyword*SQL — идемпотентные миграции журнала (O5): 5 счётчиков
+// блока D. DEFAULT 0 сохраняет совместимость: старый бинарь (23-колоночный
+// INSERT) продолжает работать — свойство отката (прецедент O3/O4).
+const ozonRunsAddKeywordWordsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS keyword_words BIGINT NOT NULL DEFAULT 0;
+`
+
+const ozonRunsAddKeywordFreqRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS keyword_freq_rows BIGINT NOT NULL DEFAULT 0;
+`
+
+const ozonRunsAddItemKeywordSkusSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS item_keyword_skus BIGINT NOT NULL DEFAULT 0;
+`
+
+const ozonRunsAddItemKeywordRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS item_keyword_rows BIGINT NOT NULL DEFAULT 0;
+`
+
+const ozonRunsAddItemKeywordPositionRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS item_keyword_position_rows BIGINT NOT NULL DEFAULT 0;
+`
+
 // initMpStatsOzonSchema создаёт Ozon-таблицы. Каждый DDL — отдельный Exec.
 func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := ensureOzonSchemas(ctx, pool); err != nil {
@@ -593,6 +705,14 @@ func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"ozon_mpstats_category_daily_drop_pre_o4", ozonCategoryDailyDropPreO4SQL},
 		{"ozon_mpstats_category_sellers", ozonMpStatsCategorySellersTableSQL},
 		{"idx_ozon_mpstats_category_sellers_seller", ozonMpStatsCategorySellersSellerIndexSQL},
+		{"ozon_mpstats_keyword_frequency", ozonMpStatsKeywordFrequencyTableSQL},
+		{"idx_ozon_mpstats_keyword_frequency_date", ozonMpStatsKeywordFrequencyDateIndexSQL},
+		{"ozon_mpstats_item_keywords", ozonMpStatsItemKeywordsTableSQL},
+		{"idx_ozon_mpstats_item_keywords_query", ozonMpStatsItemKeywordsQueryIndexSQL},
+		{"idx_ozon_mpstats_item_keywords_snapshot", ozonMpStatsItemKeywordsSnapshotIndexSQL},
+		// ensureOzonSchemas выше уже создал analytics (см. ozonLayerSchemas);
+		// имя схемы в DDL view — та же константа ozonSchemaAnalytics.
+		{ozonSchemaAnalytics + ".ozon_item_keyword_position_daily", ozonItemKeywordPositionViewSQL},
 		{"ozon_mpstats_runs", ozonMpStatsRunsTableSQL},
 		{"ozon_mpstats_runs_seller_rows", ozonRunsAddSellerRowsSQL},
 		{"ozon_mpstats_runs_keyword_rows", ozonRunsAddKeywordRowsSQL},
@@ -600,6 +720,11 @@ func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"ozon_mpstats_runs_niche_category_rows", ozonRunsAddNicheCategoryRowsSQL},
 		{"ozon_mpstats_runs_category_daily_rows", ozonRunsAddCategoryDailyRowsSQL},
 		{"ozon_mpstats_runs_category_seller_rows", ozonRunsAddCategorySellerRowsSQL},
+		{"ozon_mpstats_runs_keyword_words", ozonRunsAddKeywordWordsSQL},
+		{"ozon_mpstats_runs_keyword_freq_rows", ozonRunsAddKeywordFreqRowsSQL},
+		{"ozon_mpstats_runs_item_keyword_skus", ozonRunsAddItemKeywordSkusSQL},
+		{"ozon_mpstats_runs_item_keyword_rows", ozonRunsAddItemKeywordRowsSQL},
+		{"ozon_mpstats_runs_item_keyword_position_rows", ozonRunsAddItemKeywordPositionRowsSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
@@ -646,10 +771,13 @@ WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
 	return nil
 }
 
-// grantOzonMpStatsReadonly выдаёт SELECT на Ozon-таблицы read-only ролям из
-// env ANALYTICAL_RO_ROLES (default mcp_ro; пустое = гранты off; отсутствующие
-// в pg_roles пропускаются). USAGE на схему raw выдаём явно — в Ozon-БД
-// PUBLIC-дефолта на новые схемы не гарантируем.
+// grantOzonMpStatsReadonly выдаёт SELECT на Ozon-таблицы (raw) и на view
+// analytics.ozon_item_keyword_position_daily read-only ролям из env
+// ANALYTICAL_RO_ROLES (default mcp_ro; пустое = гранты off; отсутствующие
+// в pg_roles пропускаются). USAGE на схемы raw/analytics выдаём явно — в
+// Ozon-БД PUBLIC-дефолта на новые схемы не гарантируем (WB-прецедент —
+// analytical.certificate_validity, но там схема называется analytical;
+// в Ozon-БД аналитический слой — analytics, см. ozonLayerSchemas).
 func grantOzonMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, role := range analyticalRORoles() {
 		var exists bool
@@ -676,12 +804,26 @@ func grantOzonMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 			"ozon_mpstats_niche_categories",
 			"ozon_mpstats_category_daily",
 			"ozon_mpstats_category_sellers",
+			"ozon_mpstats_keyword_frequency",
+			"ozon_mpstats_item_keywords",
 			"ozon_mpstats_runs",
 		} {
 			if _, err := pool.Exec(ctx,
 				fmt.Sprintf(`GRANT SELECT ON TABLE raw.%s TO %s`, table, quoteIdent(role))); err != nil {
 				return fmt.Errorf("grant %s to %s: %w", table, role, err)
 			}
+		}
+		// Производное представление позиций (O5, вариант B): чтение как
+		// «строка = позиция на дату» — грант на analytics (аналитический слой
+		// Ozon-БД), не на сырьё.
+		if _, err := pool.Exec(ctx,
+			fmt.Sprintf(`GRANT USAGE ON SCHEMA %s TO %s`, ozonSchemaAnalytics, quoteIdent(role))); err != nil {
+			return fmt.Errorf("grant usage on %s to %s: %w", ozonSchemaAnalytics, role, err)
+		}
+		viewName := ozonSchemaAnalytics + ".ozon_item_keyword_position_daily"
+		if _, err := pool.Exec(ctx,
+			fmt.Sprintf(`GRANT SELECT ON TABLE %s TO %s`, viewName, quoteIdent(role))); err != nil {
+			return fmt.Errorf("grant %s to %s: %w", viewName, role, err)
 		}
 	}
 	return nil

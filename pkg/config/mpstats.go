@@ -198,6 +198,14 @@ type PhasesConfig struct {
 //	  max_categories: 200       # кап фокус-набора категорий C3
 //	  categories_ttl_days: 7    # справочник категорий раз в неделю (у моста TTL нет)
 //	  category_allowlist: [«Одежда/Брюки»]  # доп. категории фокуса C3
+//	  # --- блок D O5: семантика поиска ---
+//	  keywords_max_words: 200
+//	  keyword_seed_top_per_niche: 25
+//	  keywords_watchlist: []
+//	  keyword_frequency_ttl_days: 7
+//	  item_keywords_top_skus: 100
+//	  item_keywords_ttl_days: 7
+//	  item_keywords_sku_allowlist: []
 type MpStatsOzonConfig struct {
 	// TokenEnv — имя env-переменной с токеном (секрет только в .env).
 	TokenEnv string `yaml:"token_env"`
@@ -253,6 +261,37 @@ type MpStatsOzonConfig struct {
 	// по весу моста (добавляются в конец с Weight=0 и всегда входят в область
 	// моста). Дефолта нет: пусто = только предки фокуса ниш.
 	CategoryAllowlist []string `yaml:"category_allowlist"`
+
+	// --- Блок D O5 (семантика поиска): 7 ключей плана §2.6. ---
+
+	// KeywordsMaxWords — глобальный кап слов D1 (default 200; WB 600 — кап
+	// предохранитель, фактический объём = min(кап, watchlist + ниш×top_per_niche)).
+	KeywordsMaxWords int `yaml:"keywords_max_words"`
+
+	// KeywordSeedTopPerNiche — топ-K слов ниши из свежайшего снапшота
+	// /niche/keywords в seed D1 (default 25; WB 3). Отсечка применяется в
+	// ОБОИХ seed-путях — объём не зависит от того, качались ли ниши в прогоне.
+	KeywordSeedTopPerNiche int `yaml:"keyword_seed_top_per_niche"`
+
+	// KeywordsWatchlist — целевые слова D1 поверх автотопов (yaml ∪ CLI).
+	// Дефолта нет: пусто = только автотопы ниш.
+	KeywordsWatchlist []string `yaml:"keywords_watchlist"`
+
+	// KeywordFrequencyTTLDays — перекачка слова, если ряд старше (default 7 —
+	// родной недельный шаг метрики; TTL по MAX(fetched_at), не по MAX(date)).
+	KeywordFrequencyTTLDays int `yaml:"keyword_frequency_ttl_days"`
+
+	// ItemKeywordsTopSKUs — кап фокус-набора D2 по MAX(revenue) последнего
+	// снапшота niche_items (default 100; WB 200; эвристика, не метрика).
+	ItemKeywordsTopSKUs int `yaml:"item_keywords_top_skus"`
+
+	// ItemKeywordsTTLDays — перекачка SKU, если снапшот старше (default 7; TTL
+	// по MAX(updated_at) — маркеру съёмки, не по snapshot_date).
+	ItemKeywordsTTLDays int `yaml:"item_keywords_ttl_days"`
+
+	// ItemKeywordsSKUAllowlist — доп. SKU поверх топа (в конец, Weight=0).
+	// Дефолта нет; CLI --allow-sku ДОБАВЛЯЕТ к списку.
+	ItemKeywordsSKUAllowlist []int64 `yaml:"item_keywords_sku_allowlist"`
 
 	// Phases — реестр фаз и наборы прогонов (как у WB).
 	Phases *PhasesConfig `yaml:"phases"`
@@ -319,6 +358,23 @@ func (c MpStatsOzonConfig) GetDefaults() MpStatsOzonConfig {
 	}
 	if r.CategoriesTTLDays <= 0 {
 		r.CategoriesTTLDays = 7
+	}
+	// Блок D O5: дефолты плана §2.6; списки (watchlist/allowlist) дефолта не
+	// имеют — пусто = только автотопы/топ (наполнение — решение владельца).
+	if r.KeywordsMaxWords <= 0 {
+		r.KeywordsMaxWords = 200
+	}
+	if r.KeywordSeedTopPerNiche <= 0 {
+		r.KeywordSeedTopPerNiche = 25
+	}
+	if r.KeywordFrequencyTTLDays <= 0 {
+		r.KeywordFrequencyTTLDays = 7
+	}
+	if r.ItemKeywordsTopSKUs <= 0 {
+		r.ItemKeywordsTopSKUs = 100
+	}
+	if r.ItemKeywordsTTLDays <= 0 {
+		r.ItemKeywordsTTLDays = 7
 	}
 	return r
 }

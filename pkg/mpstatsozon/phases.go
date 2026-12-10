@@ -14,7 +14,7 @@ type Phase string
 // Реестр фаз (10, зеркало WB; O1–O3 исполняют нишевые фазы (by_date, items,
 // sellers, keywords) + справочник/мост, O4 — категорийные фазы (справочник
 // категорий, мост категория→ниши, недельные бакеты, продавцы категорий),
-// keyword_frequency/item_keywords объявлены для O5).
+// O5 — фазы семантики поиска (keyword_frequency, item_keywords).
 const (
 	PhaseNichesByDate     Phase = "niches_by_date"    // /niche/by_date
 	PhaseNicheItems       Phase = "niche_items"       // /niche/items
@@ -35,8 +35,12 @@ const PhaseSetFull = "full"
 // конфиге без блока phases. yaml может ДОБАВЛЯТЬ свои наборы; при совпадении
 // имени приоритет у yaml. Канонический порядок = порядок исполнения.
 var builtinPhaseSets = map[string][]Phase{
-	"catchup": {PhaseNichesByDate, PhaseNicheItems, PhaseNicheSellers, PhaseNicheKeywords,
-		PhaseKeywordFrequency, PhaseItemKeywords},
+	// catchup = C-блок O4 + D-блок O5: полный апдейт без нишевых фаз (это его
+	// и запускают руками). O5-фазы в skip НЕ входят — иначе catchup = только
+	// C-блок и «catchup» молча не догонял бы семантику поиска.
+	"catchup": {PhaseNichesByDate, PhaseNicheItems, PhaseNicheSellers, PhaseNicheKeywords},
+	// positions после O5 эквивалентен catchup (C-блок + D-блок): осознанная
+	// эквивалентность, менять оба набора вместе (README, аудит W1).
 	"positions": {PhaseNichesByDate, PhaseNicheItems, PhaseNicheSellers, PhaseNicheKeywords},
 	"nofocus": {PhaseNicheCategories, PhaseCategoryDaily, PhaseCategorySellers,
 		PhaseKeywordFrequency, PhaseItemKeywords},
@@ -56,6 +60,24 @@ var allPhases = []Phase{
 	PhaseCategorySellers,
 	PhaseKeywordFrequency,
 	PhaseItemKeywords,
+}
+
+// implementedPhases — фазы реестра, реально исполняемые Downloader.Run.
+// Класс «тихая дыра» (full молча отработал 8 из 10) закрыт fail-fast в
+// ResolvePhases: нескипнутая фаза набора, которой нет здесь, — ошибка до
+// любых HTTP-запросов. pop() при добавлении фазы: новый элемент реестра без
+// исполнения ломает прогон, а не проходит молча.
+var implementedPhases = map[Phase]bool{
+	PhaseNichesByDate:     true,
+	PhaseNicheItems:       true,
+	PhaseNicheSellers:     true,
+	PhaseNicheKeywords:    true,
+	PhaseCategoriesList:   true,
+	PhaseNicheCategories:  true,
+	PhaseCategoryDaily:    true,
+	PhaseCategorySellers:  true,
+	PhaseKeywordFrequency: true,
+	PhaseItemKeywords:     true,
 }
 
 // AllPhases возвращает реестр фаз в каноническом порядке (копия).
@@ -105,6 +127,14 @@ func ResolvePhases(cliName, yamlDefault string, sets map[string][]string) (Phase
 		name = yamlDefault
 	}
 	if name == "" || name == PhaseSetFull {
+		// Полный набор тоже обязан проходить fail-fast «не реализована»:
+		// иначе новая фаза реестра молча пропускалась бы именно в full.
+		for _, p := range allPhases {
+			if !implementedPhases[p] {
+				return PhaseSet{}, fmt.Errorf(
+					"фаза %s набора %q ещё не реализована — тихий пропуск запрещён", p, PhaseSetFull)
+			}
+		}
 		return PhaseSet{Name: PhaseSetFull}, nil
 	}
 
@@ -143,6 +173,14 @@ func ResolvePhases(cliName, yamlDefault string, sets map[string][]string) (Phase
 	if disabled[PhaseCategoryDaily] != disabled[PhaseCategorySellers] {
 		return PhaseSet{}, fmt.Errorf(
 			"набор %q разлучает пару окна доли: category_daily и category_sellers скипайте обе или ни одну", name)
+	}
+	// Fail-fast «фаза набора не реализована»: нескипнутая фаза без исполнения
+	// — не тихий пропуск, а ошибка конфигурации до любых HTTP-запросов.
+	for _, p := range allPhases {
+		if !disabled[p] && !implementedPhases[p] {
+			return PhaseSet{}, fmt.Errorf(
+				"фаза %s набора %q ещё не реализована — тихий пропуск запрещён", p, name)
+		}
 	}
 	return PhaseSet{Name: name, disabled: disabled}, nil
 }

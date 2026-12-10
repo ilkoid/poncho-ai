@@ -430,6 +430,166 @@ func (n nullableNum) Ptr() *float64 {
 // NullableNumOf конструирует заданное значение (для моков/тестов).
 func NullableNumOf(f float64) nullableNum { return nullableNum{v: num(f), ok: true} }
 
+// Int64Ptr возвращает nil при отсутствии значения — аргумент pgx для
+// BIGINT-колонки, различающей NULL и 0 (frequency в keyword_frequency).
+func (n nullableNum) Int64Ptr() *int64 {
+	if !n.ok {
+		return nil
+	}
+	v := n.v.Int64()
+	return &v
+}
+
+// ============================================================================
+// O5 (семантика поиска Ozon): ряд частотности слова и слова/позиции SKU.
+// ============================================================================
+
+// KeywordFrequencyRow — точка ряда частотности слова (GET /keywords/frequency,
+// этап O5/D1). Зерно: (keyword, date). Frequency — nullableNum: null ≠ 0
+// (провайдер может не дать значение на дату; схлопывание в 0 соврало бы).
+type KeywordFrequencyRow struct {
+	Keyword   string          // нормализованное слово (lower+trim), заполняет Source
+	Date      string          `json:"date"`      // YYYY-MM-DD (понедельник, недельный шаг)
+	Frequency nullableNum     `json:"frequency"` // частотность на дату; null = нет данных
+	Raw       json.RawMessage `json:"-"`         // исходный элемент {date, frequency}
+}
+
+// UnmarshalJSON декодирует точку ряда и сохраняет исходный JSON в Raw
+// (в таблице raw JSONB NOT NULL: nil → SQL NULL → INSERT упадёт).
+func (r *KeywordFrequencyRow) UnmarshalJSON(b []byte) error {
+	type alias KeywordFrequencyRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = KeywordFrequencyRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// ItemKeywordRow — слово SKU с позициями по дням окна (GET /items/{id}/keywords,
+// этап O5/D2). Зерно: (nm_id, snapshot_date, query). Positions — массив по
+// дням окна [d1,d2]: число или null; null = слова НЕ БЫЛО в выдаче в этот
+// день (sparse, null ≠ 0). Длина массива = d2−d1+1 (окно в строке, потому что
+// дат в ответе нет). Rank/WordsTotal — наша сортировка и скоуп ответа SKU.
+type ItemKeywordRow struct {
+	NMID         int64  // path-параметр id, заполняет Source
+	SnapshotDate string // = d2, заполняет Source
+	WindowD1     string // = d1; единственное место — Source/Downloader вызова
+	WindowD2     string
+
+	Query       string          `json:"query"`
+	Count       num             `json:"count"`        // внутренний индекс MPStats, НЕ показы
+	Total       num             `json:"total"`        // в пробах всегда 0; семантика не описана
+	AvgPosition num             `json:"avg_position"` // каноническое значение ответа, не пересчитывать
+	Positions   posList         `json:"positions"`    // null-элементы сохраняются
+	Raw         json.RawMessage `json:"-"`
+
+	// Rank — наша сортировка count desc (tie query), 1 = лидер; заполняет
+	// Downloader (rankItemKeywordRows), репозиторий требует Rank > 0.
+	Rank int `json:"-"`
+	// WordsTotal — число строк ЗАПИСАННОГО среза SKU (ответ после отбора
+	// пустых/дублей; ручка без total/пагинации — полноту проверить нельзя);
+	// заполняет Downloader одинаковым значением во все строки среза.
+	WordsTotal int `json:"-"`
+}
+
+// UnmarshalJSON декодирует слово SKU и сохраняет исходный JSON в Raw.
+func (r *ItemKeywordRow) UnmarshalJSON(b []byte) error {
+	type alias ItemKeywordRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = ItemKeywordRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// posList — массив позиций слова по дням окна: число (числом или строкой,
+// как num) или null. null = слова не было в выдаче в этот день (sparse,
+// null ≠ 0) — поэтому элемент — указатель, а не int32 со значением 0.
+type posList []*int32
+
+// UnmarshalJSON принимает null/"" (→ nil-массив) и массив элементов
+// «число | строка с числом | null». Ошибка парсинга элемента — ошибка строки
+// (не молчаливый 0).
+func (p *posList) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "null" || s == `""` {
+		*p = nil
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(b, &items); err != nil {
+		return err
+	}
+	out := make(posList, len(items))
+	for i, raw := range items {
+		rs := strings.TrimSpace(string(raw))
+		if rs == "" || rs == "null" || rs == `""` || rs == `"null"` {
+			out[i] = nil
+			continue
+		}
+		var n num
+		if err := n.UnmarshalJSON(raw); err != nil {
+			return err
+		}
+		v := int32(n.Int64())
+		out[i] = &v
+	}
+	*p = out
+	return nil
+}
+
+// Len возвращает длину массива (число дней окна).
+func (p posList) Len() int { return len(p) }
+
+// JSONArg сериализует массив для JSONB: null-элементы сохраняются, nil-массив
+// становится [] (колонка NOT NULL и не должна получать SQL NULL).
+func (p posList) JSONArg() []byte {
+	if p == nil {
+		return []byte("[]")
+	}
+	b, err := json.Marshal([]*int32(p))
+	if err != nil {
+		return []byte("[]")
+	}
+	return b
+}
+
+// NonNil считает ненулевые позиции (счётчик журнала: покрытие среза).
+func (p posList) NonNil() int {
+	n := 0
+	for _, v := range p {
+		if v != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// NicheWordSeed — seed D1 из /niche/keywords. Count — шкала провайдера;
+// НЕ строго «в нише»: у части слов совпадает между нишами (глобальная шкала:
+// «куртка» 108659/108659), у части различается («куртка зимняя женская»
+// 256059/315674 — живой срез 2026-12-08). Сравнивать count между нишами
+// нельзя; внутри ниши — рабочий ранг.
+type NicheWordSeed struct {
+	NicheID int64
+	Word    string
+	Count   float64
+}
+
+// SkuFocus — фокус D2: nm_id + вес (revenue последнего снапшота niche_items).
+// Weight — эвристика выбора набора, не хранимая метрика; revenue относится к
+// окну вызова [d1,d2] (в niche_items окно не хранится) — при смене window_days
+// веса разных срезов несопоставимы.
+type SkuFocus struct {
+	NmID          int64
+	Weight        float64
+	FromAllowlist bool
+}
+
 // CategoryRow — строка справочника категорий Ozon (POST /category/list).
 // Зерно: raw.ozon_mpstats_categories (PK category_path).
 //
@@ -789,6 +949,20 @@ type Source interface {
 	// (POST /category/sellers). data == nil или > CategorySellersCap строк —
 	// ошибка (дрейф капа), строка без id — ошибка.
 	CategorySellers(ctx context.Context, path, d1, d2 string) ([]CategorySellerRow, error)
+
+	// KeywordFrequency — вся история слова плоским массивом
+	// (GET /keywords/frequency, O5/D1). Пустое слово — ошибка до HTTP.
+	// Ответ не массив (null) — контрактный дрейф; пустой массив — валидное
+	// «нет данных» (nil, без ошибки).
+	KeywordFrequency(ctx context.Context, keyword string) ([]KeywordFrequencyRow, error)
+
+	// ItemKeywords — ВСЕ слова SKU за [d1,d2] одним вызовом
+	// (GET /items/{id}/keywords, O5/D2). Пагинации у ручки нет (проба: 330
+	// строк одним ответом). d1/d2 обязательны (дефолтное окно ручки — 30/31
+	// день): пустые — ошибка до HTTP. nmID <= 0 — ошибка. Ответ не массив
+	// (null) — контрактный дрейф. Source НЕ фильтрует строки: пустые query и
+	// дубли считает Downloader, репозиторий — второй рубеж.
+	ItemKeywords(ctx context.Context, nmID int64, d1, d2 string) ([]ItemKeywordRow, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -861,6 +1035,37 @@ type Writer interface {
 	// Все строки вызова — одна область; дубликат seller_id — ошибка.
 	SaveCategorySellers(ctx context.Context, rows []CategorySellerRow) (int, error)
 
+	// SaveKeywordFrequency upsert-ит точки ряда слова ОДНОЙ транзакцией на все
+	// чанки: частичная запись обновила бы MAX(fetched_at) при усечённом ряде →
+	// слово считалось бы свежим с дырой. Пустой набор → 0, nil (fetched_at НЕ
+	// двигается — пустой ответ оставляет слово протухшим).
+	SaveKeywordFrequency(ctx context.Context, keyword string, rows []KeywordFrequencyRow) (int, error)
+
+	// KeywordFrequencyStaleSince — слова без строк или с MAX(fetched_at) < cutoff.
+	KeywordFrequencyStaleSince(ctx context.Context, words []string, cutoff time.Time) ([]string, error)
+
+	// LoadFrequencySeed — топ-K слов (count desc) ПОСЛЕДНЕГО среза
+	// /niche/keywords каждой ниши из nicheIDs (per-niche MAX(snapshot_date));
+	// пустой nicheIDs → nil. Ранг по count — В ПРЕДЕЛАХ ниши (count между
+	// нишами несопоставим).
+	LoadFrequencySeed(ctx context.Context, nicheIDs []int64, topPerNiche int) ([]NicheWordSeed, error)
+
+	// SaveItemKeywords заменяет срез области (nmID, snapshotDate): DELETE+INSERT
+	// в одной транзакции. Строки обязаны соответствовать области; дубликат
+	// query — ошибка; пустой набор DELETE не делает.
+	SaveItemKeywords(ctx context.Context, nmID int64, snapshotDate string, rows []ItemKeywordRow) (int, error)
+
+	// ItemKeywordsStaleSince — SKU без снапшота или с MAX(updated_at) < cutoff
+	// (TTL по МАРКЕРУ СЪЁМКИ, не по snapshot_date — бэкфилл не должен давать
+	// вечную протухлость).
+	ItemKeywordsStaleSince(ctx context.Context, nmIDs []int64, cutoff time.Time) ([]int64, error)
+
+	// LoadFocusSKUs — фокус D2: топ limit по MAX(revenue) последнего снапшота
+	// /niche/items КАЖДОЙ ниши из nicheIDs (НЕ SUM по нишам — двойной счёт).
+	// Вес = revenue окна вызова [d1,d2]: в самой таблице окно не хранится —
+	// при смене window_days веса разных срезов несопоставимы.
+	LoadFocusSKUs(ctx context.Context, nicheIDs []int64, limit int) ([]SkuFocus, error)
+
 	// SaveRun пишет журнал прогона (mpstats_ozon_runs).
 	SaveRun(ctx context.Context, log RunLog) error
 }
@@ -918,6 +1123,41 @@ type DownloadOptions struct {
 	// 0 = без капа (обычный прогон); max_categories при этом не меняется.
 	LimitCategories int
 
+	// --- Блок D (O5): семантика поиска ---
+
+	// KeywordsMaxWords — глобальный кап слов D1 (default 200; WB 600).
+	// Watchlist первым, автотопы — round-robin по нишам.
+	KeywordsMaxWords int
+
+	// KeywordSeedTopPerNiche — топ-K слов ниши из свежайшего снапшота
+	// /niche/keywords в seed D1 (default 25; WB 3). Отсечка применяется в
+	// ОБОИХ seed-путях (память прогона и SQL), иначе объём D1 плавал бы.
+	KeywordSeedTopPerNiche int
+
+	// KeywordsWatchlist — целевые слова D1 поверх автотопов (yaml ∪ CLI).
+	// Дефолта нет: пусто = только автотопы.
+	KeywordsWatchlist []string
+
+	// KeywordFrequencyTTLDays — перекачка слова, если ряд старше (default 7 —
+	// родной недельный шаг метрики; TTL по MAX(fetched_at), не по MAX(date)).
+	KeywordFrequencyTTLDays int
+
+	// ItemKeywordsTopSKUs — кап фокус-набора D2 по MAX(revenue) последнего
+	// снапшота niche_items (default 100; WB 200; эвристика, не метрика).
+	ItemKeywordsTopSKUs int
+
+	// ItemKeywordsTTLDays — перекачка SKU, если снапшот старше (default 7;
+	// TTL по MAX(updated_at) — маркеру съёмки, не по snapshot_date).
+	ItemKeywordsTTLDays int
+
+	// ItemKeywordsSKUAllowlist — доп. SKU поверх топа (в конец, Weight=0).
+	// Дефолта нет; CLI --allow-sku ДОБАВЛЯЕТ к списку.
+	ItemKeywordsSKUAllowlist []int64
+
+	// RefreshKeywords — принудительная перекачка обеих фаз D мимо TTL
+	// (CLI --refresh-keywords; нужен для проверки идемпотентности).
+	RefreshKeywords bool
+
 	// Phases — набор фаз прогона (как у WB). Нулевое значение = полный набор.
 	Phases PhaseSet
 
@@ -943,6 +1183,14 @@ type DownloadResult struct {
 	CategoryNicheRows  int  // строк моста категория→ниши (записанных)
 	CategoryDailyRows  int  // строк недельных бакетов (RowsAffected в БД)
 	CategorySellerRows int  // строк продавцов категорий (RowsAffected в БД)
+
+	// Блок D O5 (порядок = порядок колонок журнала: между
+	// category_seller_rows и errors).
+	KeywordWords            int // слов D1 реально перекачано (TTL-скипы не считаются)
+	KeywordFreqRows         int // точек ряда записано
+	ItemKeywordSkus         int // SKU D2 перекачано
+	ItemKeywordRows         int // слов D2 записано
+	ItemKeywordPositionRows int // ненулевых позиций в записанных массивах
 
 	// PhasesDisabled — отключённые набором фазы (--phases / mpstats.phases).
 	PhasesDisabled []string
@@ -983,7 +1231,13 @@ type RunLog struct {
 	CategoryNicheRows  int
 	CategoryDailyRows  int
 	CategorySellerRows int
-	Errors             int
-	Status             string // ok | errors | failed (errors = прогон дошёл, но были ошибки ниш)
-	Error              string
+	// Блок D O5 — между category_seller_rows и errors (порядок колонок §3.3).
+	KeywordWords            int
+	KeywordFreqRows         int
+	ItemKeywordSkus         int
+	ItemKeywordRows         int
+	ItemKeywordPositionRows int
+	Errors                  int
+	Status                  string // ok | errors | failed (errors = прогон дошёл, но были ошибки ниш)
+	Error                   string
 }

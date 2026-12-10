@@ -1,13 +1,15 @@
 // download-mpstats-ozon-niche-v2 — рыночный бенчмарк ниши Ozon из внешней
-// аналитики MPStats.io (REST analytics/v1/oz), этапы O1–O4 (09–10.12, зеркало
+// аналитики MPStats.io (REST analytics/v1/oz), этапы O1–O5 (09–10.12, зеркало
 // download-mpstats-wb-subject-v2): справочник ниш (/niche/list), карточка
 // ниши с мостом к нашим WB-предметам (/niche/{id} → wb_subjects), агрегаты
 // ниши (/niche/by_date), топ-товаров (/niche/items), продавцов (/niche/sellers),
 // поисковые запросы (/niche/keywords) за окно 28д по фокус-набору ниш
-// (mpstats.niche_allowlist), а также категорийный контур O4: справочник
+// (mpstats.niche_allowlist), категорийный контур O4: справочник
 // категорий (/category/list), мост категория→ниши (/category/niches),
 // недельные бакеты (/category/by_date) и топ-200 продавцов (/category/sellers)
-// по области «предки фокуса ниш ∪ category_allowlist»
+// по области «предки фокуса ниш ∪ category_allowlist», а также семантика
+// поиска O5: ряд частотности слов (/keywords/frequency) и слова/позиции
+// фокус-SKU (/items/{id}/keywords)
 // → RAW-таблицы raw.ozon_mpstats_* в ОТДЕЛЬНОЙ Ozon-БД (ozon_data_prod/test).
 //
 // V2-архитектура: логика в pkg/mpstatsozon/, это тонкий CLI-драйвер.
@@ -33,6 +35,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -67,6 +70,12 @@ func main() {
 	refreshCategories := flag.Bool("refresh-categories", false, "Перекачать справочник категорий даже при свежем по TTL (categories_ttl_days)")
 	var allowCategories repeatableFlag
 	flag.Var(&allowCategories, "allow-category", "Extra category path for the O4 bridge/focus, repeatable (appends to mpstats.category_allowlist)")
+	// Блок D O5 (семантика поиска).
+	refreshKeywords := flag.Bool("refresh-keywords", false, "Перекачать ряд частотности и слова SKU мимо TTL (keyword_frequency_ttl_days/item_keywords_ttl_days)")
+	var allowWords repeatableFlag
+	flag.Var(&allowWords, "allow-word", "Extra D1 keyword, repeatable (appends to mpstats.keywords_watchlist)")
+	var allowSKUs int64ListFlag
+	flag.Var(&allowSKUs, "allow-sku", "Extra D2 SKU nm_id (int64), repeatable (appends to mpstats.item_keywords_sku_allowlist)")
 	flag.Parse()
 
 	cfg, err := loadConfig(*configPath)
@@ -102,6 +111,9 @@ func main() {
 	}
 	// CLI --allow-category ДОБАВЛЯЕТ пути к yaml category_allowlist (не заменяет).
 	cfg.MpStats.CategoryAllowlist = append(cfg.MpStats.CategoryAllowlist, allowCategories...)
+	// O5: --allow-word/--allow-sku ДОБАВЛЯЮТ к yaml-спискам (не заменяют).
+	cfg.MpStats.KeywordsWatchlist = append(cfg.MpStats.KeywordsWatchlist, allowWords...)
+	cfg.MpStats.ItemKeywordsSKUAllowlist = append(cfg.MpStats.ItemKeywordsSKUAllowlist, allowSKUs...)
 
 	// Резолв набора фаз: CLI > mpstats.phases.default > full.
 	phases, err := mpstatsozon.ResolvePhases(*phasesName, phasesDefault(cfg), cfg.MpStats.PhaseSets())
@@ -129,7 +141,18 @@ func main() {
 		RefreshCategories: *refreshCategories,
 		CategoryAllowlist: cfg.MpStats.CategoryAllowlist,
 		LimitCategories:   *limitCategories,
-		Phases:            phases,
+
+		// Блок D O5.
+		KeywordsMaxWords:         cfg.MpStats.KeywordsMaxWords,
+		KeywordSeedTopPerNiche:   cfg.MpStats.KeywordSeedTopPerNiche,
+		KeywordsWatchlist:        cfg.MpStats.KeywordsWatchlist,
+		KeywordFrequencyTTLDays:  cfg.MpStats.KeywordFrequencyTTLDays,
+		ItemKeywordsTopSKUs:      cfg.MpStats.ItemKeywordsTopSKUs,
+		ItemKeywordsTTLDays:      cfg.MpStats.ItemKeywordsTTLDays,
+		ItemKeywordsSKUAllowlist: cfg.MpStats.ItemKeywordsSKUAllowlist,
+		RefreshKeywords:          *refreshKeywords,
+
+		Phases: phases,
 		OnProgress: func(format string, args ...any) {
 			dllog.Progress(0, 0, "ozon", fmt.Sprintf(format, args...), time.Now())
 		},
@@ -203,11 +226,12 @@ func main() {
 	res, err := dl.Run(ctx)
 
 	if res != nil {
-		dllog.Done(time.Since(started), "ниш справочник=%d (total=%d) фокус=%d мост=%d by_date=%d товаров=%d продавцов=%d фраз=%d категорий=%d связей=%d cat_daily=%d cat_продавцов=%d ошибок=%d набор=%s",
+		dllog.Done(time.Since(started), "ниш справочник=%d (total=%d) фокус=%d мост=%d by_date=%d товаров=%d продавцов=%d фраз=%d категорий=%d связей=%d cat_daily=%d cat_продавцов=%d слов D1=%d точек=%d SKU D2=%d слов D2=%d позиций=%d ошибок=%d набор=%s",
 			res.NichesLoaded, res.NichesTotal, res.FocusedNiches, res.BridgeRows,
 			res.DailyRows, res.ItemRows, res.SellerRows, res.KeywordRows,
 			res.CategoryRows, res.CategoryNicheRows, res.CategoryDailyRows, res.CategorySellerRows,
-			res.Errors, phases.Label())
+			res.KeywordWords, res.KeywordFreqRows, res.ItemKeywordSkus, res.ItemKeywordRows,
+			res.ItemKeywordPositionRows, res.Errors, phases.Label())
 		for _, m := range res.ErrMessages {
 			log.Printf("  err: %s", m)
 		}
@@ -250,5 +274,26 @@ func (f *repeatableFlag) String() string { return strings.Join(*f, ", ") }
 
 func (f *repeatableFlag) Set(v string) error {
 	*f = append(*f, v)
+	return nil
+}
+
+// int64ListFlag — повторяемый int64-флаг (--allow-sku): каждое вхождение
+// парсится в int64 и добавляется в список.
+type int64ListFlag []int64
+
+func (f *int64ListFlag) String() string {
+	parts := make([]string, len(*f))
+	for i, v := range *f {
+		parts[i] = strconv.FormatInt(v, 10)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (f *int64ListFlag) Set(v string) error {
+	id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return fmt.Errorf("--allow-sku %q: %w", v, err)
+	}
+	*f = append(*f, id)
 	return nil
 }

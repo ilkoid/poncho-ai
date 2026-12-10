@@ -113,17 +113,18 @@ func TestBuiltinPhaseSets_KeywordGate(t *testing.T) {
 }
 
 // TestResolvePhases_ProdCatchup — прод-наборы (download-mpstats-ozon-niche-v2-PG.yaml):
-// catchup = ровно C-блок O4 (4 категорийные фазы включены, нишевые скипнуты),
-// niches_only = 4 категорийные фазы скипнуты. Наборы дублируются здесь
-// литералами осознанно: тест фиксирует контракт yaml до его правки.
+// catchup = C-блок O4 + D-блок O5 (нишевые фазы скипнуты, категорийные и
+// O5-фазы исполняются), niches_only = категорийные и O5-фазы скипнуты,
+// нишевые исполняются. Наборы дублируются здесь литералами осознанно: тест
+// фиксирует контракт yaml до его правки.
 func TestResolvePhases_ProdCatchup(t *testing.T) {
 	prodSets := map[string][]string{
-		"catchup": {"niches_by_date", "niche_items", "niche_sellers", "niche_keywords",
-			"keyword_frequency", "item_keywords"},
+		"catchup": {"niches_by_date", "niche_items", "niche_sellers", "niche_keywords"},
 		"niches_only": {"categories_list", "niche_categories", "category_daily",
 			"category_sellers", "keyword_frequency", "item_keywords"},
 	}
 	cBlock := []Phase{PhaseCategoriesList, PhaseNicheCategories, PhaseCategoryDaily, PhaseCategorySellers}
+	dBlock := []Phase{PhaseKeywordFrequency, PhaseItemKeywords}
 	nichePhases := []Phase{PhaseNichesByDate, PhaseNicheItems, PhaseNicheSellers, PhaseNicheKeywords}
 
 	ps, err := ResolvePhases("", "catchup", prodSets)
@@ -133,9 +134,9 @@ func TestResolvePhases_ProdCatchup(t *testing.T) {
 	if ps.Label() != "catchup" {
 		t.Errorf("label = %q, want catchup", ps.Label())
 	}
-	for _, p := range cBlock {
+	for _, p := range append(append([]Phase{}, cBlock...), dBlock...) {
 		if ps.Skip(p) {
-			t.Errorf("catchup: C-фаза %s скипнута, want исполняется", p)
+			t.Errorf("catchup: фаза %s скипнута, want исполняется", p)
 		}
 	}
 	for _, p := range nichePhases {
@@ -148,9 +149,9 @@ func TestResolvePhases_ProdCatchup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("niches_only: %v", err)
 	}
-	for _, p := range cBlock {
+	for _, p := range append(append([]Phase{}, cBlock...), dBlock...) {
 		if !ps.Skip(p) {
-			t.Errorf("niches_only: C-фаза %s не скипнута (категорийный запрос в прод-дефолте)", p)
+			t.Errorf("niches_only: фаза %s не скипнута (лишний запрос в прод-дефолте)", p)
 		}
 	}
 	for _, p := range nichePhases {
@@ -159,7 +160,7 @@ func TestResolvePhases_ProdCatchup(t *testing.T) {
 		}
 	}
 
-	// Зашитые наборы обязаны совпадать с прод-литералами (catchup — C-блок).
+	// Зашитые наборы обязаны совпадать с прод-литералами (catchup = C+D).
 	for name, wantSkip := range map[string][]Phase{
 		"catchup": nichePhases,
 	} {
@@ -172,10 +173,55 @@ func TestResolvePhases_ProdCatchup(t *testing.T) {
 				t.Errorf("builtin %s: фаза %s не скипнута", name, p)
 			}
 		}
-		for _, p := range cBlock {
+		for _, p := range append(append([]Phase{}, cBlock...), dBlock...) {
 			if builtin.Skip(p) {
-				t.Errorf("builtin %s: C-фаза %s скипнута", name, p)
+				t.Errorf("builtin %s: фаза %s скипнута", name, p)
 			}
+		}
+	}
+}
+
+// TestImplementedPhases_All — каждая фаза реестра обязана быть реализованной:
+// fail-fast ResolvePhases иначе молча пропускал бы нескипнутые фазы (класс
+// «full отработал 8 из 10»). Карта implementedPhases и allPhases должны
+// совпадать по составу.
+func TestImplementedPhases_All(t *testing.T) {
+	if len(implementedPhases) != len(allPhases) {
+		t.Fatalf("implementedPhases=%d, allPhases=%d — реестр и исполнение разошлись",
+			len(implementedPhases), len(allPhases))
+	}
+	for _, p := range allPhases {
+		if !implementedPhases[p] {
+			t.Errorf("фаза %s в реестре, но не в implementedPhases — full молча её пропустит", p)
+		}
+	}
+	// Полный набор нескипнутых фаз резолвится без ошибки (все реализованы).
+	if _, err := ResolvePhases("", "", nil); err != nil {
+		t.Errorf("full: %v", err)
+	}
+}
+
+// TestBuiltinPhaseSets_PositionsEqualsCatchup — после O5 наборы positions и
+// catchup скипают один и тот же список (четыре нишевые фазы) и оба исполняют
+// C-блок + D-блок. Эквивалентность осознанная (аудит W1): правка одного
+// набора без второго ломает тест.
+func TestBuiltinPhaseSets_PositionsEqualsCatchup(t *testing.T) {
+	catchup, err := ResolvePhases("catchup", "", nil)
+	if err != nil {
+		t.Fatalf("catchup: %v", err)
+	}
+	positions, err := ResolvePhases("positions", "", nil)
+	if err != nil {
+		t.Fatalf("positions: %v", err)
+	}
+	got := strings.Join(positions.Disabled(), ",")
+	want := strings.Join(catchup.Disabled(), ",")
+	if got != want {
+		t.Errorf("positions.disabled = [%s], catchup.disabled = [%s] — после O5 наборы обязаны совпадать", got, want)
+	}
+	for _, p := range []Phase{PhaseKeywordFrequency, PhaseItemKeywords} {
+		if positions.Skip(p) || catchup.Skip(p) {
+			t.Errorf("O5-фаза %s скипнута в positions/catchup — D1/D2 должны исполняться", p)
 		}
 	}
 }

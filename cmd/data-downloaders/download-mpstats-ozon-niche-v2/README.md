@@ -1,4 +1,4 @@
-# MPStats Ozon Niche Benchmark v2 — этапы O1–O4
+# MPStats Ozon Niche Benchmark v2 — этапы O1–O5
 
 Рыночный бенчмарк **ниш Ozon** из внешней аналитики MPStats.io
 (REST `analytics/v1/oz`). Зеркало WB-контура `download-mpstats-wb-subject-v2`,
@@ -22,6 +22,9 @@
 | `raw.ozon_mpstats_niche_categories` | `POST /category/niches` | мост категория→ниши: все ниши с долями вклада, история по `snapshot_date` |
 | `raw.ozon_mpstats_category_daily` | `POST /category/by_date` | недельные бакеты категории (`coverage_days` + `window_*`, upsert не уменьшает покрытие) |
 | `raw.ozon_mpstats_category_sellers` | `POST /category/sellers` | топ-200 продавцов категории на `snapshot_date` (replace области) |
+| `raw.ozon_mpstats_keyword_frequency` | `GET /keywords/frequency` | ряд частотности слова: `(keyword, date)`, недельный шаг |
+| `raw.ozon_mpstats_item_keywords` | `GET /items/{id}/keywords` | слова SKU на `snapshot_date` + `positions JSONB` по окну (replace области) |
+| `analytics.ozon_item_keyword_position_daily` | view над `item_keywords` | позиция слова на дату: `(nm_id, snapshot_date, query, date, position)`, только ненулевые |
 | `raw.ozon_mpstats_runs` | журнал прогона | полнота среза, машинно проверяемая |
 
 ## Семантика ниш
@@ -141,6 +144,112 @@
 (гипотеза по контракту/WB-прецеденту, одной пробой не доказан): до
 подтверждения «долю в категории» как проверенный факт не публиковать.
 
+## Семантика поиска O5 (фазы `keyword_frequency` и `item_keywords`)
+
+Две фазы поверх готового нишевого контура; обе — GET-ручки без AG-Grid.
+Прод-дефолт `niches_only` их **скипает** (ежедневный крон не дорожает);
+`catchup` = C-блок O4 + D-блок O5; `full`/`full_winter` — все 10 фаз;
+`keywords_only` (dev) — дешёвый смоук одних D-фаз. `--refresh-keywords`
+обходит обе TTL (нужен для повторного прогона проверки).
+
+### D1 `keyword_frequency`
+
+- `GET /keywords/frequency?keyword=…` — **вся глубина ряда слова одним
+  массивом** `{date, frequency}`; окна `d1/d2` у ручки нет. Ряд **недельный**
+  (точки по понедельникам; проба 10.12: 148 точек, 2024-02-12…2026-12-07 —
+  кап глубины провайдера, «вся история слова» не утверждается).
+- **Seed** = `keywords_watchlist` (yaml ∪ `--allow-word`) первыми, затем
+  автотопы: топ-`keyword_seed_top_per_niche` (25) слов **каждой** ниши фокуса.
+  Отсечка `top_per_niche` применяется в ОБОИХ seed-путях: если
+  `niche_keywords` качалась в этом прогоне — из памяти (до 1000 слов/нишу,
+  функция сама ранжирует и режет), иначе — SQL `rn <= $1` по последнему
+  срезу. Обход ниш — round-robin по рангам (ранг 1 всех ниш, потом ранг 2…),
+  чтобы кап не выкинул нишу целиком. Слова нормализуются `lower+trim`.
+- **Привязка «слово→ниша» не сохраняется**: после round-robin/дедупа это
+  общий список слов, а ручка глобальна по слову (живой срез 2026-12-08:
+  2000 строк 2 ниш = 1511 уникальных слов, 489 из них пересекают ниши).
+  `count` из `niche_keywords` — шкала провайдера (у части слов глобальная, у
+  части разная между нишами) — сравнивать между нишами нельзя, только
+  ранжировать внутри ниши.
+- **TTL** — по `MAX(fetched_at)`, **не** по `MAX(date)`: свежая точка может
+  отставать на несколько дней (недельный шаг) — это норма. Пустой ответ не
+  двигает `fetched_at` (строк нет) → слово остаётся протухшим.
+- `frequency` nullable: `null ≠ 0`. Точки перезаписываются upsert-ом, выпавшие
+  из ответа **не удаляются** (накопленная серия может быть длиннее ответа).
+- Дрейф шага/дня недели — лог-warning (данные валидны; повод пересмотреть TTL).
+
+### D2 `item_keywords`
+
+- `GET /items/{id}/keywords?d1&d2` — **голый массив**
+  `{query, count, total, avg_position, positions}`, без конверта и
+  **без пагинации** (проба: 330 строк одним ответом). `d1/d2` передаются
+  **всегда явно**: дефолтное окно ручки — 30/31 день и не совпадает с окном
+  конвейера (28); пустые даты — ошибка до HTTP.
+- **Фокус-SKU** = топ-`item_keywords_top_skus` (100) по `MAX(revenue)`
+  последнего снапшота `niche_items` **каждой** ниши фокуса (`MAX`, не `SUM`:
+  один товар в нескольких нишах) + `item_keywords_sku_allowlist`/`--allow-sku`
+  в конец с `Weight=0`. Если `niche_items` качалась в этом прогоне — фокус из
+  памяти, иначе из БД (пути эквивалентны). Вес — эвристика выбора, не
+  хранится; revenue относится к окну вызова `[d1,d2]` (в `niche_items` окно не
+  хранится) — при смене `window_days` веса срезов несопоставимы.
+- **TTL** — по `MAX(updated_at)` (маркер съёмки), **не** по `snapshot_date`:
+  при `--date`-бэкфилле дата снапшота уходит в прошлое и TTL по ней давал бы
+  вечную протухлость.
+- `positions` — массив по дням окна: число или `null`; **`null` = слова не
+  было в выдаче в этот день** (sparse, `null ≠ 0`), длина = `d2−d1+1`.
+  Дат в ответе нет — окно хранится в строке (`window_d1/window_d2`);
+  `index 0 = d1` доказан 10.12 (сдвиг окна на день: `A[1:] == B[:-1]` у
+  326/326 общих query). `positions` — **JSONB**: null-элементы хранятся без
+  искажений, `positions_len` — длина массива.
+- `avg_position` — **каноническое значение ответа** (`floor(mean(ненулевых))`),
+  локально не пересчитывается. `count` — внутренний индекс MPStats, НЕ
+  показы/дни; в ответе **не отсортирован** — `rank` (1 = лидер) наша
+  сортировка `count desc` (tie `query`). `total` в пробах всегда 0 —
+  семантика не описана, не интерпретировать.
+- `words_total` = число строк ответа SKU; пагинации и `total` у ручки нет →
+  **полноту проверить нельзя**; ровно 500/1000/2000 строк — лог-warning
+  «возможно, обрезано». Отсутствие слова в срезе ≠ 0.
+- Срез области `(nm_id, snapshot_date)` заменяется **целиком** (DELETE+INSERT
+  в одной транзакции); пустой ответ срез не затирает; снапшоты других дат
+  append-only. `sum()`/`avg()` по `snapshot_date` запрещены (окна
+  перекрываются).
+- **Дневного потока видимости нет**: Ozon не отдаёт `data.dates`;
+  `/items/{id}/search_stats` — 8 скаляров за период, не ряд (кандидат O6).
+
+### View `analytics.ozon_item_keyword_position_daily`
+
+Схема — **`analytics`**: это существующий аналитический слой Ozon-БД
+(`ensureOzonSchemas` создаёт `raw/analytics/recs/cfg/ops`). Схемы
+`analytical` в Ozon-БД **нет** — view в ней ронял `InitSchema` (блокер аудита
+B1); в WB-базе аналитический слой исторически называется `analytical`
+(ср. `analytical.certificate_validity`), но это другая база.
+
+Разворот `positions` через `jsonb_array_elements ... WITH ORDINALITY`, только
+ненулевые элементы; `date = window_d1 + ord − 1` (index 0 = d1, §6.0).
+Строка — `(nm_id, snapshot_date, query, date, position)`; сверка:
+`count(view) = Σ NonNil(positions)` по тем же снапшотам. Сырьё остаётся JSONB
+(состав элементов не контракт, null сохраняется). Грант SELECT — роли
+`mcp_ro` (env `ANALYTICAL_RO_ROLES`) на `analytics.ozon_item_keyword_position_daily`.
+
+### Отличия от WB-этапа P5
+
+| WB | Ozon O5 |
+|---|---|
+| `/items/{id}/keywords` — AG-Grid, пагинация `item_keywords_max_pages` | **пагинации нет**: 1 запрос на SKU, `max_pages` в конфиге отсутствует |
+| конверт `{data:{dates{}, words[]}}`, дневной поток видимости | голый массив; `data.dates` нет — таблицы `item_visibility_daily` нет |
+| позиции — отдельная таблица `mpstats_item_keyword_positions` | `positions JSONB` в строке слова + view по дням |
+| фокус по Σ`for_pay` из `public.operational_sales` (WB-БД) | своих продаж в Ozon-БД нет: фокус по `MAX(revenue)` `niche_items` (эвристика) |
+| seed: топ-3 на предмет | seed: топ-25 на нишу, кап 200 слов (D1 ≈ 50 при 2 нишах) |
+| TTL D2 по `snapshot_date` | TTL D2 по `updated_at` (бэкфилл не даёт вечной протухлости) |
+
+### Конфиг и CLI O5
+
+`keywords_max_words` (200), `keyword_seed_top_per_niche` (25),
+`keywords_watchlist`, `keyword_frequency_ttl_days` (7),
+`item_keywords_top_skus` (100), `item_keywords_ttl_days` (7),
+`item_keywords_sku_allowlist`. Флаги: `--refresh-keywords`,
+`--allow-word <слово>` (повторяемый), `--allow-sku <nm_id>` (повторяемый).
+
 ## Справочник ниш (TTL)
 
 `mpstats.niches_ttl_days` (default 7): если `raw.ozon_mpstats_niches`
@@ -157,7 +266,11 @@
 текст причины в `error`. Счётчики строк: `bridge_rows`, `daily_rows`,
 `item_rows`, `seller_rows`, `keyword_rows` (записанное топ-N число фраз),
 а также O4: `categories_rows`, `niche_category_rows`, `category_daily_rows`,
-`category_seller_rows`. `category_daily_rows` — **RowsAffected** (строки,
+`category_seller_rows`; O5: `keyword_words` (слов D1 перекачано; TTL-скипы
+не считаются), `keyword_freq_rows` (точек ряда записано),
+`item_keyword_skus`, `item_keyword_rows` (слов D2 записано),
+`item_keyword_position_rows` (ненулевых позиций в записанных массивах; в
+пробе 1743/9240 = 19% — покрытие среза). `category_daily_rows` — **RowsAffected** (строки,
 реально затронутые в БД): на первом прогоне окна совпадает с выкачанным,
 далее ≤ выкачанного (строки с меньшим покрытием отклоняются WHERE-условием).
 `categories_rows = 0` при TTL-скипе справочника — это норма (второй прогон
@@ -178,6 +291,14 @@ WB-ветки `mpstats_runs` в `public`), хотя канон poncho-oz отв�
 (предки ниш 7530/7545) → **22 запроса** (мост по 17–20 с ≈ 2 мин); при
 `max_categories = 200` — 601 запрос (6% суточной квоты, ~3 ч). `catchup`-прогон
 дополнительно тянет справочник ниш (~9 страниц) и 2 `NicheInfo` ≈ 33 запроса.
+
+Блок D O5: **1 GET на слово D1** (≈50 слов при 2 нишах × 25, не зависит от
+seed-пути) + **1 GET на SKU D2** (100 SKU) ≈ **150 запросов** (~5 мин при
+30/мин, 1.5% суточной квоты). `catchup` ≈ 150 (D) + 22 (C) ≈ **172**; полный
+`--phases full` ≈ 185 (+ нишевый блок). При TTL 7д — 150/нед, ~650/мес.
+Прод-включение O5 (недельная cron-строка `--phases full_winter`) — отдельное
+решение владельца: раннер `--phases` не передаёт, берётся yaml default
+(`niches_only`, O5 скипнут).
 
 ## Запуск
 
@@ -226,15 +347,25 @@ go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
 `category_sellers`, `keyword_frequency`, `item_keywords`. В O1–O3 исполняются
 нишевые фазы (`niches_by_date`, `niche_items`, `niche_sellers`,
 `niche_keywords`), в O4 — категорийные (`categories_list`, `niche_categories`,
-`category_daily`, `category_sellers`); `keyword_frequency`/`item_keywords` —
-O5. Зашитые наборы `catchup` и `positions` скипают `niche_keywords`;
-`nofocus`/`nocategories` — исполняют (это их заявленная семантика «всё, кроме
-категорий/фокуса»; зафиксировано тестом).
+`category_daily`, `category_sellers`), в O5 — семантические
+(`keyword_frequency`, `item_keywords`). Зашитые наборы `catchup` и `positions`
+скипают `niche_keywords`; `nofocus`/`nocategories` — исполняют (это их
+заявленная семантика «всё, кроме категорий/фокуса»; зафиксировано тестом).
 
-Набор `catchup` = **ровно C-блок O4** (все 4 категорийные фазы, нишевые
-скипнуты) — после O4 он реально качает категории; прод-дефолт остаётся
-`niches_only` до приёмки и первого ручного прод-прогона (включает владелец,
-крон-скрипт не меняется).
+Набор `catchup` = **C-блок O4 + D-блок O5** (нишевые фазы скипнуты, O5-фазы
+исполняются); прод-дефолт остаётся `niches_only` (O5 скипнут) до приёмки и
+первого ручного прод-прогона (включает владелец, крон-скрипт не меняется).
+Резолвер фаз fail-fast: нескипнутая фаза, которой нет в реестре исполнения,
+— ошибка до HTTP (закрывает класс «full молча отработал 8 из 10»).
+`keywords_only` (dev yaml) — смоук только D-фаз: всё остальное скипнуто.
+
+Набор `positions` после O5 **реально исполняет D1/D2** (паритет с WB) и его
+skip-список совпадает с `catchup` (оба скипают ровно четыре нишевые фазы:
+`niches_by_date`, `niche_items`, `niche_sellers`, `niche_keywords`, — и
+исполняют C+D). Это **осознанная эквивалентность**, а не случайное совпадение:
+правишь один набор — обнови второй и тест. Прод-дефолт `niches_only` не
+затронут (O5 там скипнут), а цену `positions`/`catchup` ограничивает TTL 7д
+(≈150 D-запросов не чаще раза в неделю на слово/SKU).
 
 Квота и срез: `top_keywords` (default 1000) задаётся в `mpstats` обоих yaml
 и флагом `--top-keywords`; топ режется по `count` локально (порядок ручки

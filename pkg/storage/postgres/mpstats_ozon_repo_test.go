@@ -2,10 +2,13 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ilkoid/poncho-ai/pkg/mpstatsozon"
 )
@@ -41,7 +44,9 @@ func TestPgMpStatsOzonInsertColCounts(t *testing.T) {
 		{"ozon_mpstats_niche_categories", insertOzonNicheCategoriesPrefixSQL, 45},
 		{"ozon_mpstats_category_daily", insertOzonCategoryDailyPrefixSQL, 22},
 		{"ozon_mpstats_category_sellers", insertOzonCategorySellersPrefixSQL, 26},
-		{"ozon_mpstats_runs", insertOzonRunsPrefixSQL, 23},
+		{"ozon_mpstats_keyword_frequency", insertOzonKeywordFrequencyPrefixSQL, 4},
+		{"ozon_mpstats_item_keywords", insertOzonItemKeywordsPrefixSQL, 13},
+		{"ozon_mpstats_runs", insertOzonRunsPrefixSQL, 28},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -87,13 +92,21 @@ func TestPgMpStatsOzonColCountLiterals(t *testing.T) {
 	if ozonCategorySellersCols != 26 {
 		t.Errorf("ozonCategorySellersCols = %d, want 26", ozonCategorySellersCols)
 	}
+	// O5: блок D.
+	if ozonKeywordFrequencyCols != 4 {
+		t.Errorf("ozonKeywordFrequencyCols = %d, want 4", ozonKeywordFrequencyCols)
+	}
+	if ozonItemKeywordsCols != 13 {
+		t.Errorf("ozonItemKeywordsCols = %d, want 13", ozonItemKeywordsCols)
+	}
 }
 
 // TestBuildOzonRunArgs_NilDisabled — nil PhasesDisabled (набор без скипов)
 // должен уходить в phases_disabled TEXT[] NOT NULL как пустой массив, не SQL
-// NULL; аргументов ровно 23 (по числу колонок INSERT). O4-счётчики стоят
-// между keyword_rows (args[15]) и errors (args[20]): categories_rows=16,
-// niche_category_rows=17, category_daily_rows=18, category_seller_rows=19.
+// NULL; аргументов ровно 28 (по числу колонок INSERT). O4-счётчики стоят
+// между keyword_rows (args[15]) и errors: categories_rows=16,
+// niche_category_rows=17, category_daily_rows=18, category_seller_rows=19;
+// O5-счётчики args[20..24]; errors=args[25], status=args[26], error=args[27].
 func TestBuildOzonRunArgs_NilDisabled(t *testing.T) {
 	args := buildOzonRunArgs(mpstatsozon.RunLog{
 		StartedAt:    "2026-12-09T11:00:00+03:00",
@@ -104,8 +117,8 @@ func TestBuildOzonRunArgs_NilDisabled(t *testing.T) {
 		PhaseSet:     "full",
 		Status:       "ok",
 	})
-	if len(args) != 23 {
-		t.Fatalf("args = %d, want 23", len(args))
+	if len(args) != 28 {
+		t.Fatalf("args = %d, want 28", len(args))
 	}
 	disabled, ok := args[6].([]string)
 	if !ok {
@@ -131,13 +144,47 @@ func TestBuildOzonRunArgs_NilDisabled(t *testing.T) {
 		t.Errorf("args[14] = %v (%T), want 400 (seller_rows)", args[14], args[14])
 	}
 
-	// keyword_rows — позиция 15, между seller_rows и errors.
+	// keyword_rows — позиция 15, между seller_rows и O4-счётчиками.
 	args = buildOzonRunArgs(mpstatsozon.RunLog{KeywordRows: 2000})
 	if args[15] != 2000 {
 		t.Errorf("args[15] = %v (%T), want 2000 (keyword_rows)", args[15], args[15])
 	}
-	if args[20] != 0 {
-		t.Errorf("args[20] = %v (%T), want 0 (errors после category_seller_rows)", args[20], args[20])
+	if args[25] != 0 {
+		t.Errorf("args[25] = %v (%T), want 0 (errors после O5-счётчиков)", args[25], args[25])
+	}
+}
+
+// TestBuildOzonRunArgs_KeywordPositions — O5-счётчики журнала стоят на
+// позициях 20..24 (между category_seller_rows и errors); перестановка ловится
+// здесь, а не живым INSERT.
+func TestBuildOzonRunArgs_KeywordPositions(t *testing.T) {
+	args := buildOzonRunArgs(mpstatsozon.RunLog{
+		KeywordWords:            50,
+		KeywordFreqRows:         7400,
+		ItemKeywordSkus:         100,
+		ItemKeywordRows:         33000,
+		ItemKeywordPositionRows: 174300,
+		Errors:                  1,
+		Status:                  "errors",
+	})
+	checks := []struct {
+		idx  int
+		want any
+		name string
+	}{
+		{20, 50, "keyword_words"},
+		{21, 7400, "keyword_freq_rows"},
+		{22, 100, "item_keyword_skus"},
+		{23, 33000, "item_keyword_rows"},
+		{24, 174300, "item_keyword_position_rows"},
+		{25, 1, "errors"},
+		{26, "errors", "status"},
+	}
+	for _, c := range checks {
+		if args[c.idx] != c.want {
+			t.Errorf("args[%d] (%s) = %v (%T), want %v (%T)",
+				c.idx, c.name, args[c.idx], args[c.idx], c.want, c.want)
+		}
 	}
 }
 
@@ -162,8 +209,8 @@ func TestBuildOzonRunArgs_CategoryPositions(t *testing.T) {
 		{17, 600, "niche_category_rows"},
 		{18, 28, "category_daily_rows"},
 		{19, 21, "category_seller_rows"},
-		{20, 2, "errors"},
-		{21, "errors", "status"},
+		{25, 2, "errors"},
+		{26, "errors", "status"},
 	}
 	for _, c := range checks {
 		if args[c.idx] != c.want {
@@ -733,5 +780,287 @@ func TestSaveCategoryDaily_Guards(t *testing.T) {
 	}
 	if n, err := repo.SaveCategoryDaily(context.Background(), rows); err != nil || n != 0 {
 		t.Fatalf("битые ключи/покрытие: n=%d err=%v, want 0/nil", n, err)
+	}
+}
+
+// ============================================================================
+// O5: блок D — контракты INSERT, дедуп, области замены, view.
+// ============================================================================
+
+// TestBuildOzonKeywordFrequencyArgs_Order — порядок и типы 4 аргументов
+// точки ряда: (keyword, date, frequency, raw); frequency nullableNum: null
+// уходит *int64(nil) → SQL NULL (null ≠ 0), raw — []byte JSONB.
+func TestBuildOzonKeywordFrequencyArgs_Order(t *testing.T) {
+	raw := []byte(`{"date":"2026-12-07","frequency":259421}`)
+	rows := []mpstatsozon.KeywordFrequencyRow{{
+		Keyword:   "куртка",
+		Date:      "2026-12-07",
+		Frequency: mpstatsozon.NullableNumOf(259421),
+		Raw:       raw,
+	}}
+	n, args := buildOzonKeywordFrequencyArgs(rows)
+	if n != 1 || len(args) != 4 {
+		t.Fatalf("n=%d len(args)=%d, want 1/4", n, len(args))
+	}
+	if args[0] != "куртка" || args[1] != "2026-12-07" {
+		t.Errorf("args[0..1] = %v/%v, want keyword/date", args[0], args[1])
+	}
+	f, ok := args[2].(*int64)
+	if !ok || f == nil || *f != 259421 {
+		t.Errorf("args[2] (frequency) = %v (%T), want *int64(259421)", args[2], args[2])
+	}
+	rawArg, ok := args[3].([]byte)
+	if !ok || string(rawArg) != string(raw) {
+		t.Errorf("args[3] = %v, want raw JSONB []byte", args[3])
+	}
+
+	// null frequency → SQL NULL, не 0.
+	nullRows := []mpstatsozon.KeywordFrequencyRow{{Keyword: "куртка", Date: "2026-12-07", Raw: raw}}
+	_, args = buildOzonKeywordFrequencyArgs(nullRows)
+	p, ok := args[2].(*int64)
+	if !ok || p != nil {
+		t.Errorf("args[2] (null frequency) = %v (%T), want *int64(nil)", args[2], args[2])
+	}
+}
+
+// TestBuildOzonItemKeywordArgs_Order — порядок и типы 13 аргументов строки
+// слова SKU; positions — JSONB с null-элементами, positions_len — длина
+// массива, rank/words_total — назначены Downloader'ом.
+func TestBuildOzonItemKeywordArgs_Order(t *testing.T) {
+	raw := []byte(`{"query":"куртка","count":25,"total":0,"avg_position":2,"positions":[null,2,3]}`)
+	var row mpstatsozon.ItemKeywordRow
+	if err := json.Unmarshal(raw, &row); err != nil {
+		t.Fatalf("unmarshal row: %v", err)
+	}
+	row.NMID = 5421314738
+	row.SnapshotDate = "2026-12-08"
+	row.WindowD1 = "2026-11-11"
+	row.WindowD2 = "2026-12-08"
+	row.Rank = 4
+	row.WordsTotal = 6
+	n, args := buildOzonItemKeywordArgs([]mpstatsozon.ItemKeywordRow{row})
+	if n != 1 || len(args) != 13 {
+		t.Fatalf("n=%d len(args)=%d, want 1/13", n, len(args))
+	}
+	checks := []struct {
+		idx  int
+		want any
+		name string
+	}{
+		{0, int64(5421314738), "nm_id"},
+		{1, "2026-12-08", "snapshot_date"},
+		{2, "куртка", "query"},
+		{3, 4, "rank"},
+		{4, int64(25), "count"},
+		{5, int64(0), "total"},
+		{6, float64(2), "avg_position"},
+		{8, 3, "positions_len"},
+		{9, "2026-11-11", "window_d1"},
+		{10, "2026-12-08", "window_d2"},
+		{11, 6, "words_total"},
+	}
+	for _, c := range checks {
+		if args[c.idx] != c.want {
+			t.Errorf("args[%d] (%s) = %v (%T), want %v (%T)",
+				c.idx, c.name, args[c.idx], args[c.idx], c.want, c.want)
+		}
+	}
+	pos, ok := args[7].([]byte)
+	if !ok || string(pos) != `[null,2,3]` {
+		t.Errorf("args[7] (positions) = %v (%T), want JSONB [null,2,3] — null не должен стать 0",
+			args[7], args[7])
+	}
+	rawArg, ok := args[12].([]byte)
+	if !ok || string(rawArg) != string(raw) {
+		t.Errorf("args[12] = %v, want raw JSONB []byte", args[12])
+	}
+}
+
+// TestSaveKeywordFrequency_GuardsWithoutDB — guard-ветки до транзакции:
+// пустой срез и срез из одних пустых дат → (0, nil) без обращения к pool
+// (fetched_at не двигается — слово остаётся протухшим).
+func TestSaveKeywordFrequency_GuardsWithoutDB(t *testing.T) {
+	repo := NewPgMpStatsOzonRepo(nil)
+	ctx := context.Background()
+	if n, err := repo.SaveKeywordFrequency(ctx, "куртка", nil); err != nil || n != 0 {
+		t.Fatalf("пустой срез: n=%d err=%v, want 0/nil", n, err)
+	}
+	blank := []mpstatsozon.KeywordFrequencyRow{
+		{Keyword: "куртка", Date: "", Raw: []byte(`{}`)},
+		{Keyword: "куртка", Date: "   ", Raw: []byte(`{}`)},
+	}
+	if n, err := repo.SaveKeywordFrequency(ctx, "куртка", blank); err != nil || n != 0 {
+		t.Fatalf("только пустые даты: n=%d err=%v, want 0/nil", n, err)
+	}
+}
+
+// TestSaveItemKeywords_GuardsWithoutDB — guard-ветки до транзакции: пустой
+// набор → (0, nil); чужая область и дубликат query — ошибки; rank <= 0 —
+// ошибка (сортировку обязан назначить Downloader); строки из одних пустых
+// query → (0, nil) без DELETE.
+func TestSaveItemKeywords_GuardsWithoutDB(t *testing.T) {
+	repo := NewPgMpStatsOzonRepo(nil)
+	ctx := context.Background()
+	const nm, date = int64(5421314738), "2026-12-08"
+
+	if n, err := repo.SaveItemKeywords(ctx, nm, date, nil); err != nil || n != 0 {
+		t.Fatalf("пустой набор: n=%d err=%v, want 0/nil", n, err)
+	}
+	foreign := []mpstatsozon.ItemKeywordRow{{NMID: 1, SnapshotDate: date, Query: "q", Rank: 1}}
+	if _, err := repo.SaveItemKeywords(ctx, nm, date, foreign); err == nil {
+		t.Error("чужой nm_id должен быть ошибкой до tx/DELETE")
+	}
+	foreignDate := []mpstatsozon.ItemKeywordRow{{NMID: nm, SnapshotDate: "2026-12-07", Query: "q", Rank: 1}}
+	if _, err := repo.SaveItemKeywords(ctx, nm, date, foreignDate); err == nil {
+		t.Error("чужой snapshot_date должен быть ошибкой до tx/DELETE")
+	}
+	dup := []mpstatsozon.ItemKeywordRow{
+		{NMID: nm, SnapshotDate: date, Query: "куртка", Rank: 1},
+		{NMID: nm, SnapshotDate: date, Query: "куртка", Rank: 2},
+	}
+	if _, err := repo.SaveItemKeywords(ctx, nm, date, dup); err == nil {
+		t.Error("дубликат query должен быть ошибкой до tx/DELETE")
+	}
+	noRank := []mpstatsozon.ItemKeywordRow{{NMID: nm, SnapshotDate: date, Query: "куртка"}}
+	if _, err := repo.SaveItemKeywords(ctx, nm, date, noRank); err == nil {
+		t.Error("rank <= 0 должен быть ошибкой (сортировка не назначена)")
+	}
+	blank := []mpstatsozon.ItemKeywordRow{
+		{NMID: nm, SnapshotDate: date, Query: "  ", Rank: 1},
+		{NMID: nm, SnapshotDate: date, Query: "", Rank: 2},
+	}
+	if n, err := repo.SaveItemKeywords(ctx, nm, date, blank); err != nil || n != 0 {
+		t.Fatalf("только пустые query: n=%d err=%v, want 0/nil (срез не затирается)", n, err)
+	}
+}
+
+// fakeOzonExecer считает Exec-вызовы и размеры аргументов — проверка
+// чанк-цикла ozonSaveRows без БД.
+type fakeOzonExecer struct {
+	queries int
+	sizes   []int
+}
+
+func (f *fakeOzonExecer) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
+	f.queries++
+	f.sizes = append(f.sizes, len(args))
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
+// TestOzonSaveRows_TwoChunks_KeywordFrequency — ряд слова чанкуется по
+// pgOzonKeywordFrequencyChunk: 501 точка → ровно 2 Exec (500 + 1), аргументы
+// кратны 4. Одна транзакция на все чанки — свойство SaveKeywordFrequency
+// (частичная запись двигала бы TTL при усечённом ряде).
+func TestOzonSaveRows_TwoChunks_KeywordFrequency(t *testing.T) {
+	rows := make([]mpstatsozon.KeywordFrequencyRow, pgOzonKeywordFrequencyChunk+1)
+	for i := range rows {
+		rows[i] = mpstatsozon.KeywordFrequencyRow{
+			Keyword: "куртка",
+			Date:    "2026-12-07",
+			Raw:     []byte(`{}`),
+		}
+	}
+	f := &fakeOzonExecer{}
+	if _, err := ozonSaveRows(f, context.Background(), "keyword_frequency", rows,
+		pgOzonKeywordFrequencyChunk, ozonKeywordFrequencyCols,
+		insertOzonKeywordFrequencyPrefixSQL, insertOzonKeywordFrequencyOnConflictSQL,
+		buildOzonKeywordFrequencyArgs); err != nil {
+		t.Fatalf("ozonSaveRows: %v", err)
+	}
+	if f.queries != 2 {
+		t.Fatalf("Exec-вызовов = %d, want 2 (500 + 1)", f.queries)
+	}
+	if len(f.sizes) != 2 || f.sizes[0] != 500*ozonKeywordFrequencyCols || f.sizes[1] != 1*ozonKeywordFrequencyCols {
+		t.Errorf("размеры чанков = %v, want [%d %d]", f.sizes, 500*ozonKeywordFrequencyCols, ozonKeywordFrequencyCols)
+	}
+}
+
+// TestOzonSaveRows_TwoChunks_ItemKeywords — цикл SaveItemKeywords чанкует
+// 330 слов по pgOzonItemKeywordsChunk=200: ровно 2 Exec (200 + 130),
+// аргументы кратны 13. Сам SaveItemKeywords требует *pgxpool.Pool, поэтому
+// тестируется тот же ozonSaveRows + buildOzonItemKeywordArgs, которыми он
+// пишет после DELETE области (без БД проверяется только чанк-механика).
+func TestOzonSaveRows_TwoChunks_ItemKeywords(t *testing.T) {
+	const total = 330
+	rows := make([]mpstatsozon.ItemKeywordRow, total)
+	for i := range rows {
+		rows[i] = mpstatsozon.ItemKeywordRow{
+			NMID:         5421314738,
+			SnapshotDate: "2026-12-08",
+			Query:        "куртка",
+			Rank:         1,
+			WindowD1:     "2026-11-11",
+			WindowD2:     "2026-12-08",
+			WordsTotal:   total,
+			Raw:          []byte(`{}`),
+		}
+	}
+	f := &fakeOzonExecer{}
+	if _, err := ozonSaveRows(f, context.Background(), "item_keywords", rows,
+		pgOzonItemKeywordsChunk, ozonItemKeywordsCols,
+		insertOzonItemKeywordsPrefixSQL, insertOzonItemKeywordsOnConflictSQL,
+		buildOzonItemKeywordArgs); err != nil {
+		t.Fatalf("ozonSaveRows: %v", err)
+	}
+	if f.queries != 2 {
+		t.Fatalf("Exec-вызовов = %d, want 2 (200 + 130)", f.queries)
+	}
+	if len(f.sizes) != 2 || f.sizes[0] != 200*ozonItemKeywordsCols || f.sizes[1] != 130*ozonItemKeywordsCols {
+		t.Errorf("размеры чанков = %v, want [%d %d]", f.sizes, 200*ozonItemKeywordsCols, 130*ozonItemKeywordsCols)
+	}
+}
+
+// TestOzonItemKeywordPositionViewSQL — view производного представления:
+// разворот positions с WITH ORDINALITY, только ненулевые, дата =
+// window_d1 + ord − 1 (index 0 = d1 подтверждён §6.0), позиция — int.
+// Схема — analytics (существующий аналитический слой Ozon-БД, создаётся
+// ensureOzonSchemas), НЕ analytical (блокер аудита B1: такой схемы в
+// Ozon-БД нет, и view в ней ронял InitSchema).
+func TestOzonItemKeywordPositionViewSQL(t *testing.T) {
+	// ensureOzonSchemas создаёт analytics ДО Exec view (initMpStatsOzonSchema
+	// вызывает ensureOzonSchemas первым, view идёт в общем списке ниже).
+	if ozonSchemaAnalytics != "analytics" {
+		t.Fatalf("ozonSchemaAnalytics = %q, want analytics", ozonSchemaAnalytics)
+	}
+	created := false
+	for _, s := range ozonLayerSchemas {
+		if s == ozonSchemaAnalytics {
+			created = true
+			break
+		}
+	}
+	if !created {
+		t.Fatalf("ensureOzonSchemas не создаёт схему %q — view упадёт на InitSchema", ozonSchemaAnalytics)
+	}
+
+	// Ловим точную строку схемы+имени, а не вхождение подстроки: опечатка
+	// analytics/analytical или другое имя объекта обязана покраснеть.
+	viewDecl := regexp.MustCompile(`(?m)^CREATE OR REPLACE VIEW ` +
+		regexp.QuoteMeta(ozonSchemaAnalytics) + `\.ozon_item_keyword_position_daily AS$`)
+	if !viewDecl.MatchString(ozonItemKeywordPositionViewSQL) {
+		t.Fatalf("view SQL не начинается строкой CREATE OR REPLACE VIEW %s.ozon_item_keyword_position_daily AS:\n%s",
+			ozonSchemaAnalytics, ozonItemKeywordPositionViewSQL)
+	}
+	commentDecl := regexp.MustCompile(`(?m)^COMMENT ON VIEW ` +
+		regexp.QuoteMeta(ozonSchemaAnalytics) + `\.ozon_item_keyword_position_daily IS$`)
+	if !commentDecl.MatchString(ozonItemKeywordPositionViewSQL) {
+		t.Errorf("COMMENT ON VIEW идёт не по схеме %s:\n%s",
+			ozonSchemaAnalytics, ozonItemKeywordPositionViewSQL)
+	}
+	if strings.Contains(ozonItemKeywordPositionViewSQL, "analytical.") {
+		t.Errorf("view SQL ссылается на несуществующую схему analytical.:\n%s",
+			ozonItemKeywordPositionViewSQL)
+	}
+
+	for _, want := range []string{
+		"jsonb_array_elements(k.positions)",
+		"WITH ORDINALITY",
+		"jsonb_typeof(v.val) <> 'null'",
+		"(k.window_d1 + (v.ord - 1)::int) AS date",
+		"(v.val #>> '{}')::int AS position",
+	} {
+		if !strings.Contains(ozonItemKeywordPositionViewSQL, want) {
+			t.Errorf("view SQL без %q:\n%s", want, ozonItemKeywordPositionViewSQL)
+		}
 	}
 }
