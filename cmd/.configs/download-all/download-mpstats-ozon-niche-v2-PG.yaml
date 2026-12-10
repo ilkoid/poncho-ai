@@ -35,8 +35,11 @@ mpstats:
     - 7545
   # Реестр фаз (зеркало WB). full зашит в резолвере; опечатка — fail-fast.
   phases:
-    default: niches_only
+    # niches_keywords — боевой ежедневный набор: нишевые фазы O1–O3 + O5 (D1/D2).
+    # O4-категории (C-блок) остаются ручными до недели чистых прогонов.
+    default: niches_keywords
     sets:
+      niches_keywords: {skip: [categories_list, niche_categories, category_daily, category_sellers]}
       niches_only:  {skip: [categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
       full_winter:  {}   # все 10 фаз (O1–O5)
       # catchup = C-блок O4 + D-блок O5: полный апдейт без нишевых фаз
