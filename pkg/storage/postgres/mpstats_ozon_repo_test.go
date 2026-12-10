@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ilkoid/poncho-ai/pkg/mpstatsozon"
@@ -28,7 +29,7 @@ func TestPgMpStatsOzonInsertColCounts(t *testing.T) {
 	cases := []struct {
 		name   string
 		prefix string
-		want   int // schema columns (audit 09.12: niches=42, subjects=4, daily=19, items=52, sellers=26, keywords=10, runs=19)
+		want   int // schema columns (audit 09.12: niches=42, subjects=4, daily=19, items=52, sellers=26, keywords=10, runs=19; O4: runs=23)
 	}{
 		{"ozon_mpstats_niches", insertOzonNichesPrefixSQL, 42},
 		{"ozon_mpstats_niche_subjects", insertOzonNicheSubjectsPrefixSQL, 4},
@@ -36,7 +37,11 @@ func TestPgMpStatsOzonInsertColCounts(t *testing.T) {
 		{"ozon_mpstats_niche_items", insertOzonNicheItemsPrefixSQL, 52},
 		{"ozon_mpstats_niche_sellers", insertOzonNicheSellersPrefixSQL, 26},
 		{"ozon_mpstats_niche_keywords", insertOzonNicheKeywordsPrefixSQL, 10},
-		{"ozon_mpstats_runs", insertOzonRunsPrefixSQL, 19},
+		{"ozon_mpstats_categories", insertOzonCategoriesPrefixSQL, 12},
+		{"ozon_mpstats_niche_categories", insertOzonNicheCategoriesPrefixSQL, 45},
+		{"ozon_mpstats_category_daily", insertOzonCategoryDailyPrefixSQL, 22},
+		{"ozon_mpstats_category_sellers", insertOzonCategorySellersPrefixSQL, 26},
+		{"ozon_mpstats_runs", insertOzonRunsPrefixSQL, 23},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -69,13 +74,26 @@ func TestPgMpStatsOzonColCountLiterals(t *testing.T) {
 	if ozonNicheKeywordsCols != 10 {
 		t.Errorf("ozonNicheKeywordsCols = %d, want 10", ozonNicheKeywordsCols)
 	}
+	// O4: категорийный контур.
+	if ozonCategoriesCols != 12 {
+		t.Errorf("ozonCategoriesCols = %d, want 12", ozonCategoriesCols)
+	}
+	if ozonNicheCategoriesCols != 45 {
+		t.Errorf("ozonNicheCategoriesCols = %d, want 45", ozonNicheCategoriesCols)
+	}
+	if ozonCategoryDailyCols != 22 {
+		t.Errorf("ozonCategoryDailyCols = %d, want 22", ozonCategoryDailyCols)
+	}
+	if ozonCategorySellersCols != 26 {
+		t.Errorf("ozonCategorySellersCols = %d, want 26", ozonCategorySellersCols)
+	}
 }
 
 // TestBuildOzonRunArgs_NilDisabled — nil PhasesDisabled (набор без скипов)
 // должен уходить в phases_disabled TEXT[] NOT NULL как пустой массив, не SQL
-// NULL; аргументов ровно 19 (по числу колонок INSERT). keyword_rows — args[15]
-// (между seller_rows и errors), seller_rows — args[14], phases_disabled
-// остаётся args[6].
+// NULL; аргументов ровно 23 (по числу колонок INSERT). O4-счётчики стоят
+// между keyword_rows (args[15]) и errors (args[20]): categories_rows=16,
+// niche_category_rows=17, category_daily_rows=18, category_seller_rows=19.
 func TestBuildOzonRunArgs_NilDisabled(t *testing.T) {
 	args := buildOzonRunArgs(mpstatsozon.RunLog{
 		StartedAt:    "2026-12-09T11:00:00+03:00",
@@ -86,8 +104,8 @@ func TestBuildOzonRunArgs_NilDisabled(t *testing.T) {
 		PhaseSet:     "full",
 		Status:       "ok",
 	})
-	if len(args) != 19 {
-		t.Fatalf("args = %d, want 19", len(args))
+	if len(args) != 23 {
+		t.Fatalf("args = %d, want 23", len(args))
 	}
 	disabled, ok := args[6].([]string)
 	if !ok {
@@ -118,8 +136,40 @@ func TestBuildOzonRunArgs_NilDisabled(t *testing.T) {
 	if args[15] != 2000 {
 		t.Errorf("args[15] = %v (%T), want 2000 (keyword_rows)", args[15], args[15])
 	}
-	if args[16] != 0 {
-		t.Errorf("args[16] = %v (%T), want 0 (errors после keyword_rows)", args[16], args[16])
+	if args[20] != 0 {
+		t.Errorf("args[20] = %v (%T), want 0 (errors после category_seller_rows)", args[20], args[20])
+	}
+}
+
+// TestBuildOzonRunArgs_CategoryPositions — O4-счётчики журнала стоят на
+// позициях 16..19 (между keyword_rows и errors); перестановка ловится здесь,
+// а не живым INSERT.
+func TestBuildOzonRunArgs_CategoryPositions(t *testing.T) {
+	args := buildOzonRunArgs(mpstatsozon.RunLog{
+		CategoryRows:       6303,
+		CategoryNicheRows:  600,
+		CategoryDailyRows:  28,
+		CategorySellerRows: 21,
+		Errors:             2,
+		Status:             "errors",
+	})
+	checks := []struct {
+		idx  int
+		want any
+		name string
+	}{
+		{16, 6303, "categories_rows"},
+		{17, 600, "niche_category_rows"},
+		{18, 28, "category_daily_rows"},
+		{19, 21, "category_seller_rows"},
+		{20, 2, "errors"},
+		{21, "errors", "status"},
+	}
+	for _, c := range checks {
+		if args[c.idx] != c.want {
+			t.Errorf("args[%d] (%s) = %v (%T), want %v (%T)",
+				c.idx, c.name, args[c.idx], args[c.idx], c.want, c.want)
+		}
 	}
 }
 
@@ -320,5 +370,368 @@ func TestPgMpStatsOzonRunsPlaceholderCount(t *testing.T) {
 			t.Errorf("%s повторяется", m[0])
 		}
 		seen[n] = true
+	}
+}
+
+// ============================================================================
+// O4: категорийный контур — контракты INSERT, дедуп, области замены.
+// ============================================================================
+
+// TestBuildOzonCategoryArgs_Order — порядок и типы 12 аргументов справочника
+// категорий (category_path, revenue, revenue_previous, sales, sales_previous,
+// items, items_previous, items_with_sales, brands, sellers, snapshot_date, raw).
+func TestBuildOzonCategoryArgs_Order(t *testing.T) {
+	raw := []byte(`{"name":"Одежда/Женская одежда","revenue":27323941976}`)
+	rows := []mpstatsozon.CategoryRow{{
+		Path:            "Одежда/Женская одежда",
+		Revenue:         mpstatsozon.NumOf(27323941976),
+		RevenuePrevious: mpstatsozon.NumOf(26000000000),
+		Sales:           mpstatsozon.NumOf(21275919),
+		SalesPrevious:   mpstatsozon.NumOf(21464731),
+		Items:           mpstatsozon.NumOf(17112784),
+		ItemsPrevious:   mpstatsozon.NumOf(15544349),
+		ItemsWithSales:  mpstatsozon.NumOf(1724972),
+		Brands:          mpstatsozon.NumOf(29062),
+		Sellers:         mpstatsozon.NumOf(170541),
+		SnapshotDate:    "2026-12-08",
+		Raw:             raw,
+	}}
+	n, args := buildOzonCategoryArgs(rows)
+	if n != 1 || len(args) != 12 {
+		t.Fatalf("n=%d len(args)=%d, want 1/12", n, len(args))
+	}
+	checks := []struct {
+		idx  int
+		want any
+		name string
+	}{
+		{0, "Одежда/Женская одежда", "category_path"},
+		{1, float64(27323941976), "revenue"},
+		{2, float64(26000000000), "revenue_previous"},
+		{3, int64(21275919), "sales"},
+		{4, int64(21464731), "sales_previous"},
+		{5, int64(17112784), "items"},
+		{6, int64(15544349), "items_previous"},
+		{7, int64(1724972), "items_with_sales"},
+		{8, int64(29062), "brands"},
+		{9, int64(170541), "sellers"},
+		{10, "2026-12-08", "snapshot_date"},
+	}
+	for _, c := range checks {
+		if args[c.idx] != c.want {
+			t.Errorf("args[%d] (%s) = %v (%T), want %v (%T)",
+				c.idx, c.name, args[c.idx], args[c.idx], c.want, c.want)
+		}
+	}
+	rawArg, ok := args[11].([]byte)
+	if !ok || string(rawArg) != string(raw) {
+		t.Errorf("args[11] = %v, want raw JSONB []byte", args[11])
+	}
+}
+
+// TestBuildOzonCategoryNicheArgs_Order — порядок и типы 45 аргументов моста
+// категория→ниши; nullable-поля (avg_price_with_sells/median_price_with_sells/
+// rating/rating_with_sells/comments) уходят через Ptr(): nil = SQL NULL.
+func TestBuildOzonCategoryNicheArgs_Order(t *testing.T) {
+	raw := []byte(`{"id":7530,"revenue_percent":97.49,"graph":[1,2]}`)
+	rows := []mpstatsozon.CategoryNicheRow{{
+		CategoryPath:    "Одежда/Женская одежда",
+		SnapshotDate:    "2026-12-08",
+		PeriodStart:     "2026-11-11",
+		PeriodEnd:       "2026-12-08",
+		NicheID:         7530,
+		Rank:            1,
+		Name:            "Куртки и пуховики женские",
+		RevenuePercent:  mpstatsozon.NumOf(97.49),
+		Revenue:         mpstatsozon.NumOf(10533245184),
+		AvgPrice:        mpstatsozon.NumOf(7851.17),
+		MedianPrice:     mpstatsozon.NumOf(3181.5),
+		TurnoverInDays:  mpstatsozon.NumOf(82.17),
+		RatingWithSells: mpstatsozon.NullableNumOf(486.35),
+		Raw:             raw,
+	}}
+	n, args := buildOzonCategoryNicheArgs(rows)
+	if n != 1 || len(args) != 45 {
+		t.Fatalf("n=%d len(args)=%d, want 1/45", n, len(args))
+	}
+	checks := []struct {
+		idx  int
+		want any
+		name string
+	}{
+		{0, "Одежда/Женская одежда", "category_path"},
+		{1, "2026-12-08", "snapshot_date"},
+		{2, int64(7530), "niche_id"},
+		{3, 1, "rank"},
+		{4, "2026-11-11", "period_start"},
+		{5, "2026-12-08", "period_end"},
+		{6, "Куртки и пуховики женские", "name"},
+		{7, float64(97.49), "revenue_percent"},
+		{11, float64(10533245184), "revenue"},
+		{32, float64(7851.17), "avg_price"},
+		{38, float64(3181.5), "median_price"},
+		{43, float64(82.17), "turnover_in_days"},
+	}
+	for _, c := range checks {
+		if args[c.idx] != c.want {
+			t.Errorf("args[%d] (%s) = %v (%T), want %v (%T)",
+				c.idx, c.name, args[c.idx], args[c.idx], c.want, c.want)
+		}
+	}
+	// NULL-поля (avg_price_with_sells=33, median_price_with_sells=39,
+	// rating=40, comments=42): *float64(nil), не голый nil и не 0.
+	for _, idx := range []int{33, 39, 40, 42} {
+		p, ok := args[idx].(*float64)
+		if !ok || p != nil {
+			t.Errorf("args[%d] = %v (%T), want *float64(nil) → SQL NULL", idx, args[idx], args[idx])
+		}
+	}
+	// Заданное nullable-значение — указатель на число.
+	if p, ok := args[41].(*float64); !ok || p == nil || *p != 486.35 {
+		t.Errorf("args[41] (rating_with_sells) = %v, want *486.35", args[41])
+	}
+	rawArg, ok := args[44].([]byte)
+	if !ok || string(rawArg) != string(raw) {
+		t.Errorf("args[44] = %v, want raw JSONB []byte", args[44])
+	}
+}
+
+// TestBuildOzonCategoryDailyArgs_Order — порядок и типы 22 аргументов
+// недельного бакета (coverage_days/window_* идут сразу после period_date).
+func TestBuildOzonCategoryDailyArgs_Order(t *testing.T) {
+	raw := []byte(`{"period":"2026-12-07","revenue":206747485}`)
+	rows := []mpstatsozon.CategoryDailyRow{{
+		CategoryPath:     "Одежда/Женская одежда",
+		PeriodDate:       "2026-12-07",
+		CoverageDays:     2,
+		WindowD1:         "2026-11-11",
+		WindowD2:         "2026-12-08",
+		Balance:          mpstatsozon.NumOf(166526401),
+		BalancePrice:     mpstatsozon.NumOf(500000000),
+		AvgPrice:         mpstatsozon.NumOf(2888.05),
+		AvgSalePrice:     mpstatsozon.NumOf(1430.08),
+		Items:            mpstatsozon.NumOf(1385765),
+		ItemsWithSells:   mpstatsozon.NumOf(47120),
+		Brands:           mpstatsozon.NumOf(27000),
+		BrandsWithSells:  mpstatsozon.NumOf(11000),
+		Sellers:          mpstatsozon.NumOf(118052),
+		SellersWithSells: mpstatsozon.NumOf(15508),
+		Sales:            mpstatsozon.NumOf(1434482),
+		SalesEstimated:   mpstatsozon.NumOf(1147586),
+		Revenue:          mpstatsozon.NumOf(206747485),
+		RevenueEstimated: mpstatsozon.NumOf(168560678),
+		Comments:         mpstatsozon.NumOf(511.75),
+		Rating:           mpstatsozon.NumOf(468.28),
+		Raw:              raw,
+	}}
+	n, args := buildOzonCategoryDailyArgs(rows)
+	if n != 1 || len(args) != 22 {
+		t.Fatalf("n=%d len(args)=%d, want 1/22", n, len(args))
+	}
+	checks := []struct {
+		idx  int
+		want any
+		name string
+	}{
+		{0, "Одежда/Женская одежда", "category_path"},
+		{1, "2026-12-07", "period_date"},
+		{2, 2, "coverage_days"},
+		{3, "2026-11-11", "window_d1"},
+		{4, "2026-12-08", "window_d2"},
+		{5, int64(166526401), "balance"},
+		{6, float64(500000000), "balance_price"},
+		{7, float64(2888.05), "avg_price"},
+		{8, float64(1430.08), "avg_sale_price"},
+		{9, int64(1385765), "items"},
+		{10, int64(47120), "items_with_sells"},
+		{11, int64(27000), "brands"},
+		{12, int64(11000), "brands_with_sells"},
+		{13, int64(118052), "sellers"},
+		{14, int64(15508), "sellers_with_sells"},
+		{15, int64(1434482), "sales"},
+		{16, int64(1147586), "sales_estimated"},
+		{17, float64(206747485), "revenue"},
+		{18, float64(168560678), "revenue_estimated"},
+		{19, float64(511.75), "comments"},
+		{20, float64(468.28), "rating"},
+	}
+	for _, c := range checks {
+		if args[c.idx] != c.want {
+			t.Errorf("args[%d] (%s) = %v (%T), want %v (%T)",
+				c.idx, c.name, args[c.idx], args[c.idx], c.want, c.want)
+		}
+	}
+	rawArg, ok := args[21].([]byte)
+	if !ok || string(rawArg) != string(raw) {
+		t.Errorf("args[21] = %v, want raw JSONB []byte", args[21])
+	}
+}
+
+// TestBuildOzonCategorySellerArgs_Order — порядок и типы 26 аргументов
+// продавца категории.
+func TestBuildOzonCategorySellerArgs_Order(t *testing.T) {
+	raw := []byte(`{"id":7984,"position":1,"graph":[1,2]}`)
+	rows := []mpstatsozon.CategorySellerRow{{
+		CategoryPath:    "Одежда/Женская одежда",
+		SnapshotDate:    "2026-12-08",
+		SellerID:        7984,
+		SellerIDPresent: true,
+		Position:        mpstatsozon.NumOf(1),
+		Name:            "ELECTRONIC ECOSYSTEMS",
+		OGRN:            "1177746271196",
+		Items:           mpstatsozon.NumOf(280),
+		Revenue:         mpstatsozon.NumOf(72671285),
+		Balance:         mpstatsozon.NumOf(4049),
+		BalancePrice:    mpstatsozon.NumOf(71176295),
+		AvgPrice:        mpstatsozon.NumOf(14268.06),
+		Rating:          mpstatsozon.NumOf(485.27),
+		Comments:        mpstatsozon.NumOf(399.69),
+		Raw:             raw,
+	}}
+	n, args := buildOzonCategorySellerArgs(rows)
+	if n != 1 || len(args) != 26 {
+		t.Fatalf("n=%d len(args)=%d, want 1/26", n, len(args))
+	}
+	checks := []struct {
+		idx  int
+		want any
+		name string
+	}{
+		{0, "Одежда/Женская одежда", "category_path"},
+		{1, "2026-12-08", "snapshot_date"},
+		{2, int64(7984), "seller_id"},
+		{3, int64(1), "position"},
+		{4, "ELECTRONIC ECOSYSTEMS", "name"},
+		{5, "1177746271196", "ogrn"},
+		{6, int64(280), "items"},
+		{14, float64(72671285), "revenue"},
+		{20, int64(4049), "balance"},
+		{21, float64(71176295), "balance_price"},
+		{22, float64(14268.06), "avg_price"},
+		{23, float64(485.27), "rating"},
+		{24, float64(399.69), "comments"},
+	}
+	for _, c := range checks {
+		if args[c.idx] != c.want {
+			t.Errorf("args[%d] (%s) = %v (%T), want %v (%T)",
+				c.idx, c.name, args[c.idx], args[c.idx], c.want, c.want)
+		}
+	}
+	rawArg, ok := args[25].([]byte)
+	if !ok || string(rawArg) != string(raw) {
+		t.Errorf("args[25] = %v, want raw JSONB []byte", args[25])
+	}
+}
+
+// TestInsertOzonCategoryDaily_NonShrink — upsert daily НЕ уменьшает покрытие:
+// WHERE-условие по coverage_days обязано быть в тексте конфликт-клаузы
+// (иначе ежедневный скользящий d1 перезапишет неделю фрагментом).
+func TestInsertOzonCategoryDaily_NonShrink(t *testing.T) {
+	const want = "WHERE EXCLUDED.coverage_days >= raw.ozon_mpstats_category_daily.coverage_days"
+	if !strings.Contains(insertOzonCategoryDailyOnConflictSQL, want) {
+		t.Fatalf("insertOzonCategoryDailyOnConflictSQL без non-shrink guard %q:\n%s",
+			want, insertOzonCategoryDailyOnConflictSQL)
+	}
+	for _, col := range []string{
+		"coverage_days      = EXCLUDED.coverage_days",
+		"window_d1          = EXCLUDED.window_d1",
+		"window_d2          = EXCLUDED.window_d2",
+	} {
+		if !strings.Contains(insertOzonCategoryDailyOnConflictSQL, col) {
+			t.Errorf("конфликт-клауза не обновляет %q", col)
+		}
+	}
+}
+
+// TestSaveCategoryNiches_Guards — guard-ветки до транзакции: пустой набор →
+// (0, nil) без DELETE; чужая область и дубликат niche_id — ошибки (второй
+// рубеж; Downloader уже считает дубли в Errors).
+func TestSaveCategoryNiches_Guards(t *testing.T) {
+	repo := NewPgMpStatsOzonRepo(nil)
+	ctx := context.Background()
+	const path, date = "Одежда/Женская одежда", "2026-12-08"
+
+	if n, err := repo.SaveCategoryNiches(ctx, path, date, nil); err != nil || n != 0 {
+		t.Fatalf("пустой набор: n=%d err=%v, want 0/nil", n, err)
+	}
+	foreign := []mpstatsozon.CategoryNicheRow{{CategoryPath: "Одежда", SnapshotDate: date, NicheID: 1}}
+	if _, err := repo.SaveCategoryNiches(ctx, path, date, foreign); err == nil {
+		t.Error("чужая category_path должна быть ошибкой до tx/DELETE")
+	}
+	foreignDate := []mpstatsozon.CategoryNicheRow{{CategoryPath: path, SnapshotDate: "2026-12-07", NicheID: 1}}
+	if _, err := repo.SaveCategoryNiches(ctx, path, date, foreignDate); err == nil {
+		t.Error("чужой snapshot_date должен быть ошибкой до tx/DELETE")
+	}
+	dup := []mpstatsozon.CategoryNicheRow{
+		{CategoryPath: path, SnapshotDate: date, NicheID: 7530},
+		{CategoryPath: path, SnapshotDate: date, NicheID: 7530},
+	}
+	if _, err := repo.SaveCategoryNiches(ctx, path, date, dup); err == nil {
+		t.Error("дубликат niche_id должен быть ошибкой до tx/DELETE")
+	}
+}
+
+// TestSaveCategorySellers_Guards — guard-ветки до транзакции: пустой набор →
+// (0, nil); разные области в одном вызове — ошибка; дубликат seller_id —
+// ошибка; seller_id=0 валиден («Озон» не встретился, но 0 не отбрасывается).
+func TestSaveCategorySellers_Guards(t *testing.T) {
+	repo := NewPgMpStatsOzonRepo(nil)
+	ctx := context.Background()
+	const path, date = "Одежда/Женская одежда", "2026-12-08"
+
+	if n, err := repo.SaveCategorySellers(ctx, nil); err != nil || n != 0 {
+		t.Fatalf("пустой набор: n=%d err=%v, want 0/nil", n, err)
+	}
+	mixed := []mpstatsozon.CategorySellerRow{
+		{CategoryPath: path, SnapshotDate: date, SellerID: 1, SellerIDPresent: true},
+		{CategoryPath: "Одежда", SnapshotDate: date, SellerID: 2, SellerIDPresent: true},
+	}
+	if _, err := repo.SaveCategorySellers(ctx, mixed); err == nil {
+		t.Error("строки разных областей должны быть ошибкой до tx/DELETE")
+	}
+	dup := []mpstatsozon.CategorySellerRow{
+		{CategoryPath: path, SnapshotDate: date, SellerID: 1, SellerIDPresent: true},
+		{CategoryPath: path, SnapshotDate: date, SellerID: 1, SellerIDPresent: true},
+	}
+	if _, err := repo.SaveCategorySellers(ctx, dup); err == nil {
+		t.Error("дубликат seller_id должен быть ошибкой до tx/DELETE")
+	}
+	noDate := []mpstatsozon.CategorySellerRow{{CategoryPath: path, SellerID: 1, SellerIDPresent: true}}
+	if _, err := repo.SaveCategorySellers(ctx, noDate); err == nil {
+		t.Error("пустой snapshot_date (пустая область) должен быть ошибкой")
+	}
+}
+
+// TestDedupCategorySellerRows — дедуп по (path, snapshot, seller_id):
+// без id / отрицательный id / пустые ключи отбрасываются, дубликат считается.
+func TestDedupCategorySellerRows(t *testing.T) {
+	const path, date = "Одежда", "2026-12-08"
+	okRow := mpstatsozon.CategorySellerRow{CategoryPath: path, SnapshotDate: date, SellerID: 0, SellerIDPresent: true}
+	dedup, dup := dedupCategorySellerRows([]mpstatsozon.CategorySellerRow{okRow})
+	if len(dedup) != 1 || dup != 0 {
+		t.Fatalf("seller_id=0: len=%d dup=%d, want 1/0", len(dedup), dup)
+	}
+	noID := mpstatsozon.CategorySellerRow{CategoryPath: path, SnapshotDate: date, SellerID: 0}
+	neg := mpstatsozon.CategorySellerRow{CategoryPath: path, SnapshotDate: date, SellerID: -1, SellerIDPresent: true}
+	if dedup, _ = dedupCategorySellerRows([]mpstatsozon.CategorySellerRow{noID, neg}); len(dedup) != 0 {
+		t.Errorf("строки без id/с отрицательным id не должны сохраняться: %+v", dedup)
+	}
+	other := mpstatsozon.CategorySellerRow{CategoryPath: path, SnapshotDate: date, SellerID: 5, SellerIDPresent: true}
+	if dedup, dup = dedupCategorySellerRows([]mpstatsozon.CategorySellerRow{okRow, other, okRow}); len(dedup) != 2 || dup != 1 {
+		t.Errorf("дубликат ключа: len=%d dup=%d, want 2/1", len(dedup), dup)
+	}
+}
+
+// TestSaveCategoryDaily_Guards — строки без ключей и coverage_days<=0
+// пропускаются; набор целиком из таких строк не обращается к pool (0, nil).
+func TestSaveCategoryDaily_Guards(t *testing.T) {
+	repo := NewPgMpStatsOzonRepo(nil)
+	rows := []mpstatsozon.CategoryDailyRow{
+		{CategoryPath: "", PeriodDate: "2026-12-07", CoverageDays: 7},
+		{CategoryPath: "Одежда", PeriodDate: "", CoverageDays: 7},
+		{CategoryPath: "Одежда", PeriodDate: "2026-12-07", CoverageDays: 0},
+	}
+	if n, err := repo.SaveCategoryDaily(context.Background(), rows); err != nil || n != 0 {
+		t.Fatalf("битые ключи/покрытие: n=%d err=%v, want 0/nil", n, err)
 	}
 }

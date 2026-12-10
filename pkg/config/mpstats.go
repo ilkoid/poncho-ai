@@ -195,6 +195,9 @@ type PhasesConfig struct {
 //	  top_keywords: 1000        # топ фраз ниши по count (кап 5000)
 //	  niches_ttl_days: 7        # справочник ниш раз в неделю
 //	  niche_allowlist: [7530, 7545]  # фокус-набор ниш (niche_id)
+//	  max_categories: 200       # кап фокус-набора категорий C3
+//	  categories_ttl_days: 7    # справочник категорий раз в неделю (у моста TTL нет)
+//	  category_allowlist: [«Одежда/Брюки»]  # доп. категории фокуса C3
 type MpStatsOzonConfig struct {
 	// TokenEnv — имя env-переменной с токеном (секрет только в .env).
 	TokenEnv string `yaml:"token_env"`
@@ -236,6 +239,20 @@ type MpStatsOzonConfig struct {
 	// NicheAllowlist — фокус-набор ниш (niche_id). Дефолта НЕТ: пусто =
 	// только справочник, фокус задаётся владельцем (зимний ассортимент 09.12).
 	NicheAllowlist []int64 `yaml:"niche_allowlist"`
+
+	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей моста
+	// категория→ниши (default 200, как у WB).
+	MaxCategories int `yaml:"max_categories"`
+
+	// CategoriesTTLDays — частота перекачки справочника категорий
+	// (/category/list, default 7; TTL по updated_at). У моста
+	// категория→ниши TTL НЕТ — срез пишется каждый прогон.
+	CategoriesTTLDays int `yaml:"categories_ttl_days"`
+
+	// CategoryAllowlist — дополнительные пути категорий фокуса C3 поверх топа
+	// по весу моста (добавляются в конец с Weight=0 и всегда входят в область
+	// моста). Дефолта нет: пусто = только предки фокуса ниш.
+	CategoryAllowlist []string `yaml:"category_allowlist"`
 
 	// Phases — реестр фаз и наборы прогонов (как у WB).
 	Phases *PhasesConfig `yaml:"phases"`
@@ -296,6 +313,12 @@ func (c MpStatsOzonConfig) GetDefaults() MpStatsOzonConfig {
 	}
 	if r.NichesTTLDays <= 0 {
 		r.NichesTTLDays = 7
+	}
+	if r.MaxCategories <= 0 {
+		r.MaxCategories = 200
+	}
+	if r.CategoriesTTLDays <= 0 {
+		r.CategoriesTTLDays = 7
 	}
 	return r
 }

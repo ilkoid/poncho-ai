@@ -1,14 +1,17 @@
 // Package mpstatsozon — v2-загрузчик рыночного бенчмарка НИШИ Ozon из внешней
 // аналитики MPStats.io (REST-канал analytics/v1/oz, PG-only).
 //
-// Зеркало WB-контура pkg/mpstats (этапы O1–O3, 09.12): справочник ниш
+// Зеркало WB-контура pkg/mpstats (этапы O1–O4, 09–10.12): справочник ниш
 // (/niche/list), карточка ниши с мостом к нашим WB-предметам (/niche/{id} →
 // wb_subjects[].subject_id), дневные/недельные агрегаты ниши (/niche/by_date),
-// топ-товаров ниши (/niche/items), топ-200 продавцов (/niche/sellers) и
+// топ-товаров ниши (/niche/items), топ-200 продавцов (/niche/sellers),
 // поисковые запросы ниши (/niche/keywords) за окно 28д по фокус-набору ниш
-// (mpstats.niche_allowlist).
+// (mpstats.niche_allowlist) и категорийный контур O4: справочник категорий
+// (/category/list), мост категория→ниши (/category/niches), недельные бакеты
+// категории (/category/by_date) и топ-200 продавцов категории
+// (/category/sellers) по области «предки фокуса ниш ∪ category_allowlist».
 //
-// Семантика (пробы 09.12, аналитика-oz.yaml):
+// Семантика (пробы 09–10.12, аналитика-oz.yaml):
 //   - fbs НЕ передаётся (решение владельца 09.12: на Ozon FBO-данные настоящие,
 //     fbs=1 — норма только WB; режим игнорируется).
 //   - «сегодня» в d1/d2 не передаём: срез = [d2−27, d2], d2=вчера (МСК).
@@ -21,6 +24,12 @@
 //     фразы ≠ 0; words[] (производная морфология, 78% объёма) не декодируем.
 //   - Мост ниша↔WB-предмет (wb_subjects) — справочник клиента: он не мержит
 //     WB и Ozon (правило доменов), а связывает их по общему ключу subject_id.
+//   - Категорийный контур O4: справочник /category/list — плоский массив путей
+//     (числового id нет), /category/niches — contribution-срез «все ниши
+//     категории с долями вклада» (Σrevenue строк = выручка категории за окно),
+//     /category/by_date — недельные бакеты, клипаемые окном вызова (отсюда
+//     coverage_days/window_* и upsert «не уменьшать покрытие»), /category/sellers
+//     — ровно топ-200 продавцов категории.
 //
 // Квоты: один токен на WB и Ozon; Ozon-ветка жжёт отдельный пул
 // ozon_external (10 000/день), с WB-прогоном не конкурирует.
@@ -376,6 +385,335 @@ func (r *NicheKeywordRow) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// nullableNum — num, различающий null (нет данных) и 0. Нужен для
+// /category/niches: rating/rating_with_sells/comments/avg_price_with_sells/
+// median_price_with_sells приходят null (проба 10.12); обычный num схлопнул бы
+// null в 0 и соврал бы. Декод ДЕЛЕГИРУЕТСЯ num (число ИЛИ строка с числом, как
+// MPStats шлёт через num; эталон WB numPtr, pkg/mpstats/types.go):
+// "null"/""/отсутствие → ok=false; иначе num.UnmarshalJSON, ошибка парсинга —
+// ошибка всей строки, как у num. Ptr(): null → nil → SQL NULL.
+type nullableNum struct {
+	v  num
+	ok bool
+}
+
+// UnmarshalJSON принимает null/""/"null" (→ не задано) и всё, что принимает num.
+func (n *nullableNum) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" || s == `""` || s == `"null"` {
+		n.v, n.ok = 0, false
+		return nil
+	}
+	var v num
+	if err := v.UnmarshalJSON(b); err != nil {
+		return err
+	}
+	n.v, n.ok = v, true
+	return nil
+}
+
+// IsSet сообщает, было ли значение (false → в БД пишется NULL).
+func (n nullableNum) IsSet() bool { return n.ok }
+
+// Float возвращает значение (не задано → 0; проверяйте IsSet).
+func (n nullableNum) Float() float64 { return n.v.Float() }
+
+// Ptr возвращает nil при отсутствии значения — аргумент pgx для NULL-колонок.
+func (n nullableNum) Ptr() *float64 {
+	if !n.ok {
+		return nil
+	}
+	f := n.v.Float()
+	return &f
+}
+
+// NullableNumOf конструирует заданное значение (для моков/тестов).
+func NullableNumOf(f float64) nullableNum { return nullableNum{v: num(f), ok: true} }
+
+// CategoryRow — строка справочника категорий Ozon (POST /category/list).
+// Зерно: raw.ozon_mpstats_categories (PK category_path).
+//
+// Справочник — плоский массив из 6303 уникальных путей (проба 10.12), 10 полей,
+// сортировка revenue desc. Метрики — внутреннее окно MPStats на дату вызова
+// (d1/d2 ручка не принимает); revenue_previous — предыдущее окно. Числового id
+// у категории НЕТ: путь — единственный ключ, переименование = новая строка.
+type CategoryRow struct {
+	Path string `json:"name"` // путь «Одежда/Женская одежда» — единственный ключ
+
+	Revenue         num `json:"revenue"`
+	RevenuePrevious num `json:"revenue_previous"` // предыдущее внутреннее окно
+	Sales           num `json:"sales"`
+	SalesPrevious   num `json:"sales_previous"`
+	Items           num `json:"items"`
+	ItemsPrevious   num `json:"items_previous"`
+	ItemsWithSales  num `json:"items_with_sales"`
+	Brands          num `json:"brands"`
+	Sellers         num `json:"sellers"`
+
+	// SnapshotDate — дата справочника (d2 прогона), заполняет Downloader.
+	SnapshotDate string `json:"-"`
+
+	// Raw — исходный JSON строки.
+	Raw json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON декодирует категорию и сохраняет исходный JSON в Raw.
+func (r *CategoryRow) UnmarshalJSON(b []byte) error {
+	type alias CategoryRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = CategoryRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// CategoryNicheRow — строка моста «категория → её ниши» (POST /category/niches),
+// срез за окно вызова [d1, d2]. Зерно: raw.ozon_mpstats_niche_categories
+// (PK category_path+snapshot_date+niche_id, история срезов).
+//
+// Ручка возвращает ПОЛНЫЙ набор ниш категории с долями вклада (contribution),
+// НЕ поддерево и не «предметы категории»: лист 7530 вернул 28 ниш, включая
+// посторонние категории (7545, revenue_percent 0.09). Σrevenue строк = выручка
+// категории за окно (проба: 10 804 210 345), Σrevenue_percent ≈ 100 (99.99).
+// Метрики строки ПРИВЯЗАНЫ к запрошенному path: одна и та же ниша в разных
+// категориях имеет разный revenue (7545: 4.79 млрд в «Одежда» vs 23.6 млн в
+// «Одежда/Женская одежда» vs 10.1 млн в листе 7530) — sum() по niche_id между
+// категориями ЗАПРЕЩЁН. Все возвращённые строки храним (не только наши ниши):
+// иначе теряются кросс-категорийные ниши и знаменатель.
+// graph/graph_sales_estimated — только в Raw.
+type CategoryNicheRow struct {
+	// CategoryPath — входной path запроса (нормализованный), заполняет Source.
+	CategoryPath string
+	// SnapshotDate — d2 вызова, заполняет Source.
+	SnapshotDate string
+	// PeriodStart/PeriodEnd — окно метрик (d1/d2), заполняет Source.
+	PeriodStart string
+	PeriodEnd   string
+
+	NicheID int64  `json:"-"` // id ниши Ozon: число или строка (заполняет UnmarshalJSON); 0 = дрейф
+	Rank    int    // наша локальная пересортировка revenue desc (1 = лидер), заполняет Downloader
+	Name    string `json:"name"`
+
+	RevenuePercent num `json:"revenue_percent"` // вклад ниши в выручку категории, %
+
+	Sales                           num         `json:"sales"`
+	SalesEstimated                  num         `json:"sales_estimated"`
+	Balance                         num         `json:"balance"`
+	Revenue                         num         `json:"revenue"`
+	RevenueEstimated                num         `json:"revenue_estimated"`
+	RevenuePotential                num         `json:"revenue_potential"`
+	RevenuePerItemsAverage          num         `json:"revenue_per_items_average"`
+	RevenuePerItemsWithSellsAverage num         `json:"revenue_per_items_with_sells_average"`
+	LostProfit                      num         `json:"lost_profit"`
+	LostProfitPercent               num         `json:"lost_profit_percent"`
+	Items                           num         `json:"items"`
+	ItemsWithSells                  num         `json:"items_with_sells"`
+	ItemsWithSellsPercent           num         `json:"items_with_sells_percent"`
+	ItemsWithCount                  num         `json:"items_with_count"`
+	ItemsWithCountPercent           num         `json:"items_with_count_percent"`
+	LiveItems                       num         `json:"live_items"`
+	Sellers                         num         `json:"sellers"`
+	SellersWithSells                num         `json:"sellers_with_sells"`
+	SellersWithSellsPercent         num         `json:"sellers_with_sells_percent"`
+	Brands                          num         `json:"brands"`
+	BrandsWithSells                 num         `json:"brands_with_sells"`
+	BrandsWithSellsPercent          num         `json:"brands_with_sells_percent"`
+	SalesPerItemsAverage            num         `json:"sales_per_items_average"`
+	SalesPerItemsWithSellsAverage   num         `json:"sales_per_items_with_sells_average"`
+	AvgPrice                        num         `json:"avg_price"`
+	AvgPriceWithSells               nullableNum `json:"avg_price_with_sells"` // nullable в API
+	MinPrice                        num         `json:"min_price"`
+	MinPriceWithSells               num         `json:"min_price_with_sells"`
+	MaxPrice                        num         `json:"max_price"`
+	MaxPriceWithSells               num         `json:"max_price_with_sells"`
+	MedianPrice                     num         `json:"median_price"`
+	MedianPriceWithSells            nullableNum `json:"median_price_with_sells"` // nullable в API
+	Rating                          nullableNum `json:"rating"`                  // nullable; в примере спеки 464.8
+	RatingWithSells                 nullableNum `json:"rating_with_sells"`       // nullable
+	Comments                        nullableNum `json:"comments"`                // nullable; дробное среднее, НЕ счётчик
+	TurnoverInDays                  num         `json:"turnover_in_days"`
+
+	// Raw — исходный JSON строки (graph-серии — только здесь).
+	Raw json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON декодирует строку моста и сохраняет Raw. id принимается числом
+// ИЛИ строкой с числом (пакет уже фиксирует дрейф id, эталон NicheSellerRow):
+// строковый id не должен ронять мост пути. null/отсутствие id оставляют
+// NicheID=0 — контрактной ошибкой это делает Source (не молчать).
+func (r *CategoryNicheRow) UnmarshalJSON(b []byte) error {
+	type alias CategoryNicheRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	var probe struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return err
+	}
+	*r = CategoryNicheRow(a)
+	if len(probe.ID) > 0 && string(probe.ID) != "null" {
+		var n num
+		if err := n.UnmarshalJSON(probe.ID); err != nil {
+			return err
+		}
+		r.NicheID = n.Int64()
+	}
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// CategoryDailyRow — недельный бакет категории (POST /category/by_date,
+// groupBy жёстко week). Зерно: raw.ozon_mpstats_category_daily
+// (PK category_path, period_date). Зеркало NicheDailyRow без niche_id.
+//
+// Значения бакета КЛИПАЮТСЯ окном [d1,d2]: ведущий бакет помечен
+// понедельником, но содержит только дни внутри окна (проба: d1=2026-11-11 →
+// period 11-09 = 20 343 275 844, d1=2026-11-14 → тот же period = 7 665 520 178).
+// Поэтому Source заполняет CoverageDays = |[period, period+6] ∩ [window_d1,
+// window_d2]| и сами window_*: из (period, coverage_days) однозначно не
+// восстановить, с какого края бакет обрезан.
+type CategoryDailyRow struct {
+	// CategoryPath — входной path запроса (нормализованный), заполняет Source.
+	CategoryPath string
+	PeriodDate   string `json:"period"` // YYYY-MM-DD — НАЧАЛО периода (week: понедельник)
+	// CoverageDays — сколько дней периода попало в окно вызова (1..7), заполняет Source.
+	CoverageDays int
+	// WindowD1/WindowD2 — окно вызова, которым получено текущее значение строки.
+	WindowD1 string
+	WindowD2 string
+
+	Balance      num `json:"balance"`
+	BalancePrice num `json:"balance_price"`
+	AvgPrice     num `json:"avg_price"`
+	AvgSalePrice num `json:"avg_sale_price"`
+
+	Items            num `json:"items"`
+	ItemsWithSells   num `json:"items_with_sells"`
+	Brands           num `json:"brands"`
+	BrandsWithSells  num `json:"brands_with_sells"`
+	Sellers          num `json:"sellers"`
+	SellersWithSells num `json:"sellers_with_sells"`
+
+	Sales            num `json:"sales"` // потоки за период (суммировать по окну можно)
+	SalesEstimated   num `json:"sales_estimated"`
+	Revenue          num `json:"revenue"`
+	RevenueEstimated num `json:"revenue_estimated"`
+
+	Comments num `json:"comments"` // дробное среднее, НЕ счётчик
+	Rating   num `json:"rating"`
+
+	// Raw — исходный JSON строки.
+	Raw json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON декодирует бакет и сохраняет исходный JSON в Raw.
+func (r *CategoryDailyRow) UnmarshalJSON(b []byte) error {
+	type alias CategoryDailyRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*r = CategoryDailyRow(a)
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// CategorySellerRow — продавец из топа категории (POST /category/sellers),
+// 28д-агрегат «на snapshot_date». Зерно: raw.ozon_mpstats_category_sellers
+// (PK category_path, snapshot_date, seller_id).
+//
+// Ручка отдаёт ровно 200 строк при любом теле — кап сервера, total/startRow/
+// endRow в конверте НЕТ; summary (4 граф-серии) — агрегат ТОП-200, не всей
+// категории, не хранится. Скоуп строки — категория (гипотеза по контракту/
+// WB-прецеденту; живой пробой не доказан). graph-серии — только в Raw.
+type CategorySellerRow struct {
+	// CategoryPath — входной path запроса (нормализованный), заполняет Source.
+	CategoryPath string
+	// SnapshotDate — d2 вызова, заполняет Source.
+	SnapshotDate string
+
+	Position        num    `json:"position"` // ранг по revenue за окно среди топ-200
+	SellerID        int64  `json:"-"`        // id продавца Ozon: число или строка (заполняет UnmarshalJSON)
+	SellerIDPresent bool   `json:"-"`        // id присутствовал в JSON (null/отсутствие → false)
+	Name            string `json:"name"`
+	OGRN            string `json:"ogrn"` // 13 (ЮЛ) / 15 (ИП) цифр; "" = нет данных
+
+	Items                  num `json:"items"` // счётчики категории, снапшот
+	ItemsWithSells         num `json:"items_with_sells"`
+	ItemsWithSellsPercent  num `json:"items_with_sells_percent"`
+	Brands                 num `json:"brands"`
+	BrandsWithSells        num `json:"brands_with_sells"`
+	BrandsWithSellsPercent num `json:"brands_with_sells_percent"`
+
+	Sales            num `json:"sales"` // потоки за окно
+	SalesEstimated   num `json:"sales_estimated"`
+	Revenue          num `json:"revenue"`
+	RevenueEstimated num `json:"revenue_estimated"`
+
+	SalesPerItemsAverage            num `json:"sales_per_items_average"`
+	SalesPerItemsWithSellsAverage   num `json:"sales_per_items_with_sells_average"`
+	RevenuePerItemsAverage          num `json:"revenue_per_items_average"`
+	RevenuePerItemsWithSellsAverage num `json:"revenue_per_items_with_sells_average"`
+
+	Balance      num `json:"balance"`       // снапшот остатков В КАТЕГОРИИ
+	BalancePrice num `json:"balance_price"` // снапшот, в категории
+	AvgPrice     num `json:"avg_price"`
+	Rating       num `json:"rating"`   // live 0..5; в примере спеки 485.27
+	Comments     num `json:"comments"` // дробное среднее, НЕ счётчик
+
+	// Raw — исходный JSON строки (graph, graph_revenue,
+	// graph_sales_estimated, graph_revenue_estimated — 4 массива).
+	Raw json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON декодирует строку и сохраняет id отдельно: MPStats может
+// прислать id числом или строкой; null/отсутствие id — контрактный дрейф,
+// который Source отвергает (нельзя молча превращать в 0).
+func (r *CategorySellerRow) UnmarshalJSON(b []byte) error {
+	type alias CategorySellerRow
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	var probe struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return err
+	}
+	*r = CategorySellerRow(a)
+	if len(probe.ID) > 0 && string(probe.ID) != "null" {
+		var n num
+		if err := n.UnmarshalJSON(probe.ID); err != nil {
+			return err
+		}
+		r.SellerID = n.Int64()
+		r.SellerIDPresent = true
+	}
+	r.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// CategoryFocus — категория фокус-набора C3: путь + вес Σrevenue связей
+// последнего среза моста. Вес — ЭВРИСТИКА ВЫБОРА набора (кап max_categories),
+// НЕ хранимая метрика (эталон mpstats.CategoryFocus). Σrevenue связей
+// категории = выручка категории за окно моста (проба: 10 804 210 345 при
+// Σpercent 99.99), поэтому вес честный; list.revenue справочника несравним
+// (×2.0–2.6 — другое внутреннее окно).
+type CategoryFocus struct {
+	Path   string
+	Weight float64
+
+	// FromAllowlist — категория добавлена category_allowlist, а не вошла в
+	// топ по весу моста: Weight=0, качается теми же ручками C3.
+	FromAllowlist bool
+}
+
 // NichePage — обложка одной страницы /niche/list.
 type NichePage struct {
 	Rows  []NicheRow
@@ -430,6 +768,27 @@ type Source interface {
 	// (POST /niche/keywords). Ручка отдаёт до капа 5000 queries, total/
 	// пагинации нет — 1 запрос на нишу.
 	NicheKeywords(ctx context.Context, nicheID int64, d1, d2 string) ([]NicheKeywordRow, error)
+
+	// CategoryList возвращает плоский справочник категорий Ozon
+	// (POST /category/list, без параметров: d1/d2 ручка не принимает).
+	CategoryList(ctx context.Context) ([]CategoryRow, error)
+
+	// CategoryNiches возвращает полный набор ниш категории path с долями
+	// вклада за [d1, d2] (POST /category/niches). path нормализуется
+	// (NormalizeCategoryPath); пустой path — ошибка до HTTP.
+	CategoryNiches(ctx context.Context, path, d1, d2 string) ([]CategoryNicheRow, error)
+
+	// CategoryByDate возвращает недельные бакеты категории path за [d1, d2]
+	// (POST /category/by_date). groupBy для категорийного контура — только
+	// CategoryGroupByWeek (связывающее решение O4): значение опции
+	// mpstats.group_by сюда не протекает. Source сам заполняет CoverageDays/
+	// WindowD1/WindowD2.
+	CategoryByDate(ctx context.Context, path, d1, d2, groupBy string) ([]CategoryDailyRow, error)
+
+	// CategorySellers возвращает топ-200 продавцов категории path за [d1, d2]
+	// (POST /category/sellers). data == nil или > CategorySellersCap строк —
+	// ошибка (дрейф капа), строка без id — ошибка.
+	CategorySellers(ctx context.Context, path, d1, d2 string) ([]CategorySellerRow, error)
 }
 
 // Writer — интерфейс персистенции (ISP: только то, что зовёт Downloader.Run).
@@ -460,6 +819,47 @@ type Writer interface {
 	// соответствовать (проверка в репозитории). Пустой (после dedup) набор
 	// не делает DELETE — снапшот не затирается.
 	SaveNicheKeywords(ctx context.Context, nicheID int64, snapshotDate string, rows []NicheKeywordRow) (int, error)
+
+	// SaveCategories upsert-ит справочник категорий (снимок «последний срез»;
+	// одна транзакция на все чанки — иначе частичная запись обновит updated_at
+	// и TTL сочтёт справочник свежим).
+	SaveCategories(ctx context.Context, rows []CategoryRow) (int, error)
+
+	// CategoriesFreshSince сообщает, обновлялся ли справочник категорий после t.
+	CategoriesFreshSince(ctx context.Context, t time.Time) (bool, error)
+
+	// CountCategories возвращает число путей последнего среза справочника
+	// (база shrink-гарда; мёртвые пути прошлых переименований не считаются).
+	CountCategories(ctx context.Context) (int, error)
+
+	// LoadCategoryPaths возвращает пути последнего среза справочника
+	// (словарь предков моста и сверки фокус-набора).
+	LoadCategoryPaths(ctx context.Context) ([]string, error)
+
+	// LoadNichePaths возвращает id→путь ниш справочника. Запрошенные, но
+	// отсутствующие id получают пустую запись (Downloader считает это ошибкой).
+	LoadNichePaths(ctx context.Context, ids []int64) (map[int64]string, error)
+
+	// LoadFocusCategories возвращает фокус-набор C3: per-category ПОСЛЕДНИЙ
+	// срез моста, вес Σrevenue связей, сортировка по весу desc, cap limit.
+	LoadFocusCategories(ctx context.Context, limit int) ([]CategoryFocus, error)
+
+	// SaveCategoryNiches заменяет срез моста (categoryPath, snapshotDate):
+	// DELETE + INSERT в одной транзакции. Строки обязаны соответствовать
+	// области; дубликат niche_id — ошибка; пустой (после dedup) набор не
+	// делает DELETE — срез не затирается.
+	SaveCategoryNiches(ctx context.Context, categoryPath, snapshotDate string, rows []CategoryNicheRow) (int, error)
+
+	// SaveCategoryDaily upsert-ит недельные бакеты категорий с guard'ом
+	// «не уменьшать покрытие» (строки с coverage_days <= 0 пропускаются).
+	// Возвращает RowsAffected (строки, реально затронутые в БД).
+	SaveCategoryDaily(ctx context.Context, rows []CategoryDailyRow) (int, error)
+
+	// SaveCategorySellers заменяет срез продавцов области
+	// (category_path, snapshot_date): DELETE + INSERT в одной транзакции
+	// (повторный прогон той же даты не оставляет >200 строк при сдвиге топ-200).
+	// Все строки вызова — одна область; дубликат seller_id — ошибка.
+	SaveCategorySellers(ctx context.Context, rows []CategorySellerRow) (int, error)
 
 	// SaveRun пишет журнал прогона (mpstats_ozon_runs).
 	SaveRun(ctx context.Context, log RunLog) error
@@ -496,6 +896,28 @@ type DownloadOptions struct {
 	// по TTL (CLI --refresh-niches).
 	RefreshNiches bool
 
+	// MaxCategories — кап фокус-набора C3 по весу Σrevenue связей моста
+	// (default 200, как у WB).
+	MaxCategories int
+
+	// CategoriesTTLDays — перекачка справочника категорий, если он старше
+	// (default 7). У моста категория→ниши TTL НЕТ: срез пишется каждый прогон.
+	CategoriesTTLDays int
+
+	// RefreshCategories — принудительная перекачка справочника категорий даже
+	// при свежем по TTL (CLI --refresh-categories).
+	RefreshCategories bool
+
+	// CategoryAllowlist — дополнительные пути категорий фокуса C3 поверх топа
+	// по весу моста. Пути добавляются В КОНЕЦ с Weight=0 и всегда входят в
+	// область моста (иначе у категории нет знаменателя доли).
+	CategoryAllowlist []string
+
+	// LimitCategories — смоук-кап (CLI --limit-categories): обрезает область
+	// моста до первых N путей после сортировки и фокус C3 до первых N.
+	// 0 = без капа (обычный прогон); max_categories при этом не меняется.
+	LimitCategories int
+
 	// Phases — набор фаз прогона (как у WB). Нулевое значение = полный набор.
 	Phases PhaseSet
 
@@ -514,6 +936,13 @@ type DownloadResult struct {
 	ItemRows      int  // строк товаров ниши
 	SellerRows    int  // строк продавцов ниши
 	KeywordRows   int  // строк поисковых запросов ниши (после top-N и dedup)
+
+	// Категорийный контур O4 (фазы C1–C3).
+	CategoryRows       int  // строк справочника категорий (0, если TTL-скип)
+	CategoriesFresh    bool // справочник категорий был свеж по TTL
+	CategoryNicheRows  int  // строк моста категория→ниши (записанных)
+	CategoryDailyRows  int  // строк недельных бакетов (RowsAffected в БД)
+	CategorySellerRows int  // строк продавцов категорий (RowsAffected в БД)
 
 	// PhasesDisabled — отключённые набором фазы (--phases / mpstats.phases).
 	PhasesDisabled []string
@@ -547,7 +976,14 @@ type RunLog struct {
 	ItemRows       int
 	SellerRows     int
 	KeywordRows    int
-	Errors         int
-	Status         string // ok | errors | failed (errors = прогон дошёл, но были ошибки ниш)
-	Error          string
+	// Категорийный контур O4 (порядок = порядок колонок журнала:
+	// categories_rows, niche_category_rows, category_daily_rows,
+	// category_seller_rows — между keyword_rows и errors).
+	CategoryRows       int
+	CategoryNicheRows  int
+	CategoryDailyRows  int
+	CategorySellerRows int
+	Errors             int
+	Status             string // ok | errors | failed (errors = прогон дошёл, но были ошибки ниш)
+	Error              string
 }

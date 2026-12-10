@@ -1,8 +1,9 @@
-# MPStats Ozon Niche Benchmark v2 — этапы O1–O3
+# MPStats Ozon Niche Benchmark v2 — этапы O1–O4
 
 Рыночный бенчмарк **ниш Ozon** из внешней аналитики MPStats.io
 (REST `analytics/v1/oz`). Зеркало WB-контура `download-mpstats-wb-subject-v2`,
-но на Ozon-спеках: `/niche/*` вместо `/subject/*`.
+но на Ozon-спеках: `/niche/*` вместо `/subject/*`, категорийный контур O4 —
+`/category/list|niches|by_date|sellers`.
 
 ## Что пишет
 
@@ -17,9 +18,13 @@
 | `raw.ozon_mpstats_niche_items` | `POST /niche/items` | топ товаров на `snapshot_date` |
 | `raw.ozon_mpstats_niche_sellers` | `POST /niche/sellers` | топ-200 продавцов на `snapshot_date` |
 | `raw.ozon_mpstats_niche_keywords` | `POST /niche/keywords` | топ-`top_keywords` фраз на `snapshot_date`; снапшот той же даты заменяется целиком |
+| `raw.ozon_mpstats_categories` | `POST /category/list` | справочник категорий, «последний срез» + TTL; ключ — путь, числового id нет |
+| `raw.ozon_mpstats_niche_categories` | `POST /category/niches` | мост категория→ниши: все ниши с долями вклада, история по `snapshot_date` |
+| `raw.ozon_mpstats_category_daily` | `POST /category/by_date` | недельные бакеты категории (`coverage_days` + `window_*`, upsert не уменьшает покрытие) |
+| `raw.ozon_mpstats_category_sellers` | `POST /category/sellers` | топ-200 продавцов категории на `snapshot_date` (replace области) |
 | `raw.ozon_mpstats_runs` | журнал прогона | полнота среза, машинно проверяемая |
 
-## Семантика
+## Семантика ниш
 
 - **fbs НЕ передаётся** (решение владельца 09.12): на Ozon FBO-данные настоящие,
   `fbs=1` — норма только WB.
@@ -75,6 +80,67 @@
 - Мост `niche_subjects` не мержит домены: это связь по общему ключу
   `subject_id` (`public.cards.subject_id` в WB-базе); кросс-БД join не нужен.
 
+## Категорийный контур O4
+
+Четыре фазы: `categories_list` → `niche_categories` → `category_daily` +
+`category_sellers` (пара окна доли не разлучается — резолвер fail-fast).
+
+- **C1 `categories_list`** — `/category/list`, плоский справочник из 6303
+  путей (проба 10.12). Числового id нет: ключ — `category_path`; переименование
+  = новый путь, старый остаётся «мёртвым» (выборки только по
+  `MAX(snapshot_date)`). TTL `categories_ttl_days` (default 7, по `updated_at`);
+  `--refresh-categories` — принудительно. Гарды: пустой ответ / все пути
+  пустые / сокращение >50% против прошлого среза — ошибка и **никакой записи**
+  (частичный ответ не затирает словарь).
+- **C2 `niche_categories`** — мост категория→ниши. Область = **все
+  предки-префиксы путей фокуса ниш, присутствующие в справочнике** (сам путь
+  ниши — всегда) **∪ `category_allowlist`** (обязательно: иначе у категории нет
+  знаменателя доли). Для ниш 7530/7545 это ровно **7 путей** (проба); каждый
+  allowlist-путь добавляет один. TTL у моста **нет**: срез на `d2` пишется
+  каждый прогон (история — по `snapshot_date`; повторный прогон той же даты
+  заменяет срез атомарно). Ручка возвращает **все ниши категории с долями
+  вклада** (28…303 строки на путь — зависит от ширины), Σ`revenue` строк =
+  выручка категории за окно, Σ`revenue_percent` ≈ 100. Метрики строки
+  **привязаны к запрошенному path**: одна ниша в разных категориях имеет разный
+  `revenue` — `sum()` по `niche_id` между категориями **запрещён** (COMMENT).
+  Дубли `niche_id` и пустой ответ — ошибка прогона (срез не заменяется).
+- **C3 `category_daily` + `category_sellers`** — фокус = топ
+  `max_categories` (default 200) по Σ`revenue` связей моста **этого** прогона
+  (иначе — последний срез из БД), `category_allowlist` добавляется в конец с
+  `Weight=0`. `--limit-categories N` (смоук) обрезает и область моста, и фокус.
+
+Недельные бакеты `category_daily` (`groupBy` жёстко `week` — связывающее
+решение O4; `mpstats.group_by` сюда не протекает):
+
+- Бакеты выровнены по **понедельникам**; значения бакета **клипаются окном
+  `[d1,d2]`** (проба: ведущий бакет 20.34 млрд → 7.67 млрд при сдвиге `d1`).
+  Поэтому храним `coverage_days` (1..7) и `window_d1/window_d2` (окно, давшее
+  текущее значение); фактический диапазон = `[GREATEST(period_date, window_d1),
+  LEAST(period_date+6, window_d2)]`.
+- Upsert **не уменьшает покрытие** (`WHERE EXCLUDED.coverage_days >=
+  существующего`): ежедневный скользящий `d1` не превращает сохранённую неделю
+  в огрызок. Равное покрытие перезаписывается (коррекции API), меньшее —
+  игнорируется. Backfill старым окном на непустой таблице молча игнорируется —
+  только чистая таблица или ручной `DELETE`.
+- **Знаменатель 28-дневной доли — НЕ эта таблица и НЕ `list.revenue`, а
+  Σ`revenue` моста того же `(category_path, snapshot_date)`.** Накопленная
+  `category_daily` намеренно хранит полные недели: Σ по окну = 27 + ISODOW(d1)
+  дней (29..34), а не 28. Σ бакетов **сырого ответа** одного вызова = выручка
+  окна до рубля (проверено: 54 870 779 870). `list.revenue` ×2.0–2.6 — другое
+  внутреннее окно.
+- `sales`/`revenue` — потоки (суммировать по окну можно), `items`/`balance`/
+  `avg_price`/`rating` — снапшот-на-период. Чистый недельный ряд —
+  `coverage_days = 7`; смешивать строки с разным покрытием в одну сумму нельзя.
+  У 3 новейших недель `estimated=0` — оценка не готова, не ноль-метрика.
+
+`category_sellers`: ровно **200** строк (кап сервера; `total` в конверте нет),
+`summary` не хранится (агрегат топ-200, не всей категории). Запись — **replace
+области** `(category_path, snapshot_date)` (DELETE+INSERT в одной транзакции):
+повторный прогон той же даты не оставляет >200 строк при сдвиге топ-200.
+`ogrn` пустой = нет данных (15/200), не уникален. Скоуп строки — категория
+(гипотеза по контракту/WB-прецеденту, одной пробой не доказан): до
+подтверждения «долю в категории» как проверенный факт не публиковать.
+
 ## Справочник ниш (TTL)
 
 `mpstats.niches_ttl_days` (default 7): если `raw.ozon_mpstats_niches`
@@ -89,7 +155,13 @@
 `ok` — без ошибок; `errors` — прогон дошёл, но были ошибки ниш
 (`errors > 0`, exit 1); `failed` — прогон прерван (квота/сеть/отмена ctx),
 текст причины в `error`. Счётчики строк: `bridge_rows`, `daily_rows`,
-`item_rows`, `seller_rows`, `keyword_rows` (записанное топ-N число фраз).
+`item_rows`, `seller_rows`, `keyword_rows` (записанное топ-N число фраз),
+а также O4: `categories_rows`, `niche_category_rows`, `category_daily_rows`,
+`category_seller_rows`. `category_daily_rows` — **RowsAffected** (строки,
+реально затронутые в БД): на первом прогоне окна совпадает с выкачанным,
+далее ≤ выкачанного (строки с меньшим покрытием отклоняются WHERE-условием).
+`categories_rows = 0` при TTL-скипе справочника — это норма (второй прогон
+той же даты без `--refresh-categories`).
 
 Схема выбрана осознанно: журнал лежит в `raw` рядом с фактами (зеркало
 WB-ветки `mpstats_runs` в `public`), хотя канон poncho-oz отводит журналы
@@ -101,7 +173,11 @@ WB-ветки `mpstats_runs` в `public`), хотя канон poncho-oz отв�
 Один токен на WB и Ozon. Ozon-ветка жжёт свой пул `ozon_external`
 (10 000/день) — с WB-прогоном за квоту не конкурирует.
 Справочник ниш (4 377) ≈ 9 страниц; 2 фокус-ниши ≈ 12 запросов
-(8 O1 + 2 продавцов + 2 keywords).
+(8 O1 + 2 продавцов + 2 keywords). Категорийный блок O4 при N путях области:
+1 (справочник категорий, TTL) + 3N (мост + daily + sellers). Сегодня N = 7
+(предки ниш 7530/7545) → **22 запроса** (мост по 17–20 с ≈ 2 мин); при
+`max_categories = 200` — 601 запрос (6% суточной квоты, ~3 ч). `catchup`-прогон
+дополнительно тянет справочник ниш (~9 страниц) и 2 `NicheInfo` ≈ 33 запроса.
 
 ## Запуск
 
@@ -128,6 +204,16 @@ go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
 # принудительно перекачать справочник ниш мимо TTL
 go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
   --config cmd/data-downloaders/download-mpstats-ozon-niche-v2/config.yaml --refresh-niches
+
+# O4: смоук категорийного контура (первые 2 пути моста и фокуса)
+go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
+  --config cmd/data-downloaders/download-mpstats-ozon-niche-v2/config.yaml \
+  --phases catchup --limit-categories 2 --refresh-categories
+
+# O4: доп. категория фокуса (повторяемый флаг, добавляется к yaml)
+go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
+  --config cmd/data-downloaders/download-mpstats-ozon-niche-v2/config.yaml \
+  --allow-category "Одежда/Женская одежда"
 ```
 
 Прод — `run-mpstats-ozon-niche-v2.sh` на VPS2 (креды Ozon-БД из
@@ -139,9 +225,16 @@ go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
 `niche_keywords`, `categories_list`, `niche_categories`, `category_daily`,
 `category_sellers`, `keyword_frequency`, `item_keywords`. В O1–O3 исполняются
 нишевые фазы (`niches_by_date`, `niche_items`, `niche_sellers`,
-`niche_keywords`); остальные — O4–O5. Зашитые наборы `catchup` и `positions`
-скипают `niche_keywords`; `nofocus`/`nocategories` — исполняют (это их
-заявленная семантика «всё, кроме категорий/фокуса»; зафиксировано тестом).
+`niche_keywords`), в O4 — категорийные (`categories_list`, `niche_categories`,
+`category_daily`, `category_sellers`); `keyword_frequency`/`item_keywords` —
+O5. Зашитые наборы `catchup` и `positions` скипают `niche_keywords`;
+`nofocus`/`nocategories` — исполняют (это их заявленная семантика «всё, кроме
+категорий/фокуса»; зафиксировано тестом).
+
+Набор `catchup` = **ровно C-блок O4** (все 4 категорийные фазы, нишевые
+скипнуты) — после O4 он реально качает категории; прод-дефолт остаётся
+`niches_only` до приёмки и первого ручного прод-прогона (включает владелец,
+крон-скрипт не меняется).
 
 Квота и срез: `top_keywords` (default 1000) задаётся в `mpstats` обоих yaml
 и флагом `--top-keywords`; топ режется по `count` локально (порядок ручки
@@ -156,3 +249,12 @@ go run ./cmd/data-downloaders/download-mpstats-ozon-niche-v2 \
 `mpstats.niche_allowlist` — список `niche_id`. Пусто = только справочник.
 Текущий состав (09.12, зимний ассортимент): 7530 (жен. куртки/пуховики),
 7545 (муж.). Расширяется правкой списка без изменения кода.
+
+## Фокус категорий (O4)
+
+`mpstats.max_categories` (default 200) — кап фокуса C3 по весу Σ`revenue`
+связей моста. `mpstats.category_allowlist` — доп. пути категорий: добавляются
+в конец с `Weight=0` (флагами `--allow-category <path>`, повторяемый; CLI
+дополняет yaml). `--limit-categories N` — смоук: обрезает и область моста, и
+фокус. Пути нормализуются (пробелы вокруг `/` схлопываются); путь вне
+`/category/list` не отбрасывается — предупреждение в лог.

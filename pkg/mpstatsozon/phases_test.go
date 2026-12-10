@@ -111,3 +111,71 @@ func TestBuiltinPhaseSets_KeywordGate(t *testing.T) {
 		}
 	}
 }
+
+// TestResolvePhases_ProdCatchup — прод-наборы (download-mpstats-ozon-niche-v2-PG.yaml):
+// catchup = ровно C-блок O4 (4 категорийные фазы включены, нишевые скипнуты),
+// niches_only = 4 категорийные фазы скипнуты. Наборы дублируются здесь
+// литералами осознанно: тест фиксирует контракт yaml до его правки.
+func TestResolvePhases_ProdCatchup(t *testing.T) {
+	prodSets := map[string][]string{
+		"catchup": {"niches_by_date", "niche_items", "niche_sellers", "niche_keywords",
+			"keyword_frequency", "item_keywords"},
+		"niches_only": {"categories_list", "niche_categories", "category_daily",
+			"category_sellers", "keyword_frequency", "item_keywords"},
+	}
+	cBlock := []Phase{PhaseCategoriesList, PhaseNicheCategories, PhaseCategoryDaily, PhaseCategorySellers}
+	nichePhases := []Phase{PhaseNichesByDate, PhaseNicheItems, PhaseNicheSellers, PhaseNicheKeywords}
+
+	ps, err := ResolvePhases("", "catchup", prodSets)
+	if err != nil {
+		t.Fatalf("catchup: %v", err)
+	}
+	if ps.Label() != "catchup" {
+		t.Errorf("label = %q, want catchup", ps.Label())
+	}
+	for _, p := range cBlock {
+		if ps.Skip(p) {
+			t.Errorf("catchup: C-фаза %s скипнута, want исполняется", p)
+		}
+	}
+	for _, p := range nichePhases {
+		if !ps.Skip(p) {
+			t.Errorf("catchup: нишевая фаза %s не скипнута", p)
+		}
+	}
+
+	ps, err = ResolvePhases("", "niches_only", prodSets)
+	if err != nil {
+		t.Fatalf("niches_only: %v", err)
+	}
+	for _, p := range cBlock {
+		if !ps.Skip(p) {
+			t.Errorf("niches_only: C-фаза %s не скипнута (категорийный запрос в прод-дефолте)", p)
+		}
+	}
+	for _, p := range nichePhases {
+		if ps.Skip(p) {
+			t.Errorf("niches_only: нишевая фаза %s скипнута", p)
+		}
+	}
+
+	// Зашитые наборы обязаны совпадать с прод-литералами (catchup — C-блок).
+	for name, wantSkip := range map[string][]Phase{
+		"catchup": nichePhases,
+	} {
+		builtin, err := ResolvePhases(name, "", nil)
+		if err != nil {
+			t.Fatalf("%s (builtin): %v", name, err)
+		}
+		for _, p := range wantSkip {
+			if !builtin.Skip(p) {
+				t.Errorf("builtin %s: фаза %s не скипнута", name, p)
+			}
+		}
+		for _, p := range cBlock {
+			if builtin.Skip(p) {
+				t.Errorf("builtin %s: C-фаза %s скипнута", name, p)
+			}
+		}
+	}
+}

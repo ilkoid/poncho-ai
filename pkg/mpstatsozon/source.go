@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/ilkoid/poncho-ai/pkg/mpstats"
 )
@@ -230,6 +232,223 @@ func (s *RESTSource) NicheKeywords(ctx context.Context, nicheID int64, d1, d2 st
 		(*resp.Queries)[i].PeriodEnd = d2
 	}
 	return *resp.Queries, nil
+}
+
+// CategorySellersCap — кап ручки /category/sellers: ровно 200 строк при любом
+// теле (проба 10.12: тело {} вернуло ровно 200; total/startRow/endRow в
+// конверте НЕТ). Единственный кап контура: 201..500 строк не проходят Source
+// и не отбрасываются молча Downloader'ом.
+const CategorySellersCap = 200
+
+// CategoryGroupByWeek — гранулярность /category/by_date для категорийного
+// контура (связывающее решение O4): week + механизм coverage_days/window_*. WB
+// для той же ручки использует day; смена значения здесь меняет семантику
+// накопленных бакетов — только отдельным решением.
+const CategoryGroupByWeek = "week"
+
+// NormalizeCategoryPath нормализует путь категории: TrimSpace каждого сегмента,
+// склейка «/», схлопывание пустых сегментов. Нужна из-за дрейфа: /niche/list
+// отдаёт «Одежда / Женская одежда / …», /category/list — «Одежда/Женская
+// одежда/…» (без нормализации совпадают 3 пути из 4377, проба 10.12). Регистр
+// не меняется: сравнение без регистра — там, где это нужно (дедуп).
+func NormalizeCategoryPath(p string) string {
+	parts := strings.Split(p, "/")
+	out := make([]string, 0, len(parts))
+	for _, s := range parts {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, "/")
+}
+
+// CategoryList выкачивает плоский справочник категорий Ozon (POST
+// /category/list). Параметров нет (fbs/currency/date не передаём — связывающее
+// решение O4: d1/d2 ручка не принимает, окно метрик внутреннее). Ответ —
+// плоский массив; null/отсутствие — контрактный дрейф (не молчаливые 0 строк).
+func (s *RESTSource) CategoryList(ctx context.Context) ([]CategoryRow, error) {
+	var wire *[]json.RawMessage
+	if err := s.sinplePost(ctx, "/category/list", url.Values{}, json.RawMessage(`{}`), &wire); err != nil {
+		return nil, fmt.Errorf("category/list: %w", err)
+	}
+	if wire == nil {
+		return nil, fmt.Errorf("category/list: ответ не массив — контракт ручки изменился")
+	}
+	out := make([]CategoryRow, 0, len(*wire))
+	for _, raw := range *wire {
+		var row CategoryRow
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return nil, fmt.Errorf("category/list: decode row: %w", err)
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+// CategoryNiches возвращает полный набор ниш категории path с долями вклада за
+// [d1, d2] (POST /category/niches, плоский массив). path нормализуется; пустой
+// — ошибка до HTTP. Каждой строке Source заполняет CategoryPath, SnapshotDate
+// (= d2 — область замены снапшота в репозитории) и PeriodStart/PeriodEnd; Rank
+// назначает Downloader после локальной сортировки. Строка без id (id <= 0) —
+// контрактный дрейф: ошибка, а не молчаливая запись.
+func (s *RESTSource) CategoryNiches(ctx context.Context, path, d1, d2 string) ([]CategoryNicheRow, error) {
+	path = NormalizeCategoryPath(path)
+	if path == "" {
+		return nil, fmt.Errorf("category/niches: пустой path")
+	}
+	q := url.Values{
+		"path": {path},
+		"d1":   {d1},
+		"d2":   {d2},
+	}
+	var wire []json.RawMessage
+	if err := s.sinplePost(ctx, "/category/niches", q, json.RawMessage(`{}`), &wire); err != nil {
+		return nil, fmt.Errorf("category/niches %s: %w", path, err)
+	}
+	if wire == nil {
+		return nil, fmt.Errorf("category/niches %s: ответ не массив — контракт ручки изменился", path)
+	}
+	out := make([]CategoryNicheRow, 0, len(wire))
+	for _, raw := range wire {
+		var row CategoryNicheRow
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return nil, fmt.Errorf("category/niches %s: decode row: %w", path, err)
+		}
+		if row.NicheID <= 0 {
+			return nil, fmt.Errorf("category/niches %s: строка без id (name=%q) — контракт ручки изменился",
+				path, row.Name)
+		}
+		row.CategoryPath = path
+		row.SnapshotDate = d2
+		row.PeriodStart, row.PeriodEnd = d1, d2
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+// CategoryByDate возвращает недельные бакеты категории path за [d1, d2]
+// (POST /category/by_date, groupBy — только CategoryGroupByWeek; иное значение
+// — ошибка, а не молчаливая подмена). Source САМ заполняет CategoryPath,
+// WindowD1/WindowD2 и CoverageDays = |[period, period+6] ∩ [d1,d2]| — ключи
+// строк обязаны быть заполнены до записи (пустые репозиторий пропустит);
+// неразобранный period — контрактный дрейф (ошибка, не пустой ключ).
+func (s *RESTSource) CategoryByDate(ctx context.Context, path, d1, d2, groupBy string) ([]CategoryDailyRow, error) {
+	path = NormalizeCategoryPath(path)
+	if path == "" {
+		return nil, fmt.Errorf("category/by_date: пустой path")
+	}
+	if groupBy != CategoryGroupByWeek {
+		return nil, fmt.Errorf("category/by_date %s: groupBy=%q — категорийный контур поддерживает только %q (связывающее решение O4)",
+			path, groupBy, CategoryGroupByWeek)
+	}
+	q := url.Values{
+		"path":    {path},
+		"groupBy": {groupBy},
+		"d1":      {d1},
+		"d2":      {d2},
+	}
+	var wire []json.RawMessage
+	if err := s.sinplePost(ctx, "/category/by_date", q, json.RawMessage(`{}`), &wire); err != nil {
+		return nil, fmt.Errorf("category/by_date %s: %w", path, err)
+	}
+	if wire == nil {
+		return nil, fmt.Errorf("category/by_date %s: ответ не массив — контракт ручки изменился", path)
+	}
+	out := make([]CategoryDailyRow, 0, len(wire))
+	for _, raw := range wire {
+		var row CategoryDailyRow
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return nil, fmt.Errorf("category/by_date %s: decode row: %w", path, err)
+		}
+		coverage, err := categoryCoverageDays(row.PeriodDate, d1, d2)
+		if err != nil {
+			return nil, fmt.Errorf("category/by_date %s: %w", path, err)
+		}
+		row.CategoryPath = path
+		row.WindowD1, row.WindowD2 = d1, d2
+		row.CoverageDays = coverage
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+// categoryCoverageDays — число дней пересечения [period, period+6] (недельный
+// бакет) с окном [d1, d2] (включительно). Единственное место расчёта
+// покрытия: Downloader значения не пересчитывает. Формула пиннится тестом;
+// неразобранная дата — ошибка (пустой ключ молча пропал бы на записи).
+func categoryCoverageDays(period, d1, d2 string) (int, error) {
+	p, err := time.Parse("2006-01-02", period)
+	if err != nil {
+		return 0, fmt.Errorf("период %q не разобран (YYYY-MM-DD): %w", period, err)
+	}
+	w1, err := time.Parse("2006-01-02", d1)
+	if err != nil {
+		return 0, fmt.Errorf("d1 %q не разобран: %w", d1, err)
+	}
+	w2, err := time.Parse("2006-01-02", d2)
+	if err != nil {
+		return 0, fmt.Errorf("d2 %q не разобран: %w", d2, err)
+	}
+	start, end := p, p.AddDate(0, 0, 6) // week: [period, period+6]
+	if start.Before(w1) {
+		start = w1
+	}
+	if end.After(w2) {
+		end = w2
+	}
+	days := int(end.Sub(start).Hours()/24) + 1
+	if days < 0 {
+		return 0, nil
+	}
+	return days, nil
+}
+
+// CategorySellers возвращает топ-200 продавцов категории path за [d1, d2]
+// (POST /category/sellers, тело {}). Конверт {data, summary}; summary (4
+// граф-серии агрегата топ-200) не декодируется и не хранится. data == nil —
+// контрактный дрейф; > CategorySellersCap строк — ошибка сразу здесь (иначе
+// 201..500 строк прошли бы Source и молча отбросились Downloader'ом); строка
+// без id — ошибка. Source заполняет CategoryPath и SnapshotDate = d2.
+func (s *RESTSource) CategorySellers(ctx context.Context, path, d1, d2 string) ([]CategorySellerRow, error) {
+	path = NormalizeCategoryPath(path)
+	if path == "" {
+		return nil, fmt.Errorf("category/sellers: пустой path")
+	}
+	q := url.Values{
+		"path": {path},
+		"d1":   {d1},
+		"d2":   {d2},
+	}
+	var env struct {
+		Data *[]json.RawMessage `json:"data"`
+	}
+	if err := s.sinplePost(ctx, "/category/sellers", q, json.RawMessage(`{}`), &env); err != nil {
+		return nil, fmt.Errorf("category/sellers %s: %w", path, err)
+	}
+	if env.Data == nil {
+		return nil, fmt.Errorf("category/sellers %s: ответ без data — контракт ручки изменился", path)
+	}
+	if len(*env.Data) > CategorySellersCap {
+		return nil, fmt.Errorf("category/sellers %s: %d строк при капе %d — контракт ручки изменился",
+			path, len(*env.Data), CategorySellersCap)
+	}
+	out := make([]CategorySellerRow, 0, len(*env.Data))
+	for _, raw := range *env.Data {
+		var row CategorySellerRow
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return nil, fmt.Errorf("category/sellers %s: decode row: %w", path, err)
+		}
+		if !row.SellerIDPresent || row.SellerID < 0 {
+			return nil, fmt.Errorf("category/sellers %s: строка без id (position=%d) — контракт ручки изменился",
+				path, row.Position.Int64())
+		}
+		row.CategoryPath = path
+		row.SnapshotDate = d2
+		out = append(out, row)
+	}
+	return out, nil
 }
 
 // sinplePost — POST с телом любого типа через клиент MPStats.

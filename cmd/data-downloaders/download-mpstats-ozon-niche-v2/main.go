@@ -1,10 +1,13 @@
 // download-mpstats-ozon-niche-v2 — рыночный бенчмарк ниши Ozon из внешней
-// аналитики MPStats.io (REST analytics/v1/oz), этапы O1–O3 (09.12, зеркало
+// аналитики MPStats.io (REST analytics/v1/oz), этапы O1–O4 (09–10.12, зеркало
 // download-mpstats-wb-subject-v2): справочник ниш (/niche/list), карточка
 // ниши с мостом к нашим WB-предметам (/niche/{id} → wb_subjects), агрегаты
-// ниши (/niche/by_date), топ-товаров (/niche/items), продавцов (/niche/sellers)
-// и поисковые запросы (/niche/keywords) за окно 28д по фокус-набору ниш
-// (mpstats.niche_allowlist)
+// ниши (/niche/by_date), топ-товаров (/niche/items), продавцов (/niche/sellers),
+// поисковые запросы (/niche/keywords) за окно 28д по фокус-набору ниш
+// (mpstats.niche_allowlist), а также категорийный контур O4: справочник
+// категорий (/category/list), мост категория→ниши (/category/niches),
+// недельные бакеты (/category/by_date) и топ-200 продавцов (/category/sellers)
+// по области «предки фокуса ниш ∪ category_allowlist»
 // → RAW-таблицы raw.ozon_mpstats_* в ОТДЕЛЬНОЙ Ozon-БД (ozon_data_prod/test).
 //
 // V2-архитектура: логика в pkg/mpstatsozon/, это тонкий CLI-драйвер.
@@ -20,6 +23,7 @@
 //	go run . --mock                                        # mock: нет API, нет БД
 //	go run . --dry-run --pg-database ozon_data_test        # реальный API, без записи
 //	go run . --config config.yaml --limit-niches 1         # смоук на 1 нише
+//	go run . --config config.yaml --limit-categories 2     # смоук категорийного контура
 package main
 
 import (
@@ -29,6 +33,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -57,6 +62,11 @@ func main() {
 	topItems := flag.Int("top-items", 0, "Top items per niche to save (0 = config default 1000)")
 	topKeywords := flag.Int("top-keywords", 0, "Top keywords per niche to save (0 = config default 1000; cap 5000)")
 	refreshNiches := flag.Bool("refresh-niches", false, "Перекачать справочник ниш даже при свежем по TTL (niches_ttl_days)")
+	// Категорийный контур O4.
+	limitCategories := flag.Int("limit-categories", 0, "Process only first N bridge categories and focus categories (smoke; 0 = all)")
+	refreshCategories := flag.Bool("refresh-categories", false, "Перекачать справочник категорий даже при свежем по TTL (categories_ttl_days)")
+	var allowCategories repeatableFlag
+	flag.Var(&allowCategories, "allow-category", "Extra category path for the O4 bridge/focus, repeatable (appends to mpstats.category_allowlist)")
 	flag.Parse()
 
 	cfg, err := loadConfig(*configPath)
@@ -90,6 +100,8 @@ func main() {
 	if *topKeywords > 0 {
 		cfg.MpStats.TopKeywords = *topKeywords
 	}
+	// CLI --allow-category ДОБАВЛЯЕТ пути к yaml category_allowlist (не заменяет).
+	cfg.MpStats.CategoryAllowlist = append(cfg.MpStats.CategoryAllowlist, allowCategories...)
 
 	// Резолв набора фаз: CLI > mpstats.phases.default > full.
 	phases, err := mpstatsozon.ResolvePhases(*phasesName, phasesDefault(cfg), cfg.MpStats.PhaseSets())
@@ -104,15 +116,20 @@ func main() {
 	dllog.PrintHeader("MPStats Ozon Niche Benchmark v2", dllog.HeaderField{Key: "DB", Value: cfg.Storage.DisplayDB()})
 
 	opts := mpstatsozon.DownloadOptions{
-		Date:           *date,
-		WindowDays:     cfg.MpStats.WindowDays,
-		GroupBy:        cfg.MpStats.GroupBy,
-		TopItems:       cfg.MpStats.TopItems,
-		TopKeywords:    cfg.MpStats.TopKeywords,
-		NicheAllowlist: cfg.MpStats.NicheAllowlist,
-		NichesTTLDays:  cfg.MpStats.NichesTTLDays,
-		RefreshNiches:  *refreshNiches,
-		Phases:         phases,
+		Date:              *date,
+		WindowDays:        cfg.MpStats.WindowDays,
+		GroupBy:           cfg.MpStats.GroupBy,
+		TopItems:          cfg.MpStats.TopItems,
+		TopKeywords:       cfg.MpStats.TopKeywords,
+		NicheAllowlist:    cfg.MpStats.NicheAllowlist,
+		NichesTTLDays:     cfg.MpStats.NichesTTLDays,
+		RefreshNiches:     *refreshNiches,
+		MaxCategories:     cfg.MpStats.MaxCategories,
+		CategoriesTTLDays: cfg.MpStats.CategoriesTTLDays,
+		RefreshCategories: *refreshCategories,
+		CategoryAllowlist: cfg.MpStats.CategoryAllowlist,
+		LimitCategories:   *limitCategories,
+		Phases:            phases,
 		OnProgress: func(format string, args ...any) {
 			dllog.Progress(0, 0, "ozon", fmt.Sprintf(format, args...), time.Now())
 		},
@@ -186,9 +203,11 @@ func main() {
 	res, err := dl.Run(ctx)
 
 	if res != nil {
-		dllog.Done(time.Since(started), "ниш справочник=%d (total=%d) фокус=%d мост=%d by_date=%d товаров=%d продавцов=%d фраз=%d ошибок=%d набор=%s",
+		dllog.Done(time.Since(started), "ниш справочник=%d (total=%d) фокус=%d мост=%d by_date=%d товаров=%d продавцов=%d фраз=%d категорий=%d связей=%d cat_daily=%d cat_продавцов=%d ошибок=%d набор=%s",
 			res.NichesLoaded, res.NichesTotal, res.FocusedNiches, res.BridgeRows,
-			res.DailyRows, res.ItemRows, res.SellerRows, res.KeywordRows, res.Errors, phases.Label())
+			res.DailyRows, res.ItemRows, res.SellerRows, res.KeywordRows,
+			res.CategoryRows, res.CategoryNicheRows, res.CategoryDailyRows, res.CategorySellerRows,
+			res.Errors, phases.Label())
 		for _, m := range res.ErrMessages {
 			log.Printf("  err: %s", m)
 		}
@@ -220,4 +239,16 @@ func loadConfig(path string) (Config, error) {
 		return cfg, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+// repeatableFlag — повторяемый строковый флаг: каждое вхождение добавляет
+// значение (--allow-category a --allow-category b → [a, b]). flag.FlagSet
+// повторные -x не аккумулирует сам — только через flag.Var.
+type repeatableFlag []string
+
+func (f *repeatableFlag) String() string { return strings.Join(*f, ", ") }
+
+func (f *repeatableFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
 }

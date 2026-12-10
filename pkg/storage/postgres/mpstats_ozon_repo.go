@@ -38,6 +38,12 @@ const (
 	pgOzonNicheItemsChunk    = 100 // широкие строки (raw JSONB)
 	pgOzonNicheSellersChunk  = 100 // широкие строки (raw JSONB с 4 графиками, ~1.25 КБ)
 	pgOzonNicheKeywordsChunk = 500 // строки компактные (~114 Б raw), эталон WB
+
+	// Категорийный контур O4 (этапы C1–C3).
+	pgOzonCategoriesChunk      = 500
+	pgOzonNicheCategoriesChunk = 200 // широкие raw с графами
+	pgOzonCategoryDailyChunk   = 500
+	pgOzonCategorySellersChunk = 200
 )
 
 const insertOzonNichesPrefixSQL = `INSERT INTO raw.ozon_mpstats_niches (
@@ -572,11 +578,554 @@ func (r *PgMpStatsOzonRepo) SaveNicheKeywords(ctx context.Context, nicheID int64
 	return n, nil
 }
 
+// ============================================================================
+// Категорийный контур O4 (этапы C1–C3).
+// ============================================================================
+
+const insertOzonCategoriesPrefixSQL = `INSERT INTO raw.ozon_mpstats_categories (
+    category_path, revenue, revenue_previous, sales, sales_previous,
+    items, items_previous, items_with_sales, brands, sellers, snapshot_date, raw
+) VALUES `
+
+const insertOzonCategoriesOnConflictSQL = `
+ON CONFLICT (category_path) DO UPDATE SET
+    revenue           = EXCLUDED.revenue,
+    revenue_previous  = EXCLUDED.revenue_previous,
+    sales             = EXCLUDED.sales,
+    sales_previous    = EXCLUDED.sales_previous,
+    items             = EXCLUDED.items,
+    items_previous    = EXCLUDED.items_previous,
+    items_with_sales  = EXCLUDED.items_with_sales,
+    brands            = EXCLUDED.brands,
+    sellers           = EXCLUDED.sellers,
+    snapshot_date     = EXCLUDED.snapshot_date,
+    raw               = EXCLUDED.raw,
+    updated_at        = now()
+`
+
+const ozonCategoriesCols = 12
+
+// buildOzonCategoryArgs собирает 12 аргументов INSERT в порядке
+// insertOzonCategoriesPrefixSQL. Вынесен ради unit-теста порядка/типов.
+func buildOzonCategoryArgs(rows []mpstatsozon.CategoryRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonCategoriesCols)
+	for _, row := range rows {
+		args = append(args,
+			row.Path, row.Revenue.Float(), row.RevenuePrevious.Float(),
+			row.Sales.Int64(), row.SalesPrevious.Int64(),
+			row.Items.Int64(), row.ItemsPrevious.Int64(), row.ItemsWithSales.Int64(),
+			row.Brands.Int64(), row.Sellers.Int64(), row.SnapshotDate, []byte(row.Raw),
+		)
+	}
+	return len(rows), args
+}
+
+// SaveCategories upsert-ит справочник категорий. Дедуп по нормализованному
+// пути (first-wins, пустые пропускаются). Одна транзакция на все чанки — как
+// SaveNiches: частично сохранённый справочник получил бы свежий updated_at,
+// TTL 7д счёл бы его свежим, и следующие прогоны не перекачивали словарь.
+func (r *PgMpStatsOzonRepo) SaveCategories(ctx context.Context, rows []mpstatsozon.CategoryRow) (int, error) {
+	seen := make(map[string]bool, len(rows))
+	dedup := rows[:0:0]
+	for _, row := range rows {
+		row.Path = mpstatsozon.NormalizeCategoryPath(row.Path)
+		if row.Path == "" || seen[row.Path] {
+			continue
+		}
+		seen[row.Path] = true
+		dedup = append(dedup, row)
+	}
+	if len(dedup) == 0 {
+		return 0, nil
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("categories tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	n, err := ozonSaveRows(tx, ctx, "categories", dedup, pgOzonCategoriesChunk, ozonCategoriesCols,
+		insertOzonCategoriesPrefixSQL, insertOzonCategoriesOnConflictSQL, buildOzonCategoryArgs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("categories commit: %w", err)
+	}
+	return n, nil
+}
+
+// CategoriesFreshSince — обновлялся ли справочник категорий после t (TTL-гард).
+func (r *PgMpStatsOzonRepo) CategoriesFreshSince(ctx context.Context, t time.Time) (bool, error) {
+	var fresh bool
+	err := r.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM raw.ozon_mpstats_categories WHERE updated_at > $1)`, t).Scan(&fresh)
+	return fresh, err
+}
+
+// CountCategories — число путей последнего среза справочника. Считать все
+// строки нельзя: мёртвые пути после переименований остаются в таблице
+// навсегда, и shrink-гард/инварианты ломались бы.
+func (r *PgMpStatsOzonRepo) CountCategories(ctx context.Context) (int, error) {
+	var n int
+	err := r.pool.QueryRow(ctx, `
+SELECT COUNT(*) FROM raw.ozon_mpstats_categories
+WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM raw.ozon_mpstats_categories)`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("count categories: %w", err)
+	}
+	return n, nil
+}
+
+// LoadCategoryPaths — словарь путей последнего среза справочника (предки моста
+// и сверка фокуса; мёртвые пути прошлых переименований не попадают).
+func (r *PgMpStatsOzonRepo) LoadCategoryPaths(ctx context.Context) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `
+SELECT category_path FROM raw.ozon_mpstats_categories
+WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM raw.ozon_mpstats_categories)`)
+	if err != nil {
+		return nil, fmt.Errorf("load category paths: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, fmt.Errorf("scan category path: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// LoadNichePaths возвращает id→путь ниш справочника. Запрошенные, но
+// отсутствующие id получают пустую запись: Downloader считает это ошибкой
+// (без пути ниши мост по ней не построить).
+func (r *PgMpStatsOzonRepo) LoadNichePaths(ctx context.Context, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	for _, id := range ids {
+		out[id] = ""
+	}
+	rows, err := r.pool.Query(ctx,
+		`SELECT niche_id, category FROM raw.ozon_mpstats_niches WHERE niche_id = ANY($1)`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("load niche paths: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var path string
+		if err := rows.Scan(&id, &path); err != nil {
+			return nil, fmt.Errorf("scan niche path: %w", err)
+		}
+		out[id] = path
+	}
+	return out, rows.Err()
+}
+
+// LoadFocusCategories возвращает фокус-набор C3: per-category ПОСЛЕДНИЙ срез
+// моста (не один глобальный MAX — после обрыва прогона часть категорий на d2,
+// часть на d1), Σrevenue связей по категории, сортировка по весу desc, cap
+// limit. Вес = Σrevenue связей последнего среза = выручка категории за окно
+// моста (эвристика ВЫБОРА набора, не хранимая метрика).
+func (r *PgMpStatsOzonRepo) LoadFocusCategories(ctx context.Context, limit int) ([]mpstatsozon.CategoryFocus, error) {
+	rows, err := r.pool.Query(ctx, `
+		WITH latest AS (
+		    SELECT category_path, MAX(snapshot_date) AS d
+		    FROM raw.ozon_mpstats_niche_categories GROUP BY category_path
+		)
+		SELECT nc.category_path, COALESCE(SUM(nc.revenue), 0) AS weight
+		FROM raw.ozon_mpstats_niche_categories nc
+		JOIN latest l ON nc.category_path = l.category_path AND nc.snapshot_date = l.d
+		GROUP BY nc.category_path
+		ORDER BY weight DESC, nc.category_path
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("load focus categories: %w", err)
+	}
+	defer rows.Close()
+	var out []mpstatsozon.CategoryFocus
+	for rows.Next() {
+		var f mpstatsozon.CategoryFocus
+		if err := rows.Scan(&f.Path, &f.Weight); err != nil {
+			return nil, fmt.Errorf("scan focus category: %w", err)
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+const insertOzonNicheCategoriesPrefixSQL = `INSERT INTO raw.ozon_mpstats_niche_categories (
+    category_path, snapshot_date, niche_id, rank, period_start, period_end, name,
+    revenue_percent, sales, sales_estimated, balance, revenue, revenue_estimated,
+    revenue_potential, revenue_per_items_average, revenue_per_items_with_sells_average,
+    lost_profit, lost_profit_percent, items, items_with_sells, items_with_sells_percent,
+    items_with_count, items_with_count_percent, live_items, sellers, sellers_with_sells,
+    sellers_with_sells_percent, brands, brands_with_sells, brands_with_sells_percent,
+    sales_per_items_average, sales_per_items_with_sells_average, avg_price,
+    avg_price_with_sells, min_price, min_price_with_sells, max_price,
+    max_price_with_sells, median_price, median_price_with_sells, rating,
+    rating_with_sells, comments, turnover_in_days, raw
+) VALUES `
+
+const insertOzonNicheCategoriesOnConflictSQL = `
+ON CONFLICT (category_path, snapshot_date, niche_id) DO UPDATE SET
+    rank                                 = EXCLUDED.rank,
+    period_start                         = EXCLUDED.period_start,
+    period_end                           = EXCLUDED.period_end,
+    name                                 = EXCLUDED.name,
+    revenue_percent                      = EXCLUDED.revenue_percent,
+    sales                                = EXCLUDED.sales,
+    sales_estimated                      = EXCLUDED.sales_estimated,
+    balance                              = EXCLUDED.balance,
+    revenue                              = EXCLUDED.revenue,
+    revenue_estimated                    = EXCLUDED.revenue_estimated,
+    revenue_potential                    = EXCLUDED.revenue_potential,
+    revenue_per_items_average            = EXCLUDED.revenue_per_items_average,
+    revenue_per_items_with_sells_average = EXCLUDED.revenue_per_items_with_sells_average,
+    lost_profit                          = EXCLUDED.lost_profit,
+    lost_profit_percent                  = EXCLUDED.lost_profit_percent,
+    items                                = EXCLUDED.items,
+    items_with_sells                     = EXCLUDED.items_with_sells,
+    items_with_sells_percent             = EXCLUDED.items_with_sells_percent,
+    items_with_count                     = EXCLUDED.items_with_count,
+    items_with_count_percent             = EXCLUDED.items_with_count_percent,
+    live_items                           = EXCLUDED.live_items,
+    sellers                              = EXCLUDED.sellers,
+    sellers_with_sells                   = EXCLUDED.sellers_with_sells,
+    sellers_with_sells_percent           = EXCLUDED.sellers_with_sells_percent,
+    brands                               = EXCLUDED.brands,
+    brands_with_sells                    = EXCLUDED.brands_with_sells,
+    brands_with_sells_percent            = EXCLUDED.brands_with_sells_percent,
+    sales_per_items_average              = EXCLUDED.sales_per_items_average,
+    sales_per_items_with_sells_average   = EXCLUDED.sales_per_items_with_sells_average,
+    avg_price                            = EXCLUDED.avg_price,
+    avg_price_with_sells                 = EXCLUDED.avg_price_with_sells,
+    min_price                            = EXCLUDED.min_price,
+    min_price_with_sells                 = EXCLUDED.min_price_with_sells,
+    max_price                            = EXCLUDED.max_price,
+    max_price_with_sells                 = EXCLUDED.max_price_with_sells,
+    median_price                         = EXCLUDED.median_price,
+    median_price_with_sells              = EXCLUDED.median_price_with_sells,
+    rating                               = EXCLUDED.rating,
+    rating_with_sells                    = EXCLUDED.rating_with_sells,
+    comments                             = EXCLUDED.comments,
+    turnover_in_days                     = EXCLUDED.turnover_in_days,
+    raw                                  = EXCLUDED.raw,
+    updated_at                           = now()
+`
+
+const ozonNicheCategoriesCols = 45
+
+// buildOzonCategoryNicheArgs собирает 45 аргументов INSERT в порядке
+// insertOzonNicheCategoriesPrefixSQL (nullable-поля — через Ptr(): nil = NULL).
+func buildOzonCategoryNicheArgs(rows []mpstatsozon.CategoryNicheRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonNicheCategoriesCols)
+	for _, row := range rows {
+		args = append(args,
+			row.CategoryPath, row.SnapshotDate, row.NicheID, row.Rank, row.PeriodStart, row.PeriodEnd, row.Name,
+			row.RevenuePercent.Float(), row.Sales.Int64(), row.SalesEstimated.Int64(), row.Balance.Int64(),
+			row.Revenue.Float(), row.RevenueEstimated.Float(), row.RevenuePotential.Float(),
+			row.RevenuePerItemsAverage.Float(), row.RevenuePerItemsWithSellsAverage.Float(),
+			row.LostProfit.Float(), row.LostProfitPercent.Float(),
+			row.Items.Int64(), row.ItemsWithSells.Int64(), row.ItemsWithSellsPercent.Float(),
+			row.ItemsWithCount.Int64(), row.ItemsWithCountPercent.Float(), row.LiveItems.Int64(),
+			row.Sellers.Int64(), row.SellersWithSells.Int64(), row.SellersWithSellsPercent.Float(),
+			row.Brands.Int64(), row.BrandsWithSells.Int64(), row.BrandsWithSellsPercent.Float(),
+			row.SalesPerItemsAverage.Float(), row.SalesPerItemsWithSellsAverage.Float(),
+			row.AvgPrice.Float(), row.AvgPriceWithSells.Ptr(),
+			row.MinPrice.Float(), row.MinPriceWithSells.Float(), row.MaxPrice.Float(), row.MaxPriceWithSells.Float(),
+			row.MedianPrice.Float(), row.MedianPriceWithSells.Ptr(),
+			row.Rating.Ptr(), row.RatingWithSells.Ptr(), row.Comments.Ptr(),
+			row.TurnoverInDays.Float(), []byte(row.Raw),
+		)
+	}
+	return len(rows), args
+}
+
+// SaveCategoryNiches заменяет срез моста (categoryPath, snapshotDate):
+// DELETE + INSERT в одной транзакции. Строки обязаны соответствовать области
+// (иначе DELETE одной области + INSERT чужой = потеря данных); дубликат
+// niche_id — ошибка (второй рубеж: Downloader уже считает дубли в Errors);
+// пустой (после dedup) набор DELETE не делает — срез не затирается.
+func (r *PgMpStatsOzonRepo) SaveCategoryNiches(ctx context.Context, categoryPath, snapshotDate string, rows []mpstatsozon.CategoryNicheRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	seen := make(map[int64]bool, len(rows))
+	dedup := rows[:0:0]
+	for _, row := range rows {
+		if row.CategoryPath != categoryPath || row.SnapshotDate != snapshotDate {
+			return 0, fmt.Errorf(
+				"niche_categories: строка (%q, %q) вне области замены (%q, %q) — контракт записи нарушен",
+				row.CategoryPath, row.SnapshotDate, categoryPath, snapshotDate)
+		}
+		if seen[row.NicheID] {
+			return 0, fmt.Errorf("niche_categories %q: дубликат niche_id=%d — контракт ручки изменился",
+				categoryPath, row.NicheID)
+		}
+		seen[row.NicheID] = true
+		dedup = append(dedup, row)
+	}
+	if len(dedup) == 0 {
+		return 0, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("niche_categories tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM raw.ozon_mpstats_niche_categories WHERE category_path = $1 AND snapshot_date = $2`,
+		categoryPath, snapshotDate); err != nil {
+		return 0, fmt.Errorf("niche_categories delete: %w", err)
+	}
+	n, err := ozonSaveRows(tx, ctx, "niche_categories", dedup, pgOzonNicheCategoriesChunk, ozonNicheCategoriesCols,
+		insertOzonNicheCategoriesPrefixSQL, insertOzonNicheCategoriesOnConflictSQL, buildOzonCategoryNicheArgs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("niche_categories commit: %w", err)
+	}
+	return n, nil
+}
+
+const insertOzonCategoryDailyPrefixSQL = `INSERT INTO raw.ozon_mpstats_category_daily (
+    category_path, period_date, coverage_days, window_d1, window_d2,
+    balance, balance_price, avg_price, avg_sale_price, items, items_with_sells,
+    brands, brands_with_sells, sellers, sellers_with_sells,
+    sales, sales_estimated, revenue, revenue_estimated, comments, rating, raw
+) VALUES `
+
+// insertOzonCategoryDailyOnConflictSQL — upsert БЕЗ УМЕНЬШЕНИЯ ПОКРЫТИЯ:
+// ежедневный скользящий d1 иначе перезаписывал бы сохранённую неделю всё более
+// коротким фрагментом (клип ведущего бакета доказан: 20.34 млрд → 7.67 млрд).
+// Равное покрытие перезаписывается (коррекции API), меньшее — игнорируется.
+const insertOzonCategoryDailyOnConflictSQL = `
+ON CONFLICT (category_path, period_date) DO UPDATE SET
+    coverage_days      = EXCLUDED.coverage_days,
+    window_d1          = EXCLUDED.window_d1,
+    window_d2          = EXCLUDED.window_d2,
+    balance            = EXCLUDED.balance,
+    balance_price      = EXCLUDED.balance_price,
+    avg_price          = EXCLUDED.avg_price,
+    avg_sale_price     = EXCLUDED.avg_sale_price,
+    items              = EXCLUDED.items,
+    items_with_sells   = EXCLUDED.items_with_sells,
+    brands             = EXCLUDED.brands,
+    brands_with_sells  = EXCLUDED.brands_with_sells,
+    sellers            = EXCLUDED.sellers,
+    sellers_with_sells = EXCLUDED.sellers_with_sells,
+    sales              = EXCLUDED.sales,
+    sales_estimated    = EXCLUDED.sales_estimated,
+    revenue            = EXCLUDED.revenue,
+    revenue_estimated  = EXCLUDED.revenue_estimated,
+    comments           = EXCLUDED.comments,
+    rating             = EXCLUDED.rating,
+    raw                = EXCLUDED.raw,
+    updated_at         = now()
+WHERE EXCLUDED.coverage_days >= raw.ozon_mpstats_category_daily.coverage_days
+`
+
+const ozonCategoryDailyCols = 22
+
+// buildOzonCategoryDailyArgs собирает 22 аргумента INSERT в порядке
+// insertOzonCategoryDailyPrefixSQL.
+func buildOzonCategoryDailyArgs(rows []mpstatsozon.CategoryDailyRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonCategoryDailyCols)
+	for _, row := range rows {
+		args = append(args,
+			row.CategoryPath, row.PeriodDate, row.CoverageDays, row.WindowD1, row.WindowD2,
+			row.Balance.Int64(), row.BalancePrice.Float(), row.AvgPrice.Float(), row.AvgSalePrice.Float(),
+			row.Items.Int64(), row.ItemsWithSells.Int64(), row.Brands.Int64(), row.BrandsWithSells.Int64(),
+			row.Sellers.Int64(), row.SellersWithSells.Int64(),
+			row.Sales.Int64(), row.SalesEstimated.Int64(), row.Revenue.Float(), row.RevenueEstimated.Float(),
+			row.Comments.Float(), row.Rating.Float(), []byte(row.Raw),
+		)
+	}
+	return len(rows), args
+}
+
+// SaveCategoryDaily upsert-ит недельные бакеты категорий. Дедуп по
+// (category_path, period_date) в рамках вызова; пустые ключи и
+// coverage_days <= 0 пропускаются (до-O4/битые строки не должны писать).
+// Возвращает RowsAffected: строки, отклонённые WHERE-условием (меньшее
+// покрытие), не считаются — на первом прогоне окна счётчик = выкачанному,
+// далее ≤ выкачанного.
+func (r *PgMpStatsOzonRepo) SaveCategoryDaily(ctx context.Context, rows []mpstatsozon.CategoryDailyRow) (int, error) {
+	type key struct {
+		P string
+		D string
+	}
+	seen := make(map[key]bool, len(rows))
+	dedup := rows[:0:0]
+	for _, row := range rows {
+		if row.CategoryPath == "" || row.PeriodDate == "" || row.CoverageDays <= 0 {
+			continue
+		}
+		k := key{row.CategoryPath, row.PeriodDate}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		dedup = append(dedup, row)
+	}
+	if len(dedup) == 0 {
+		return 0, nil
+	}
+	return ozonSaveRows(r.pool, ctx, "category_daily", dedup, pgOzonCategoryDailyChunk, ozonCategoryDailyCols,
+		insertOzonCategoryDailyPrefixSQL, insertOzonCategoryDailyOnConflictSQL, buildOzonCategoryDailyArgs)
+}
+
+const insertOzonCategorySellersPrefixSQL = `INSERT INTO raw.ozon_mpstats_category_sellers (
+    category_path, snapshot_date, seller_id, position, name, ogrn,
+    items, items_with_sells, items_with_sells_percent,
+    brands, brands_with_sells, brands_with_sells_percent,
+    sales, sales_estimated, revenue, revenue_estimated,
+    sales_per_items_average, sales_per_items_with_sells_average,
+    revenue_per_items_average, revenue_per_items_with_sells_average,
+    balance, balance_price, avg_price, rating, comments, raw
+) VALUES `
+
+// insertOzonCategorySellersOnConflictSQL — страховка: после DELETE конфликтов
+// быть не должно, но upsert делает повторный чанк безопасным.
+const insertOzonCategorySellersOnConflictSQL = `
+ON CONFLICT (category_path, snapshot_date, seller_id) DO UPDATE SET
+    position                             = EXCLUDED.position,
+    name                                 = EXCLUDED.name,
+    ogrn                                 = EXCLUDED.ogrn,
+    items                                = EXCLUDED.items,
+    items_with_sells                     = EXCLUDED.items_with_sells,
+    items_with_sells_percent             = EXCLUDED.items_with_sells_percent,
+    brands                               = EXCLUDED.brands,
+    brands_with_sells                    = EXCLUDED.brands_with_sells,
+    brands_with_sells_percent            = EXCLUDED.brands_with_sells_percent,
+    sales                                = EXCLUDED.sales,
+    sales_estimated                      = EXCLUDED.sales_estimated,
+    revenue                              = EXCLUDED.revenue,
+    revenue_estimated                    = EXCLUDED.revenue_estimated,
+    sales_per_items_average              = EXCLUDED.sales_per_items_average,
+    sales_per_items_with_sells_average   = EXCLUDED.sales_per_items_with_sells_average,
+    revenue_per_items_average            = EXCLUDED.revenue_per_items_average,
+    revenue_per_items_with_sells_average = EXCLUDED.revenue_per_items_with_sells_average,
+    balance                              = EXCLUDED.balance,
+    balance_price                        = EXCLUDED.balance_price,
+    avg_price                            = EXCLUDED.avg_price,
+    rating                               = EXCLUDED.rating,
+    comments                             = EXCLUDED.comments,
+    raw                                  = EXCLUDED.raw,
+    updated_at                           = now()
+`
+
+const ozonCategorySellersCols = 26
+
+// buildOzonCategorySellerArgs собирает 26 аргументов INSERT в порядке
+// insertOzonCategorySellersPrefixSQL.
+func buildOzonCategorySellerArgs(rows []mpstatsozon.CategorySellerRow) (int, []any) {
+	args := make([]any, 0, len(rows)*ozonCategorySellersCols)
+	for _, row := range rows {
+		args = append(args,
+			row.CategoryPath, row.SnapshotDate, row.SellerID, row.Position.Int64(), row.Name, row.OGRN,
+			row.Items.Int64(), row.ItemsWithSells.Int64(), row.ItemsWithSellsPercent.Float(),
+			row.Brands.Int64(), row.BrandsWithSells.Int64(), row.BrandsWithSellsPercent.Float(),
+			row.Sales.Int64(), row.SalesEstimated.Int64(), row.Revenue.Float(), row.RevenueEstimated.Float(),
+			row.SalesPerItemsAverage.Float(), row.SalesPerItemsWithSellsAverage.Float(),
+			row.RevenuePerItemsAverage.Float(), row.RevenuePerItemsWithSellsAverage.Float(),
+			row.Balance.Int64(), row.BalancePrice.Float(), row.AvgPrice.Float(),
+			row.Rating.Float(), row.Comments.Float(), []byte(row.Raw),
+		)
+	}
+	return len(rows), args
+}
+
+// dedupCategorySellerRows — дедуп по (category_path, snapshot_date, seller_id);
+// возвращает уникальные строки и число дубликатов. Пропускаются строки без id
+// (SellerIDPresent=false — Source такие уже отвергает), отрицательные id и
+// пустые ключи. Дубликат — контрактный дрейф: SaveCategorySellers вернёт
+// ошибку, а не молча потеряет строку.
+func dedupCategorySellerRows(rows []mpstatsozon.CategorySellerRow) (dedup []mpstatsozon.CategorySellerRow, duplicates int) {
+	type key struct {
+		P string
+		D string
+		S int64
+	}
+	seen := make(map[key]bool, len(rows))
+	dedup = rows[:0:0]
+	for _, row := range rows {
+		if !row.SellerIDPresent || row.CategoryPath == "" || row.SnapshotDate == "" || row.SellerID < 0 {
+			continue
+		}
+		k := key{row.CategoryPath, row.SnapshotDate, row.SellerID}
+		if seen[k] {
+			duplicates++
+			continue
+		}
+		seen[k] = true
+		dedup = append(dedup, row)
+	}
+	return dedup, duplicates
+}
+
+// SaveCategorySellers заменяет срез продавцов области
+// (category_path, snapshot_date): DELETE + INSERT в одной транзакции — иначе
+// повторный прогон той же даты при сдвиге топ-200 оставил бы >200 строк на
+// срез. Все строки вызова обязаны быть одной области (Downloader качает по
+// категории); дубликат seller_id — ошибка; пустой набор DELETE не делает.
+func (r *PgMpStatsOzonRepo) SaveCategorySellers(ctx context.Context, rows []mpstatsozon.CategorySellerRow) (int, error) {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	path, date := rows[0].CategoryPath, rows[0].SnapshotDate
+	if path == "" || date == "" {
+		return 0, fmt.Errorf("category_sellers: пустая область замены (%q, %q)", path, date)
+	}
+	for _, row := range rows {
+		if row.CategoryPath != path || row.SnapshotDate != date {
+			return 0, fmt.Errorf(
+				"category_sellers: строка (%q, %q) вне области замены (%q, %q) — контракт записи нарушен",
+				row.CategoryPath, row.SnapshotDate, path, date)
+		}
+	}
+	dedup, dup := dedupCategorySellerRows(rows)
+	if dup > 0 {
+		return 0, fmt.Errorf("category_sellers %q: %d дубликатов seller_id — контракт ручки изменился", path, dup)
+	}
+	if len(dedup) == 0 {
+		return 0, nil
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("category_sellers tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM raw.ozon_mpstats_category_sellers WHERE category_path = $1 AND snapshot_date = $2`,
+		path, date); err != nil {
+		return 0, fmt.Errorf("category_sellers delete: %w", err)
+	}
+	n, err := ozonSaveRows(tx, ctx, "category_sellers", dedup, pgOzonCategorySellersChunk, ozonCategorySellersCols,
+		insertOzonCategorySellersPrefixSQL, insertOzonCategorySellersOnConflictSQL, buildOzonCategorySellerArgs)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("category_sellers commit: %w", err)
+	}
+	return n, nil
+}
+
 const insertOzonRunsPrefixSQL = `INSERT INTO raw.ozon_mpstats_runs (
     started_at, finished_at, snapshot_date, window_d1, window_d2,
     phase_set, phases_disabled, niches_loaded, niches_fresh, niches_total,
-    focused_niches, bridge_rows, daily_rows, item_rows, seller_rows, keyword_rows, errors, status, error
-) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`
+    focused_niches, bridge_rows, daily_rows, item_rows, seller_rows, keyword_rows,
+    categories_rows, niche_category_rows, category_daily_rows, category_seller_rows,
+    errors, status, error
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`
 
 // SaveRun пишет журнал прогона. Сборка аргументов — в buildOzonRunArgs
 // (чистая функция, юнит-тестируется без БД).
@@ -588,11 +1137,13 @@ func (r *PgMpStatsOzonRepo) SaveRun(ctx context.Context, log mpstatsozon.RunLog)
 	return nil
 }
 
-// buildOzonRunArgs собирает 19 аргументов INSERT-а журнала в порядке
+// buildOzonRunArgs собирает 23 аргумента INSERT-а журнала в порядке
 // insertOzonRunsPrefixSQL. nil PhasesDisabled нормализуется в пустой срез:
 // TEXT[] NOT NULL не принимает SQL NULL — набор без скипов (ниль-список)
 // иначе роняет прогон на записи журнала (эталон WB:
 // mpstats_repo.go SaveRun). Вынесено из SaveRun для unit-теста без БД.
+// Счётчики O4 (categories_rows, niche_category_rows, category_daily_rows,
+// category_seller_rows) стоят между keyword_rows (args[15]) и errors (args[20]).
 func buildOzonRunArgs(l mpstatsozon.RunLog) []any {
 	disabled := l.PhasesDisabled
 	if disabled == nil {
@@ -601,7 +1152,9 @@ func buildOzonRunArgs(l mpstatsozon.RunLog) []any {
 	return []any{
 		l.StartedAt, l.FinishedAt, nilIfEmpty(l.SnapshotDate), nilIfEmpty(l.WindowD1), nilIfEmpty(l.WindowD2),
 		l.PhaseSet, disabled, l.NichesLoaded, l.NichesFresh, l.NichesTotal,
-		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.SellerRows, l.KeywordRows, l.Errors, l.Status, l.Error,
+		l.FocusedNiches, l.BridgeRows, l.DailyRows, l.ItemRows, l.SellerRows, l.KeywordRows,
+		l.CategoryRows, l.CategoryNicheRows, l.CategoryDailyRows, l.CategorySellerRows,
+		l.Errors, l.Status, l.Error,
 	}
 }
 

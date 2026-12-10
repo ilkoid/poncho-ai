@@ -17,6 +17,12 @@ type DiscardWriter struct {
 	NicheSellers  int
 	NicheKeywords int
 	Runs          int
+
+	// Категорийный контур O4.
+	Categories      int
+	CategoryNiches  int
+	CategoryDaily   int
+	CategorySellers int
 }
 
 var _ Writer = (*DiscardWriter)(nil)
@@ -72,6 +78,61 @@ func (w *DiscardWriter) NichesFreshSince(_ context.Context, _ time.Time) (bool, 
 	return false, nil
 }
 
+// ============================================================================
+// Категорийный контур O4 (фазы C1–C3) — no-op счётчики.
+// ============================================================================
+
+// SaveCategories — no-op.
+func (w *DiscardWriter) SaveCategories(_ context.Context, rows []CategoryRow) (int, error) {
+	w.Categories += len(rows)
+	return len(rows), nil
+}
+
+// CategoriesFreshSince — no-op: mock-справочник всегда несвеж (перекачивается).
+func (w *DiscardWriter) CategoriesFreshSince(_ context.Context, _ time.Time) (bool, error) {
+	return false, nil
+}
+
+// CountCategories — no-op: shrink-гард в mock не срабатывает.
+func (w *DiscardWriter) CountCategories(_ context.Context) (int, error) { return 0, nil }
+
+// LoadCategoryPaths — no-op: словарь пуст.
+func (w *DiscardWriter) LoadCategoryPaths(_ context.Context) ([]string, error) {
+	return nil, nil
+}
+
+// LoadNichePaths — no-op: путь ниши в mock приходит из справочника ниш прогона.
+func (w *DiscardWriter) LoadNichePaths(_ context.Context, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	for _, id := range ids {
+		out[id] = ""
+	}
+	return out, nil
+}
+
+// LoadFocusCategories — no-op: фокус C3 в mock строится из памяти прогона.
+func (w *DiscardWriter) LoadFocusCategories(_ context.Context, _ int) ([]CategoryFocus, error) {
+	return nil, nil
+}
+
+// SaveCategoryNiches — no-op (снапшот replace без БД не эмулируется).
+func (w *DiscardWriter) SaveCategoryNiches(_ context.Context, _, _ string, rows []CategoryNicheRow) (int, error) {
+	w.CategoryNiches += len(rows)
+	return len(rows), nil
+}
+
+// SaveCategoryDaily — no-op.
+func (w *DiscardWriter) SaveCategoryDaily(_ context.Context, rows []CategoryDailyRow) (int, error) {
+	w.CategoryDaily += len(rows)
+	return len(rows), nil
+}
+
+// SaveCategorySellers — no-op (снапшот replace без БД не эмулируется).
+func (w *DiscardWriter) SaveCategorySellers(_ context.Context, rows []CategorySellerRow) (int, error) {
+	w.CategorySellers += len(rows)
+	return len(rows), nil
+}
+
 // MockSource — детерминированный источник для --mock и тестов.
 type MockSource struct {
 	NichesTotal      int
@@ -81,6 +142,13 @@ type MockSource struct {
 	ItemsPerPage     int // товаров на страницу items
 	SellersPerNiche  int // продавцов на нишу в mock-выдаче
 	KeywordsPerNiche int // фраз на нишу в mock-выдаче (дефолт в NewMockSource)
+
+	// Категорийный контур O4: 8 путей справочника (7 предков/листьев
+	// mock-ниш + 1 служебный соседний), 3 связи моста на путь, 4 недельных
+	// бакета (последний с coverage_days<7), 3 продавца на категорию.
+	CategoryRows         []CategoryRow
+	CategoryDailyBuckets int
+	CategorySellersRows  int
 }
 
 var _ Source = (*MockSource)(nil)
@@ -90,6 +158,30 @@ func NewMockSource() *MockSource {
 	raw := func(v any) json.RawMessage {
 		b, _ := json.Marshal(v)
 		return b
+	}
+	// Справочник категорий: 7 путей предков/листьев mock-ниш (7530/7545) +
+	// 1 служебный соседний путь — ровно та область, которую строит C2.
+	categoryPaths := []string{
+		"Одежда",
+		"Одежда/Женская одежда",
+		"Одежда/Женская одежда/Верхняя одежда женская",
+		"Одежда/Женская одежда/Верхняя одежда женская/Куртки и пуховики женские",
+		"Одежда/Мужская одежда",
+		"Одежда/Мужская одежда/Верхняя одежда мужская",
+		"Одежда/Мужская одежда/Верхняя одежда мужская/Куртки и пуховики мужские",
+		"Одежда/Брюки", // служебный соседний путь: в мост не входит
+	}
+	categoryRows := make([]CategoryRow, 0, len(categoryPaths))
+	for i, p := range categoryPaths {
+		categoryRows = append(categoryRows, CategoryRow{
+			Path:    p,
+			Revenue: NumOf(float64(1000000000 - i*1000000)),
+			Sales:   NumOf(float64(1000 + i)),
+			Items:   NumOf(float64(10000 + i)),
+			Brands:  NumOf(float64(100 + i)),
+			Sellers: NumOf(float64(1000 + i)),
+			Raw:     raw(map[string]any{"name": p, "mock": true}),
+		})
 	}
 	return &MockSource{
 		NichesTotal: 2,
@@ -112,10 +204,13 @@ func NewMockSource() *MockSource {
 				{SubjectID: 172, SubjectGroup: "Куртки и пуховики мужские", SubjectName: "Одежда/Мужская одежда/Верхняя одежда мужская/Куртки и пуховики мужские"},
 			}},
 		},
-		DailyRows:        4,
-		ItemsPerPage:     5,
-		SellersPerNiche:  3,
-		KeywordsPerNiche: 6,
+		DailyRows:            4,
+		ItemsPerPage:         5,
+		SellersPerNiche:      3,
+		KeywordsPerNiche:     6,
+		CategoryRows:         categoryRows,
+		CategoryDailyBuckets: 4,
+		CategorySellersRows:  3,
 	}
 }
 
@@ -236,5 +331,110 @@ func (m *MockSource) NicheKeywords(_ context.Context, nicheID int64, d1, d2 stri
 		row.Raw = raw
 		rows = append(rows, row)
 	}
+	return rows, nil
+}
+
+// ============================================================================
+// Категорийный контур O4 (C1–C3) — детерминированная mock-выдача.
+// ============================================================================
+
+// CategoryList отдаёт mock-справочник (8 путей: 7 предков/листьев ниш +
+// служебный соседний).
+func (m *MockSource) CategoryList(_ context.Context) ([]CategoryRow, error) {
+	out := make([]CategoryRow, len(m.CategoryRows))
+	copy(out, m.CategoryRows)
+	return out, nil
+}
+
+// CategoryNiches отдаёт 3 связи на путь: сам путь 80%, соседняя ниша 15%,
+// кросс-категорийная 5% (Σ% = 100). Служебные поля заполняются как RESTSource.
+func (m *MockSource) CategoryNiches(_ context.Context, path, d1, d2 string) ([]CategoryNicheRow, error) {
+	path = NormalizeCategoryPath(path)
+	selfID := int64(7530)
+	for _, n := range m.NicheRows {
+		if NormalizeCategoryPath(n.Category) == path {
+			selfID = n.ID
+		}
+	}
+	otherID := int64(7545)
+	if selfID == 7545 {
+		otherID = 7530
+	}
+	rows := []CategoryNicheRow{
+		{NicheID: selfID, Name: path, RevenuePercent: NumOf(80), Sales: NumOf(100),
+			Revenue: NumOf(800000000), Items: NumOf(1000), Sellers: NumOf(100)},
+		{NicheID: otherID, Name: "mock соседняя ниша", RevenuePercent: NumOf(15), Sales: NumOf(50),
+			Revenue: NumOf(150000000), Items: NumOf(500), Sellers: NumOf(50)},
+		{NicheID: 9999, Name: "mock кросс-категорийная ниша", RevenuePercent: NumOf(5), Sales: NumOf(10),
+			Revenue: NumOf(50000000), Items: NumOf(100), Sellers: NumOf(10)},
+	}
+	for i := range rows {
+		rows[i].CategoryPath = path
+		rows[i].SnapshotDate = d2
+		rows[i].PeriodStart = d1
+		rows[i].PeriodEnd = d2
+		rows[i].Raw = json.RawMessage(`{"mock":true}`)
+	}
+	return rows, nil
+}
+
+// CategoryByDate отдаёт CategoryDailyBuckets недельных бакетов (последний —
+// частичный, coverage_days=3); недели выровнены по d2 для детерминизма.
+func (m *MockSource) CategoryByDate(_ context.Context, path, d1, d2, groupBy string) ([]CategoryDailyRow, error) {
+	if groupBy != CategoryGroupByWeek {
+		return nil, fmt.Errorf("mock category/by_date: groupBy=%q, want %q", groupBy, CategoryGroupByWeek)
+	}
+	path = NormalizeCategoryPath(path)
+	n := m.CategoryDailyBuckets
+	if n <= 0 {
+		n = 4
+	}
+	rows := make([]CategoryDailyRow, 0, n)
+	for i := 0; i < n; i++ {
+		coverage := 7
+		if i == n-1 {
+			coverage = 3 // хвостовой бакет частичный
+		}
+		rows = append(rows, CategoryDailyRow{
+			CategoryPath: path,
+			PeriodDate:   shiftDate(d2, -7*i),
+			CoverageDays: coverage,
+			WindowD1:     d1,
+			WindowD2:     d2,
+			Items:        NumOf(float64(10000 + i*100)),
+			Sales:        NumOf(float64(1000 + i*10)),
+			Revenue:      NumOf(float64(800000000 - i*1000000)),
+			Raw:          json.RawMessage(`{"mock":true}`),
+		})
+	}
+	return rows, nil
+}
+
+// CategorySellers отдаёт CategorySellersRows продавцов категории.
+func (m *MockSource) CategorySellers(_ context.Context, path, d1, d2 string) ([]CategorySellerRow, error) {
+	path = NormalizeCategoryPath(path)
+	n := m.CategorySellersRows
+	if n <= 0 {
+		n = 3
+	}
+	rows := make([]CategorySellerRow, 0, n)
+	for i := 0; i < n; i++ {
+		rows = append(rows, CategorySellerRow{
+			CategoryPath:    path,
+			SnapshotDate:    d2,
+			Position:        NumOf(float64(i + 1)),
+			SellerID:        int64(600000 + i),
+			SellerIDPresent: true,
+			Name:            fmt.Sprintf("mock Ozon продавец категории %d", i),
+			OGRN:            "1161690173534",
+			Items:           NumOf(float64(100 + i)),
+			Sales:           NumOf(float64(1000 + i)),
+			Revenue:         NumOf(float64(10000000 - i*100000)),
+			Rating:          NumOf(4.8),
+			Comments:        NumOf(321.5),
+			Raw:             json.RawMessage(`{"mock":true}`),
+		})
+	}
+	_ = d1
 	return rows, nil
 }

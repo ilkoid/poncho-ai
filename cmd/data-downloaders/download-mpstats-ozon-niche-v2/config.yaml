@@ -19,11 +19,18 @@ mpstats:
   # Зимний фокус (09.12): куртки/пуховики ж+м — мост wb_subjects ложится
   # на наши WB-предметы 168/172/174.
   niche_allowlist: [7530, 7545]
+  # Категорийный контур O4: справочник категорий раз в неделю (у моста
+  # категория→ниши TTL нет — срез каждый прогон), кап фокуса C3.
+  max_categories: 200
+  categories_ttl_days: 7
   phases:
     default: niches_only          # смоук: только нишевые фазы
     sets:
       niches_only: {skip: [categories_list, niche_categories, category_daily, category_sellers, keyword_frequency, item_keywords]}
       full_winter: {}             # всё, когда включим O3–O5
+      # catchup = только C-блок (паритет с прод-yaml): категорийный контур
+      # без нишевых фаз; после O4 реально качает 4 категорийные фазы.
+      catchup: {skip: [niches_by_date, niche_items, niche_sellers, niche_keywords, keyword_frequency, item_keywords]}
 
 storage:
   backend: "postgres"

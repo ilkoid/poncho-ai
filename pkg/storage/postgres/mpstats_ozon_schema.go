@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Ozon-ветка MPStats (этапы O1–O3, 09.12): таблицы в отдельной Ozon-БД
+// Ozon-ветка MPStats (этапы O1–O4, 09–10.12): таблицы в отдельной Ozon-БД
 // (ozon_data_test / ozon_data_prod), схема слоя raw — канон poncho-oz
 // docs/db-layers.md: «слой = PG-схема, домен = префикс таблицы». Префикс
 // ozon_ (домен Ozon) + mpstats (источник) + сущность.
@@ -287,6 +287,221 @@ CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_keywords_word
     ON raw.ozon_mpstats_niche_keywords (word);
 `
 
+// ============================================================================
+// Категорийный контур O4 (этапы C1–C3): справочник категорий, мост
+// категория→ниши, недельные бакеты категории и топ-200 продавцов категории.
+// ============================================================================
+
+// ozonMpStatsCategoriesTableSQL — справочник категорий Ozon (/category/list).
+// Снимок «последний срез» (TTL-upsert): числового id нет, ключ — путь;
+// переименование = новая строка, старый путь остаётся «мёртвым» на старом
+// snapshot_date. COMMENT фиксирует: плоский список, внутреннее окно метрик,
+// несравнимость revenue с by_date/niches.
+const ozonMpStatsCategoriesTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_categories (
+    category_path     TEXT PRIMARY KEY,          -- единственный ключ: числового id нет
+    revenue           NUMERIC(20,2),
+    revenue_previous  NUMERIC(20,2),
+    sales             BIGINT,
+    sales_previous    BIGINT,
+    items             BIGINT,
+    items_previous    BIGINT,
+    items_with_sales  BIGINT,
+    brands            BIGINT,
+    sellers           BIGINT,
+    snapshot_date     DATE NOT NULL,             -- d2 прогона; мёртвые пути = старый snapshot_date
+    raw               JSONB NOT NULL,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_categories IS
+    'Справочник категорий Ozon MPStats (RAW, /category/list, снимок «последний срез» + TTL): 6303 уникальных пути (проба 10.12), плоский список, 10 полей, сортировка revenue desc. НЕ дерево и не полная вселенная категорий: /category/list не гарантирует наличие всех путей моста/фокуса (отсутствие пути в списке ≠ несуществующая категория; Downloader не отбрасывает такие пути). Числового id НЕТ: category_path — единственный ключ; переименование = новая строка, старый путь остаётся «мёртвым» с прежним snapshot_date — выборки словаря/фокуса/счётчиков только по MAX(snapshot_date). Метрики — внутреннее окно MPStats на дату вызова (d1/d2 ручка не принимает; date/currency намеренно не передаём); revenue_previous — предыдущее окно. ВАЖНО: revenue справочника НЕ сходится с /category/by_date и /category/niches (×2.0–2.6 — другое внутреннее окно, проба 10.12) — знаменателем долей брать нельзя: знаменатель — Σrevenue моста raw.ozon_mpstats_niche_categories того же (category_path, snapshot_date). Промо-веток в списке нет.';
+`
+
+const ozonMpStatsCategoriesSnapshotIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_categories_snapshot
+    ON raw.ozon_mpstats_categories (snapshot_date);
+`
+
+// ozonMpStatsNicheCategoriesTableSQL — мост «категория → её ниши»
+// (/category/niches), история срезов по snapshot_date. COMMENT фиксирует
+// contribution-семантику и запрет sum() по niche_id между категориями.
+const ozonMpStatsNicheCategoriesTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_niche_categories (
+    category_path                   TEXT   NOT NULL,   -- входной path (нормализованный)
+    snapshot_date                   DATE   NOT NULL,   -- = d2
+    niche_id                        BIGINT NOT NULL,   -- id ниши Ozon (ответ id)
+    rank                            INTEGER,           -- наша сортировка revenue desc (1 = лидер)
+    period_start                    DATE,              -- d1 вызова (окно метрик)
+    period_end                      DATE,              -- d2 вызова
+    name                            TEXT NOT NULL DEFAULT '',
+    revenue_percent                 NUMERIC(8,2),      -- вклад ниши в выручку категории, %
+    sales                           BIGINT,
+    sales_estimated                 BIGINT,
+    balance                         BIGINT,
+    revenue                         NUMERIC(20,2),
+    revenue_estimated               NUMERIC(20,2),
+    revenue_potential               NUMERIC(20,2),
+    revenue_per_items_average       NUMERIC(14,2),
+    revenue_per_items_with_sells_average NUMERIC(14,2),
+    lost_profit                     NUMERIC(20,2),
+    lost_profit_percent             NUMERIC(8,2),
+    items                           BIGINT,
+    items_with_sells                BIGINT,
+    items_with_sells_percent        NUMERIC(8,2),
+    items_with_count                BIGINT,
+    items_with_count_percent        NUMERIC(8,2),
+    live_items                      BIGINT,
+    sellers                         BIGINT,
+    sellers_with_sells              BIGINT,
+    sellers_with_sells_percent      NUMERIC(8,2),
+    brands                          BIGINT,
+    brands_with_sells               BIGINT,
+    brands_with_sells_percent       NUMERIC(8,2),
+    sales_per_items_average         NUMERIC(14,4),
+    sales_per_items_with_sells_average NUMERIC(14,4),
+    avg_price                       NUMERIC(14,2),
+    avg_price_with_sells            NUMERIC(14,2),     -- nullable в API
+    min_price                       NUMERIC(14,2),
+    min_price_with_sells            NUMERIC(14,2),
+    max_price                       NUMERIC(14,2),
+    max_price_with_sells            NUMERIC(14,2),
+    median_price                    NUMERIC(14,2),
+    median_price_with_sells         NUMERIC(14,2),     -- nullable в API
+    rating                          NUMERIC(10,2),     -- nullable; в примере спеки 464.8
+    rating_with_sells               NUMERIC(10,2),     -- nullable
+    comments                        NUMERIC(14,2),     -- nullable; дробное среднее, НЕ счётчик
+    turnover_in_days                NUMERIC(12,2),
+    raw                             JSONB NOT NULL,
+    updated_at                      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (category_path, snapshot_date, niche_id)
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_niche_categories IS
+    'Мост «категория → её ниши» (RAW, /category/niches, история срезов по snapshot_date=d2): ручка возвращает ПОЛНЫЙ набор ниш категории с долями вклада (contribution), НЕ поддерево и НЕ «предметы категории» — лист 7530 вернул 28 ниш, включая посторонние категории (7545 «Куртки и пуховики мужские», revenue_percent 0.09); «Одежда» — 303 строки, «Одежда/Женская одежда» — 215 (проба 10.12). Σrevenue строк = выручка категории за окно (проба: 10 804 210 345), Σrevenue_percent ≈ 100 (99.99). МЕТРИКИ СТРОКИ ПРИВЯЗАНЫ К ЗАПРОШЕННОМУ category_path: одна и та же ниша в разных категориях имеет разный revenue (7545: 4 786 189 812 в «Одежда» vs 23 587 232 в «Одежда/Женская одежда» vs 10 136 860 в листе 7530; 7530: 9 641 661 778 в родителях vs 10 533 245 184 в своём листе) — sum(revenue/sales) по niche_id МЕЖДУ КАТЕГОРИЯМИ и сравнение строк разных path без нормировки ЗАПРЕЩЕНЫ (двойной счёт; у /niche/sellers — тот же запрет). Храним ВСЕ возвращённые строки, не только наши ниши: фильтрация теряет доли соседей и знаменатель; отсутствие ниши в строке = её вклад 0/ниже среза. Метрики — окно [period_start, period_end]; graph/graph_sales_estimated (30 точек) — только в raw. rank — НАША пересортировка revenue desc (порядок выдачи проверен, но не контракт спеки). Пути нормализованы (пробелы вокруг «/» схлопнуты). Срез той же (category_path, snapshot_date) заменяется целиком атомарно (DELETE+INSERT); пустой ответ срез НЕ затирает. Знаменатель доли продавца категории — Σrevenue этого моста за то же (category_path, snapshot_date), НЕ list.revenue справочника (другое окно) и НЕ накопленная category_daily (non-shrink хранит полные недели — 28-дневную Σ не даёт).';
+`
+
+const ozonMpStatsNicheCategoriesNicheIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_categories_niche
+    ON raw.ozon_mpstats_niche_categories (niche_id);
+`
+
+const ozonMpStatsNicheCategoriesDateIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_niche_categories_date
+    ON raw.ozon_mpstats_niche_categories (snapshot_date);
+`
+
+// ozonMpStatsCategoryDailyTableSQL — недельные бакеты категории
+// (/category/by_date, groupBy=week). coverage_days/window_* фиксируют, сколько
+// дней периода и каким окном получено текущее значение; upsert не уменьшает
+// покрытие.
+const ozonMpStatsCategoryDailyTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_category_daily (
+    category_path      TEXT   NOT NULL,
+    period_date        DATE   NOT NULL,     -- НАЧАЛО периода (week: понедельник)
+    coverage_days      SMALLINT NOT NULL,   -- сколько дней периода попало в окно [window_d1,window_d2]
+    window_d1          DATE   NOT NULL,     -- окно вызова, которым получено текущее значение строки
+    window_d2          DATE   NOT NULL,
+    balance            BIGINT,
+    balance_price      NUMERIC(20,2),
+    avg_price          NUMERIC(14,2),
+    avg_sale_price     NUMERIC(14,2),
+    items              BIGINT,
+    items_with_sells   BIGINT,
+    brands             BIGINT,
+    brands_with_sells  BIGINT,
+    sellers            BIGINT,
+    sellers_with_sells BIGINT,
+    sales              BIGINT,
+    sales_estimated    BIGINT,
+    revenue            NUMERIC(20,2),
+    revenue_estimated  NUMERIC(20,2),
+    comments           NUMERIC(14,2),
+    rating             NUMERIC(10,2),
+    raw                JSONB NOT NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (category_path, period_date)
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_category_daily IS
+    'Недельные бакеты категории Ozon MPStats (RAW, /category/by_date, groupBy=week; 17 полей): единственный честный rollup категории (сумма ниш моста — двойной счёт). Бакеты выровнены по ПОНЕДЕЛЬНИКАМ, порядок desc (новейший первым). ЗНАЧЕНИЯ БАКЕТА КЛИПАЮТСЯ ОКНОМ [d1,d2] (проба 10.12): ведущий бакет помечен понедельником, но содержит только дни внутри окна — d1=2026-11-11 → period 11-09 = 20 343 275 844, d1=2026-11-14 → тот же period = 7 665 520 178 (остальные бакеты ±0.01%). Поэтому храним coverage_days (1..7) + window_d1/window_d2 и делаем upsert БЕЗ УМЕНЬШЕНИЯ ПОКРЫТИЯ (WHERE EXCLUDED.coverage_days >= существующего): неделя сначала живёт хвостовым фрагментом (coverage растёт 1→7), при выходе из окна получает полное значение 7 (полный бакет — средний или ведущий при d1=понедельник; хвостовой всегда частичный) и больше не укорачивается; равное покрытие перезаписывается (коррекции API), меньшее — игнорируется. Фактический диапазон = [GREATEST(period_date, window_d1), LEAST(period_date+6, window_d2)], длина = coverage_days. ВАЖНО: знаменатель 28-дневной доли из этой таблицы НЕ восстанавливается — к моменту, когда неделя становится ведущим бакетом, она уже сохранена полной (7) как средний бакет более раннего прогона, non-shrink оставляет 7; Σ сохранённых строк по окну = 27 + ISODOW(d1) дней (29..34), а не 28. Знаменатель доли — Σrevenue моста того же (category_path, snapshot_date). Σ бакетов СЫРОГО ответа одного вызова = выручка окна [d1,d2] до рубля (54 870 779 870 — проверено). Чистый недельный ряд — coverage_days=7; смешивать строки с разным coverage_days в одну сумму нельзя. Backfill старым окном на непустой таблице молча игнорируется (non-shrink) — только чистая таблица или ручной DELETE. ПОТОКИ: sales, sales_estimated, revenue, revenue_estimated; СНАПШОТ-НА-ПЕРИОД: balance*, avg_price*, items*, brands*, sellers*, comments, rating. У 3 новейших недель sales_estimated=revenue_estimated=0 — оценка не готова, НЕ ноль-метрика; следующий прогон долечивает upsert-ом.';
+`
+
+const ozonMpStatsCategoryDailyDateIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_category_daily_date
+    ON raw.ozon_mpstats_category_daily (period_date);
+`
+
+// ozonCategoryDailyAddCoverageSQL / ozonCategoryDailyAddWindowD1SQL /
+// ozonCategoryDailyAddWindowD2SQL — идемпотентная миграция dev-таблицы,
+// созданной промежуточной итерацией O4: CREATE TABLE IF NOT EXISTS новые
+// колонки не добавит (прецедент migrateOzonNicheItemsDecimalFields). NULL-
+// окна допустимы только для таких строк; их удаляет ozonCategoryDailyDropPreO4SQL
+// (в чистой таблице DDL создаёт NOT NULL, миграция — no-op).
+const ozonCategoryDailyAddCoverageSQL = `
+ALTER TABLE raw.ozon_mpstats_category_daily ADD COLUMN IF NOT EXISTS coverage_days SMALLINT NOT NULL DEFAULT 0;
+`
+
+const ozonCategoryDailyAddWindowD1SQL = `
+ALTER TABLE raw.ozon_mpstats_category_daily ADD COLUMN IF NOT EXISTS window_d1 DATE;
+`
+
+const ozonCategoryDailyAddWindowD2SQL = `
+ALTER TABLE raw.ozon_mpstats_category_daily ADD COLUMN IF NOT EXISTS window_d2 DATE;
+`
+
+// ozonCategoryDailyDropPreO4SQL — до-O4 строки dev-таблицы (window_d1 IS NULL)
+// не имеют достоверного окна/покрытия и ломают инвариант
+// coverage_days = |[period,period+6] ∩ [window_d1,window_d2]|; рабочий код их не
+// порождает (Source всегда передаёт окно). Идемпотентно: в чистой таблице 0.
+const ozonCategoryDailyDropPreO4SQL = `
+DELETE FROM raw.ozon_mpstats_category_daily WHERE window_d1 IS NULL;
+`
+
+// ozonMpStatsCategorySellersTableSQL — топ-200 продавцов категории
+// (/category/sellers, тело {}). Снапшот «на snapshot_date»; replace области
+// (category_path, snapshot_date).
+const ozonMpStatsCategorySellersTableSQL = `
+CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_category_sellers (
+    category_path                       TEXT   NOT NULL,
+    snapshot_date                       DATE   NOT NULL,
+    seller_id                           BIGINT NOT NULL,
+    position                            INTEGER,
+    name                                TEXT NOT NULL DEFAULT '',
+    ogrn                                TEXT NOT NULL DEFAULT '',
+    items                               BIGINT,
+    items_with_sells                    BIGINT,
+    items_with_sells_percent            NUMERIC(8,2),
+    brands                              BIGINT,
+    brands_with_sells                   BIGINT,
+    brands_with_sells_percent           NUMERIC(8,2),
+    sales                               BIGINT,
+    sales_estimated                     BIGINT,
+    revenue                             NUMERIC(20,2),
+    revenue_estimated                   NUMERIC(20,2),
+    sales_per_items_average             NUMERIC(14,2),
+    sales_per_items_with_sells_average  NUMERIC(14,2),
+    revenue_per_items_average           NUMERIC(14,2),
+    revenue_per_items_with_sells_average NUMERIC(14,2),
+    balance                             BIGINT,
+    balance_price                       NUMERIC(20,2),
+    avg_price                           NUMERIC(14,2),
+    rating                              NUMERIC(10,2),
+    comments                            NUMERIC(14,2),
+    raw                                 JSONB NOT NULL,
+    updated_at                          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (category_path, snapshot_date, seller_id)
+);
+
+COMMENT ON TABLE raw.ozon_mpstats_category_sellers IS
+    'Топ-200 продавцов категории Ozon MPStats (RAW, /category/sellers, снапшот на snapshot_date=d2): ручка отдаёт РОВНО 200 строк при любом теле ({} тоже) — кап сервера, total/startRow/endRow в конверте НЕТ; summary (4 граф-серии) — агрегат ТОП-200, НЕ всей категории, не хранится; отсутствие продавца ≠ доля 0 (ранг вне топа невидим, не вычисляется). Строки — 28д-агрегаты «на snapshot_date»; sum() по snapshot_date и суммирование одного продавца по категориям ЗАПРЕЩЕНЫ (окна перекрываются). СКОУП СТРОКИ — КАТЕГОРИЯ (гипотеза по контракту/WB-прецеденту): живая проба на «Одежда/Женская одежда» даёт Σrevenue топ-200 = 20 964 086 697 при знаменателе категории 54 870 779 870 — совместимо, но одной пробой скоуп НЕ доказан; до подтверждения не публиковать «долю в категории» как проверенный факт. Доля = seller.revenue / Σrevenue моста raw.ozon_mpstats_niche_categories того же (category_path, snapshot_date) — это точная выручка категории за то же окно (54 870 779 870 = Σ 5 недельных бакетов by_date до рубля, проба 10.12); category_daily знаменателем НЕ является (non-shrink хранит полные недели, Σ по окну 29..34 дня), делить на summary/топ-200 нельзя. Запись снапшота — replace области (category_path, snapshot_date): DELETE+INSERT в одной транзакции (иначе повторный прогон той же даты при сдвиге топ-200 оставит >200 строк); пустой data — DELETE не выполняется, старый срез остаётся. ogrn: 13 (ЮЛ)/15 (ИП) цифр, пустой = нет данных (15/200), НЕ уникален. rating (в примере спеки 485.27) и comments (дробное среднее, НЕ счётчик) спекой не описаны — гипотеза. graph/graph_revenue/graph_sales_estimated/graph_revenue_estimated — только в raw.';
+`
+
+const ozonMpStatsCategorySellersSellerIndexSQL = `
+CREATE INDEX IF NOT EXISTS idx_ozon_mpstats_category_sellers_seller
+    ON raw.ozon_mpstats_category_sellers (seller_id);
+`
+
 // ozonMpStatsRunsTableSQL — журнал прогонов (машинно-проверяемая полнота среза).
 const ozonMpStatsRunsTableSQL = `
 CREATE TABLE IF NOT EXISTS raw.ozon_mpstats_runs (
@@ -326,6 +541,25 @@ const ozonRunsAddKeywordRowsSQL = `
 ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS keyword_rows BIGINT NOT NULL DEFAULT 0;
 `
 
+// ozonRunsAddCategoryRowsSQL — идемпотентная миграция журнала (O4): 4 счётчика
+// категорийного контура. DEFAULT 0 сохраняет совместимость со старым бинарём
+// (его 19-колоночный INSERT продолжает работать — свойство отката, как у O3).
+const ozonRunsAddCategoryRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS categories_rows BIGINT NOT NULL DEFAULT 0;
+`
+
+const ozonRunsAddNicheCategoryRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS niche_category_rows BIGINT NOT NULL DEFAULT 0;
+`
+
+const ozonRunsAddCategoryDailyRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS category_daily_rows BIGINT NOT NULL DEFAULT 0;
+`
+
+const ozonRunsAddCategorySellerRowsSQL = `
+ALTER TABLE raw.ozon_mpstats_runs ADD COLUMN IF NOT EXISTS category_seller_rows BIGINT NOT NULL DEFAULT 0;
+`
+
 // initMpStatsOzonSchema создаёт Ozon-таблицы. Каждый DDL — отдельный Exec.
 func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := ensureOzonSchemas(ctx, pool); err != nil {
@@ -346,9 +580,26 @@ func initMpStatsOzonSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		{"idx_ozon_mpstats_niche_sellers_seller", ozonMpStatsNicheSellersSellerIndexSQL},
 		{"ozon_mpstats_niche_keywords", ozonMpStatsNicheKeywordsTableSQL},
 		{"idx_ozon_mpstats_niche_keywords_word", ozonMpStatsNicheKeywordsWordIndexSQL},
+		{"ozon_mpstats_categories", ozonMpStatsCategoriesTableSQL},
+		{"idx_ozon_mpstats_categories_snapshot", ozonMpStatsCategoriesSnapshotIndexSQL},
+		{"ozon_mpstats_niche_categories", ozonMpStatsNicheCategoriesTableSQL},
+		{"idx_ozon_mpstats_niche_categories_niche", ozonMpStatsNicheCategoriesNicheIndexSQL},
+		{"idx_ozon_mpstats_niche_categories_date", ozonMpStatsNicheCategoriesDateIndexSQL},
+		{"ozon_mpstats_category_daily", ozonMpStatsCategoryDailyTableSQL},
+		{"idx_ozon_mpstats_category_daily_date", ozonMpStatsCategoryDailyDateIndexSQL},
+		{"ozon_mpstats_category_daily_coverage_days", ozonCategoryDailyAddCoverageSQL},
+		{"ozon_mpstats_category_daily_window_d1", ozonCategoryDailyAddWindowD1SQL},
+		{"ozon_mpstats_category_daily_window_d2", ozonCategoryDailyAddWindowD2SQL},
+		{"ozon_mpstats_category_daily_drop_pre_o4", ozonCategoryDailyDropPreO4SQL},
+		{"ozon_mpstats_category_sellers", ozonMpStatsCategorySellersTableSQL},
+		{"idx_ozon_mpstats_category_sellers_seller", ozonMpStatsCategorySellersSellerIndexSQL},
 		{"ozon_mpstats_runs", ozonMpStatsRunsTableSQL},
 		{"ozon_mpstats_runs_seller_rows", ozonRunsAddSellerRowsSQL},
 		{"ozon_mpstats_runs_keyword_rows", ozonRunsAddKeywordRowsSQL},
+		{"ozon_mpstats_runs_categories_rows", ozonRunsAddCategoryRowsSQL},
+		{"ozon_mpstats_runs_niche_category_rows", ozonRunsAddNicheCategoryRowsSQL},
+		{"ozon_mpstats_runs_category_daily_rows", ozonRunsAddCategoryDailyRowsSQL},
+		{"ozon_mpstats_runs_category_seller_rows", ozonRunsAddCategorySellerRowsSQL},
 	} {
 		if _, err := pool.Exec(ctx, stmt.sql); err != nil {
 			return fmt.Errorf("%s: %w", stmt.name, err)
@@ -421,6 +672,10 @@ func grantOzonMpStatsReadonly(ctx context.Context, pool *pgxpool.Pool) error {
 			"ozon_mpstats_niche_items",
 			"ozon_mpstats_niche_sellers",
 			"ozon_mpstats_niche_keywords",
+			"ozon_mpstats_categories",
+			"ozon_mpstats_niche_categories",
+			"ozon_mpstats_category_daily",
+			"ozon_mpstats_category_sellers",
 			"ozon_mpstats_runs",
 		} {
 			if _, err := pool.Exec(ctx,
