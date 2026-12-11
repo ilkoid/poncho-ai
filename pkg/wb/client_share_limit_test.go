@@ -30,6 +30,44 @@ func TestShareRateLimit_AliasesResolveToCanonical(t *testing.T) {
 	}
 }
 
+// TestShareRateLimit_ContentDirsNineAliases — все девять ручек справочников
+// WB Content API (contentdirs) обязаны делить ОДНО ведро «Контент» 100 req/min:
+// SetRateLimit на get_wb_colors + ShareRateLimit на восемь остальных. Девять
+// раздельных лимитеров дали бы 900 req/min → 429-шторм.
+func TestShareRateLimit_ContentDirsNineAliases(t *testing.T) {
+	c := New("test_key")
+
+	toolIDs := []string{
+		"get_wb_colors",
+		"get_wb_genders",
+		"get_wb_seasons",
+		"get_wb_vats",
+		"get_wb_countries",
+		"get_wb_tnved",
+		"get_wb_tnved_all",
+		"get_wb_okpd",
+		"get_wb_okpd_all",
+	}
+	c.SetRateLimit(toolIDs[0], 100, 5, 100, 5)
+	c.ShareRateLimit(toolIDs[0], toolIDs[1:]...)
+
+	if len(c.limiters) != 1 {
+		t.Fatalf("limiters = %d, want 1 (все девять ручек — одно ведро)", len(c.limiters))
+	}
+	canonical, ok := c.limiters[toolIDs[0]]
+	if !ok {
+		t.Fatalf("%s: limiter не зарегистрирован", toolIDs[0])
+	}
+	for _, id := range toolIDs {
+		if got := c.resolveToolID(id); got != toolIDs[0] {
+			t.Errorf("resolveToolID(%q) = %q, want %q", id, got, toolIDs[0])
+		}
+		if got := c.getOrCreateLimiter(id, 999, 99); got != canonical {
+			t.Errorf("getOrCreateLimiter(%q) вернул не общий лимитер", id)
+		}
+	}
+}
+
 // TestShareRateLimit_429OnAliasDropsCanonicalToAPIFloor — 429 на alias-ручке
 // снижает ОБЩИЙ limiter до api floor канонического toolID (адаптив общий),
 // а не отдельное ведро алиаса.

@@ -287,6 +287,71 @@ func (c *Client) GetTnved(ctx context.Context, baseURL string, rateLimit int, bu
 	return resp.Data, nil
 }
 
+// GetTnvedAll возвращает полный справочник кодов ТН ВЭД (directory/tnved/all).
+// search — необязательный префикс кода (до 10 символов); пусто = весь справочник.
+// Коды — строки, байт-в-байт: часть с ведущим нулём ('0101210000'), часть без.
+func (c *Client) GetTnvedAll(ctx context.Context, baseURL string, rateLimit int, burst int, search string) ([]TnvedAllCode, error) {
+	params := url.Values{}
+	if search != "" {
+		params.Set("search", search)
+	}
+	params.Set("locale", "ru")
+
+	var resp APIResponse[[]TnvedAllCode]
+
+	err := c.Get(ctx, "get_wb_tnved_all", baseURL, rateLimit, burst, "/api/content/v2/directory/tnved/all", params, &resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error {
+		return nil, fmt.Errorf("wb logic error: %s", resp.ErrorText)
+	}
+	return resp.Data, nil
+}
+
+// GetOkpd возвращает коды ОКПД2 конкретного предмета (directory/okpd).
+// search — необязательный фрагмент кода через точку; пусто = все коды предмета.
+func (c *Client) GetOkpd(ctx context.Context, baseURL string, rateLimit int, burst int, subjectID int, search string) ([]OkpdCode, error) {
+	params := url.Values{}
+	params.Set("subjectId", fmt.Sprintf("%d", subjectID))
+	if search != "" {
+		params.Set("search", search)
+	}
+	params.Set("locale", "ru")
+
+	var resp APIResponse[[]OkpdCode]
+
+	err := c.Get(ctx, "get_wb_okpd", baseURL, rateLimit, burst, "/api/content/v2/directory/okpd", params, &resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error {
+		return nil, fmt.Errorf("wb logic error: %s", resp.ErrorText)
+	}
+	return resp.Data, nil
+}
+
+// GetOkpdAll возвращает полный справочник кодов ОКПД2 (directory/okpd/all).
+// search — необязательный префикс кода через точку; пусто = весь справочник.
+func (c *Client) GetOkpdAll(ctx context.Context, baseURL string, rateLimit int, burst int, search string) ([]OkpdCode, error) {
+	params := url.Values{}
+	if search != "" {
+		params.Set("search", search)
+	}
+	params.Set("locale", "ru")
+
+	var resp APIResponse[[]OkpdCode]
+
+	err := c.Get(ctx, "get_wb_okpd_all", baseURL, rateLimit, burst, "/api/content/v2/directory/okpd/all", params, &resp)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error {
+		return nil, fmt.Errorf("wb logic error: %s", resp.ErrorText)
+	}
+	return resp.Data, nil
+}
+
 /* 
 Сценарий использования GetTnved (Flow)
 Вот как это будет выглядеть в диалоге с агентом:

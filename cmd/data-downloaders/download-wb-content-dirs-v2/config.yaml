@@ -1,0 +1,36 @@
+# ============================================================================
+# WB Content API — справочники значений (colors/kinds/countries/seasons/vat/
+# tnved/okpd + subject-привязки). PG-only. Локальный/смоук — этот файл:
+# pg_database: wb_data_prod (локальная wb_data_prod — тестовая среда; прод —
+# VPS2). Прод-конфиг — cmd/.configs/download-all/download-wb-content-dirs-v2-PG.yaml.
+# ============================================================================
+
+wb:
+  api_key: ""                        # литерал-секрет ЗАПРЕЩЁН; ключ ТОЛЬКО из env
+  base_url: ""                       # пусто → NewWBSource подставит wb.CardsBaseURL
+  timeout: "30s"
+  retry_attempts: 10                 # канон 429-ретраев для новых загрузчиков
+  retry_epsilon_ms: 110              # ε к X-Ratelimit-Retry (канон 110)
+
+content_dirs:
+  api_key_env: "WB_API_CONTENT_KEY"  # токен категории «Контент» (секрет в .env)
+  only: []                           # [] = все 9; имена: colors, kinds, countries,
+                                     # seasons, vat, tnved_all, okpd_all,
+                                     # tnved_subjects, okpd_subjects
+  subject_ids: []                    # [] = список предметов из wb_content_subjects
+                                     # (создаётся download-wb-content-dict-v2);
+                                     # непусто = статический список (БД не читается)
+  rate_limits:                       # одно ведро «Контент»: 100 req/min, burst 5
+    content_rate: 100                # desired rate
+    content_burst: 5                 # desired burst
+    content_api: 100                 # swagger floor
+    content_api_burst: 5             # swagger burst
+
+# ============================================================================
+# Хранение — PG-only.
+# ============================================================================
+storage:
+  backend: "postgres"                # PG-only: SQLite-адаптера у домена нет
+  pg_dsn: ""                          # пусто = DSN из PGHOST/PGPORT/PGUSER + pg_database
+  pg_database: "wb_data_prod"         # локальная = тестовая среда (прод — VPS2)
+  pg_password_env: "PG_PWD"           # пароль ТОЛЬКО из env, не в argv и не в YAML

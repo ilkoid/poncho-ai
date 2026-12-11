@@ -53,8 +53,25 @@ type Color struct {
 }
 
 type Country struct {
-    Name     string `json:"name"`     // "Китай"
-    FullName string `json:"fullName"` // "Китайская Народная Республика"
+	ID       int    `json:"id"`       // ID страны (15000170)
+	Name     string `json:"name"`     // "Китай"
+	FullName string `json:"fullName"` // "Китайская Народная Республика"
+}
+
+// TnvedAllCode — код полного справочника ТН ВЭД (directory/tnved/all).
+// Код — строка, байт-в-байт: часть кодов с ведущим нулём ('0101210000'),
+// часть без ('4015900000'); длина/формат не нормализуются.
+type TnvedAllCode struct {
+	Tnved       string `json:"tnved"`
+	Description string `json:"description"`
+}
+
+// OkpdCode — код справочника ОКПД2 (directory/okpd, directory/okpd/all).
+// Код — строка, байт-в-байт: 8 или 12 символов с точками ('01.11.11',
+// '01.11.11.110').
+type OkpdCode struct {
+	Okpd2       string `json:"okpd2"`
+	Description string `json:"description"`
 }
 
 // Brand представляет бренд в справочнике WB
