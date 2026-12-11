@@ -1,0 +1,61 @@
+# ============================================================================
+# WB Content API — справочник (родительские категории → предметы → характеристики)
+# PG-only. Локальный/смоук — этот файл: pg_database: wb_data_test.
+# Прод — cmd/.configs/download-all/download-wb-content-dict-v2-PG.yaml: wb_data_prod.
+# ============================================================================
+
+wb:
+  api_key: ""                        # литерал-секрет ЗАПРЕЩЁН; ключ ТОЛЬКО из env
+  base_url: ""                       # пусто → NewWBSource подставит wb.CardsBaseURL
+  timeout: "30s"
+  retry_attempts: 10                 # канон 429-ретраев для новых загрузчиков
+  retry_epsilon_ms: 110              # ε к X-Ratelimit-Retry (канон 110)
+
+# ============================================================================
+# Справочник: YAML-фильтр инкрементального прогона.
+# ============================================================================
+content_dict:
+  api_key_env: "WB_API_CONTENT_KEY"  # токен категории «Контент» (секрет в .env)
+  parent_ids: []                     # [] = все родительские категории (ПОЛНЫЙ прогон);
+                                     # [479] = одна категория (частичный/смоук)
+  subject_ids: []                    # опционально: добор характеристик предметов;
+                                     # НЕСОВМЕСТИМ с непустым parent_ids — ошибка на старте Run
+  adaptive_probe_after: 10
+  max_backoff_seconds: 60
+  # Пустой ответ charcs/subjects: домен ретраит 3 раза, затем по умолчанию ошибка.
+  #   В ПОЛНОМ прогоне allow-флаг = per-dimension skip HWM-гейта:
+  #   allow_empty_subjects снимает ОБА гейта (subjects И charcs — характеристики
+  #   пустых subjects не скачаны); allow_empty_charcs — только гейт charcs.
+  #   В ЧАСТИЧНОМ прогоне пустой набор может быть сжатием scope → allow_shrink: true
+  #   нужен ТОЛЬКО для непустого меньшего набора charcs (в т.ч. allow_empty_charcs:
+  #   subjects непусты, charcs пусты). Пустой СПИСОК subjects — не сжатие: категория
+  #   исключается из scope целиком (старые строки остаются).
+  #   В subject_ids-доборе пустой набор при существующем предмете → 0,nil без
+  #   shrink-гарда: allow_shrink НЕ нужен.
+  allow_empty_charcs: false          # true = пустой charcs предмета не ошибка (лог + счётчик)
+  allow_empty_subjects: false        # true = пустой список предметов категории не ошибка
+  # Сжатие scope частичного прогона (новый набор меньше текущего: короткая
+  # страница, легитимная чистка): false = отказ с ошибкой до DELETE; true = разрешить.
+  allow_shrink: false
+  rate_limits:                       # на ручку 4 ключа: desired / swagger floor, req/min
+    parent_categories: 100           # общее ведро «Контент»: 100 req/min, burst 5
+    parent_categories_burst: 5
+    parent_categories_api: 100
+    parent_categories_api_burst: 5
+    subjects: 100
+    subjects_burst: 5
+    subjects_api: 100
+    subjects_api_burst: 5
+    characteristics: 100
+    characteristics_burst: 5
+    characteristics_api: 100
+    characteristics_api_burst: 5
+
+# ============================================================================
+# Хранение — PG-only.
+# ============================================================================
+storage:
+  backend: "postgres"                # PG-only: SQLite-адаптера у домена нет
+  pg_dsn: ""                          # пусто = DSN из PGHOST/PGPORT/PGUSER + pg_database
+  pg_database: "wb_data_test"         # прод: wb_data_prod; смоук: wb_data_test
+  pg_password_env: "PG_PWD"           # пароль ТОЛЬКО из env, не в argv и не в YAML

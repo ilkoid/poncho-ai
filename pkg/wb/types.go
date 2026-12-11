@@ -40,6 +40,11 @@ type Characteristic struct {
 	CharcType   int    `json:"charcType"`  // 1: string, 4: number
 	HasFilter   bool   `json:"hasFilter"`  // используется в фильтрах маркетплейса
 	IsVariable  bool   `json:"isVariable"` // вариативная характеристика
+	// ExistNamedField — способ передачи характеристики в запрос карточки:
+	// true — отдельным параметром запроса, false — внутри массива characteristics
+	// (02-items.yaml:615-641). omitempty: вывод LLM-тула get_wb_characteristics
+	// при false идентичен прежнему, поле появляется только при true.
+	ExistNamedField bool `json:"existNamedField,omitempty"`
 }
 
 type Color struct {
