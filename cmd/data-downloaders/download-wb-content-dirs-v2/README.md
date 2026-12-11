@@ -25,7 +25,8 @@ PG-таблицы `wb_content_dir_*`.
 ## Быстрый старт
 
 ```bash
-set -a; source /Users/ilkoid/dev/poncho-ai/.env; set +a
+# из корня репо (там же .env)
+set -a; source .env; set +a
 
 # mock: MockSource + DiscardWriter, БД НЕ открывается вообще (ни API, ни PG)
 go run ./cmd/data-downloaders/download-wb-content-dirs-v2 \
