@@ -129,7 +129,10 @@ contentdict (`0x57564230434F4E54` «WVB0CONT»).
 `SetRateLimit("get_wb_colors", ...)` + `ShareRateLimit` на восемь остальных
 toolID → один лимитер на все девять ручек. Ретраи — `wb.retry_attempts: 10`,
 `wb.retry_epsilon_ms: 110`. Полный прогон subject-ручек по 554 предметам ≈
-1 108 запросов, ~12–18 минут; запускать вне ночного окна 00:05 и промо-блока.
+1 108 запросов, ~12–18 минут. Встроен в конец ночного блока (Phase 6c на Mac,
+6b на VPS2) — после `download-wb-content-dict-v2` и подальше от cards
+(Phase 1), чтобы не делить с ними ведро «Контент». Ручной прогон днём — вне
+окна промо-блока (на VPS2 10:00).
 
 ## Конфиг
 
@@ -141,4 +144,6 @@ VPS2). Прод-конфиг:
 `WB_API_CONTENT_KEY` (`.env`), имя — `content_dirs.api_key_env`; резолв: env
 по имени, иначе `wb.api_key`.
 
-Домен в ночной крон и `download-all*.sh` пока НЕ встроен — прогон ручной.
+Встроен в ночные `download-all.sh` (Mac, Phase 6c) и `download-all-v2.sh`
+(VPS2, Phase 6b) — строго после `download-wb-content-dict-v2`
+(subject-ручки читают `wb_content_subjects`).

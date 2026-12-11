@@ -200,4 +200,6 @@ rate_limits` (4 ключа на ручку), ретраи — `wb.retry_attempts
 «Контент» — env `WB_API_CONTENT_KEY` (`.env`), имя — `content_dict.api_key_env`;
 резолв: env по имени, иначе `wb.api_key`.
 
-Домен в ночной крон пока НЕ встроен — прогон ручной.
+Встроен в ночные `download-all.sh` (Mac, Phase 6c) и `download-all-v2.sh`
+(VPS2, Phase 6b) — до `download-wb-content-dirs-v2` (тот читает
+`wb_content_subjects`). Ручной прогон — `--parent-id` / `--subject-id`.

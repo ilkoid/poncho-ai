@@ -193,6 +193,17 @@ run go run "$PONCHO/cmd/data-downloaders/download-wb-whremains-v2" --config "$C/
 echo "── Phase 6b: Size availability (analytical) ──"
 run go run "$PONCHO/cmd/data-analyzers/size-availability-report" --config "$C/size-availability-PG.yaml"
 
+# ── Phase 6c: Catalog directories — справочники WB Content API (PG-only):
+#    wb-content-dict (категории/предметы/характеристики) → wb-content-dirs
+#    (9 справочников значений). Строго после dict: subject-ручки dirs читают
+#    список предметов из wb_content_subjects. В конце ночи — чтобы не делить
+#    ведро «Контент» 100 req/min с cards (Phase 1); справочники меняются редко,
+#    свежесть к утру не критична, но каждый день — без дрейфа. Обе утилиты
+#    не принимают --backend: PG-only. ──
+echo "── Phase 6c: Catalog directories ──"
+run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dict-v2" --config "$C/download-wb-content-dict-v2-PG.yaml"
+run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dirs-v2" --config "$C/download-wb-content-dirs-v2-PG.yaml"
+
 # ── Phase 7: PG Maintenance — финальный лёгкий проход (ANALYZE всех таблиц,
 #    чтобы дневные отчёты/анализаторы работали по свежим статистикам) ──
 echo "── Phase 7: PG Maintenance (ANALYZE all) ──"
