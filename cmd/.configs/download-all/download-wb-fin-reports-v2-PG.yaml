@@ -1,0 +1,35 @@
+# ============================================================================
+# WB финансовые отчёты — ПРОД-конфиг (download-all-семья).
+# Полный прогон: only: [] → все 4 части (headers, rows, acquiring, tariffs),
+# период days=2 (вчера и позавчера, МСК). Запускается ночным download-all*.sh
+# (встраивание — отдельной задачей координатора); ручной прогон — флагами
+# --only / --from / --to.
+# Секретов нет: токен — env WB_STAT (.env), finance fallback — WB_API_KEY.
+# ============================================================================
+
+wb:
+  api_key: ""
+  base_url: ""
+  timeout: "10m"
+  retry_attempts: 10                 # канон 429-ретраев: 10 попыток, ε 110 мс
+  retry_epsilon_ms: 110
+
+fin_reports:
+  api_key_env: "WB_STAT"
+  only: []                           # [] = все 4 части
+  days: 2
+  rate_limits:                       # finance 1 req/min burst 1; tariffs 1/min burst 2
+    sales_list_rate: 1
+    sales_list_burst: 1
+    sales_detailed_rate: 1
+    sales_detailed_burst: 1
+    acquiring_rate: 1
+    acquiring_burst: 1
+    tariffs_rate: 1
+    tariffs_burst: 2
+
+storage:
+  backend: "postgres"
+  pg_dsn: ""
+  pg_database: "wb_data_prod"
+  pg_password_env: "PG_PWD"

@@ -1,0 +1,36 @@
+# ============================================================================
+# WB финансовые отчёты — сырьё для юнит-экономики. PG-only.
+# Локальный/смоук — этот файл: pg_database wb_data_prod (локальная
+# wb_data_prod — тестовая среда; прод — VPS2). Прод-конфиг —
+# cmd/.configs/download-all/download-wb-fin-reports-v2-PG.yaml.
+# ============================================================================
+
+wb:
+  api_key: ""                        # литерал-секрет ЗАПРЕЩЁН; ключ ТОЛЬКО из env
+  base_url: ""                       # хосты передаются явно (finance-api/common-api)
+  timeout: "10m"                     # большие ответы detailed; CLI также ставит 10m
+  retry_attempts: 10                 # канон 429-ретраев для новых загрузчиков
+  retry_epsilon_ms: 110              # ε к X-Ratelimit-Retry (канон 110)
+
+fin_reports:
+  api_key_env: "WB_STAT"             # токен finance/statistics (секрет в .env)
+  only: []                           # [] = все 4: headers, rows, acquiring, tariffs
+  days: 2                            # days-режим заканчивается вчера (МСК)
+  rate_limits:                       # finance 1 req/min burst 1; tariffs 1/min burst 2
+    sales_list_rate: 1
+    sales_list_burst: 1
+    sales_detailed_rate: 1
+    sales_detailed_burst: 1
+    acquiring_rate: 1
+    acquiring_burst: 1
+    tariffs_rate: 1
+    tariffs_burst: 2
+
+# ============================================================================
+# Хранение — PG-only.
+# ============================================================================
+storage:
+  backend: "postgres"                # PG-only: SQLite-адаптера у домена нет
+  pg_dsn: ""                          # пусто = DSN из PGHOST/PGPORT/PGUSER + pg_database
+  pg_database: "wb_data_prod"         # локальная = тестовая среда (прод — VPS2)
+  pg_password_env: "PG_PWD"           # пароль ТОЛЬКО из env, не в argv и не в YAML

@@ -225,6 +225,13 @@ func TestMapDetailedRow_Parity(t *testing.T) {
 	if got.RebillLogisticOrg == "" {
 		t.Errorf("RebillLogisticOrg пуст — потеряно поле rebillLogisticOrg")
 	}
+	// audit 12.12: title/orderId декодировались, но терялись в маппере.
+	if got.Title != "ДС тарелка" {
+		t.Errorf("Title = %q, want \"ДС тарелка\"", got.Title)
+	}
+	if got.OrderID != 2816993144 {
+		t.Errorf("OrderID = %d, want 2816993144", got.OrderID)
+	}
 }
 
 // TestFlexFloat_NumberAndString покрывает, что flexFloat принимает оба формата

@@ -689,6 +689,11 @@ type RealizationReportRow struct {
 	StickerID         string  `json:"sticker_id,omitempty"`          // Стикер МП
 	Country           string  `json:"country,omitempty"`             // Страна продажи
 	RebillLogisticOrg string  `json:"rebill_logistic_org,omitempty"` // Организатор перевозки
+
+	// Поля, которые salesReportDetailedRow декодирует, но маппер терял
+	// (аудит 12.12): title — название карточки, orderId — ID заказа.
+	Title   string `json:"title,omitempty"`
+	OrderID int64  `json:"order_id,omitempty"`
 }
 
 // ReportDetailByPeriodRequest представляет запрос к API отчета реализации.

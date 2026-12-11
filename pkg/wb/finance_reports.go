@@ -471,6 +471,8 @@ func mapDetailedRowToRealization(d salesReportDetailedRow) RealizationReportRow 
 		StickerID:         d.StickerID,
 		Country:           d.Country,
 		RebillLogisticOrg: d.RebillLogisticOrg,
+		Title:             d.Title,
+		OrderID:           d.OrderID,
 	}
 }
 
