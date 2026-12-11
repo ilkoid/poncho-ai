@@ -274,6 +274,11 @@ maint opsales
 run go run "$PONCHO/cmd/data-downloaders/download-wb-opsales-v2" --config "$C/download-wb-opsales-PG.yaml" --backend postgres
 maint sales
 run go run "$PONCHO/cmd/data-downloaders/download-wb-sales-v2" --config "$C/download-wb-sales-PG.yaml" --backend postgres ${DAYS:+--days=$DAYS}
+
+# ── Phase 3b: Fin reports (unit economics) ──
+# PG-only, без --backend; строго после sales: общий лимит detailed 1 req/min,
+# параллельный запуск даст 429. Горизонт — неделя (решение владельца 12.12).
+run go run "$PONCHO/cmd/data-downloaders/download-wb-fin-reports-v2" --config "$C/download-wb-fin-reports-v2-PG.yaml" --days 7
 # Регион-продажи (API) сняты 10.11.2026: ручка /api/v1/analytics/region-sale
 # отключена WB окончательно — 404 «This method is deprecated» каждую ночь
 # с 07.11 (release-notes id=590); из спеки 08.11 путь удалён. Данные даёт
