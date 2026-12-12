@@ -1,0 +1,98 @@
+# ============================================================================
+# WB money-отчёты — ПРОД-конфиг (download-all-семья).
+# Полный прогон: only: [] → все 7 частей (storage, acceptance, measurements,
+# deductions, returns, tariffs, balance), период days=8 (окно в 8 дней,
+# заканчивается вчера, МСК). storage режется по 8 дней, acceptance — по 31
+# внутри загрузчика; measurements/deductions сужаются watermark'ом (max−7).
+# Запускается ночным download-all*.sh (встраивание — отдельной задачей
+# координатора); ручной прогон — флагами --only / --from / --to / --days.
+# Секретов нет: токены — env-имена (значения только в .env).
+#
+# Ключи:
+#   - api_key_env        — seller-analytics (аналитика): платное хранение,
+#     приёмка, замеры, удержания, возвраты;
+#   - tariffs_api_key_env — common-api: тарифы box/pallet/return (WB_STAT);
+#   - balance_api_key_env — finance-api: баланс (WB_API_KEY, категория «Финансы»;
+#     WB_STAT на балансе получает 403 scope).
+# ============================================================================
+
+wb:
+  api_key: ""
+  base_url: ""
+  timeout: "30m"                     # потоки paid_storage/acceptance
+  retry_attempts: 10                 # канон 429-ретраев: 10 попыток, ε 110 мс
+  retry_epsilon_ms: 110
+
+money_reports:
+  api_key_env: "WB_API_ANALYTICS_AND_PROMO_KEY"
+  tariffs_api_key_env: "WB_STAT"
+  balance_api_key_env: "WB_API_KEY"
+  only: []                           # [] = все 7 частей
+  days: 8                            # перекрытие 8 дней: перерасчёты хранения (originalDate) и лаг начисления приёмки
+  poll_interval_sec: 5               # статус task-flow: 1/5с, burst 5
+  poll_timeout_min: 30
+
+  # Лимиты из живой разведки 2026-12-12. Два уровня: desired (burst/rate) и
+  # api (swagger-recovery floor). Осторожный старт: desired = api.
+  rate_limits:
+    # storage: create 1/min burst 5; status 12/min (1/5с) burst 5; download 1/min burst 1
+    storage_create: 1
+    storage_create_burst: 5
+    storage_create_api: 1
+    storage_create_api_burst: 5
+    storage_status: 12
+    storage_status_burst: 5
+    storage_status_api: 12
+    storage_status_api_burst: 5
+    storage_download: 1
+    storage_download_burst: 1
+    storage_download_api: 1
+    storage_download_api_burst: 1
+
+    # acceptance: create/download 1/min burst 1; status 12/min (1/5с) burst 1
+    acceptance_create: 1
+    acceptance_create_burst: 1
+    acceptance_create_api: 1
+    acceptance_create_api_burst: 1
+    acceptance_status: 12
+    acceptance_status_burst: 1
+    acceptance_status_api: 12
+    acceptance_status_api_burst: 1
+    acceptance_download: 1
+    acceptance_download_burst: 1
+    acceptance_download_api: 1
+    acceptance_download_api_burst: 1
+
+    # замеры и удержания: 1/min burst 1, вёдра РАЗНЫЕ
+    measurements: 1
+    measurements_burst: 1
+    measurements_api: 1
+    measurements_api_burst: 1
+    deductions: 1
+    deductions_burst: 1
+    deductions_api: 1
+    deductions_api_burst: 1
+
+    # возвраты: 1/min burst 10
+    returns: 1
+    returns_burst: 10
+    returns_api: 1
+    returns_api_burst: 10
+
+    # тарифы: 60/min burst 5 (заголовок x-ratelimit-limit = burst)
+    tariffs: 60
+    tariffs_burst: 5
+    tariffs_api: 60
+    tariffs_api_burst: 5
+
+    # баланс: 1/min burst 1
+    balance: 1
+    balance_burst: 1
+    balance_api: 1
+    balance_api_burst: 1
+
+storage:
+  backend: "postgres"
+  pg_dsn: ""
+  pg_database: "wb_data_prod"
+  pg_password_env: "PG_PWD"

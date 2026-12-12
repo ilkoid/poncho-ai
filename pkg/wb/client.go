@@ -671,6 +671,18 @@ func (c *Client) getWithKey(ctx context.Context, toolID string, baseURL string, 
 	}, dest)
 }
 
+// GetWithFinanceKey выполняет GET с finance-ключом (financeKey, если задан,
+// иначе apiKey). Нужен для finance-api ручек, которые отвергают
+// statistics-scoped ключ по scope (например, /api/v1/account/balance: 403
+// "scope is not allowed for this resource"). Тот же протокол ретраев/лимитов,
+// что у Get.
+func (c *Client) GetWithFinanceKey(ctx context.Context, toolID string, baseURL string, rateLimit int, burst int, path string, params url.Values, dest interface{}) error {
+	c.mu.RLock()
+	key := c.financeKey
+	c.mu.RUnlock()
+	return c.getWithKey(ctx, toolID, baseURL, rateLimit, burst, path, params, key, dest)
+}
+
 // GetStream выполняет GET запрос с rate limiting и retries,
 // но вместо io.ReadAll + json.Unmarshal использует json.Decoder
 // для потоковой десериализации прямо из resp.Body.
