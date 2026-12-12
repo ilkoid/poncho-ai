@@ -344,6 +344,21 @@ run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dict-v2" --config "
 run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dirs-v2" --config "$C/download-wb-content-dirs-v2-PG.yaml"
 
 ###############################################################################
+#  Phase 6c: Money reports — денежный блок WB, issue #5 (PG-only, без --backend).
+#  RAW: приёмка, замеры, удержания, возвраты + снапшоты тарифов/баланса;
+#  платное хранение — агрегатом analytical.paid_storage_daily по SKU/день
+#  (сырьё ≥1,27 ГБ за 8 дней не храним — решение владельца 12.12).
+#  В конце ночи: первый прогон на пустых таблицах добирает полный архив
+#  замеров/удержаний watermark'ом (до ~45 мин при 1 req/min), продажи/остатки
+#  (Phase 3–4) это не задерживает, свежесть денег к утру не критична.
+#  Окно 8 дней — в YAML (перерасчёты originalDate, лаг приёмки); строго
+#  последовательно: у ручек общие ведра 1 req/min.
+###############################################################################
+
+log "── Phase 6c: Money reports ──"
+run go run "$PONCHO/cmd/data-downloaders/download-wb-money-reports-v2" --config "$C/download-wb-money-reports-v2-PG.yaml"
+
+###############################################################################
 #  Phase 7: PG Maintenance — финальный лёгкий проход (ANALYZE всех таблиц)
 ###############################################################################
 
