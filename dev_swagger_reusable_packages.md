@@ -4,7 +4,7 @@
 **Статус**: Целевая архитектура (To Be) — см. секцию «Текущий статус реализации».
 **Связанные документы**:
 - [dev_v2_downloader.md](dev_v2_downloader.md) — v2-архитектура утилит (Source/Writer, Downloader в pkg/, тонкие драйверы)
-- [CLAUDE.md](CLAUDE.md) — WB API Swagger Docs, safety rules
+- [AGENTS.md](AGENTS.md) — WB API Swagger Docs, safety rules
 - [dev_manifest.md](dev_manifest.md) — Port & Adapter (Rule 6), pkg/ vs cmd/
 
 ---
@@ -218,7 +218,7 @@ func (d *Downloader) Run(ctx context.Context, opts Options) (*Result, error) {
 
 - [ ] Добавить sandbox-константы для оставшихся 5 доменов в `pkg/wb/`
 - [ ] Создать `pkg/wb/interfaces.go` с readonly-интерфейсами
-- [ ] Обновить этот файл (статус реализации) + CLAUDE.md
+- [ ] Обновить этот файл (статус реализации) + AGENTS.md
 
 ### Read-only миграция (по `dev_v2_downloader.md`)
 
@@ -257,7 +257,7 @@ func (d *Downloader) Run(ctx context.Context, opts Options) (*Result, error) {
 - [ ] `grep -r "Update\|Create\|Delete" pkg/tools/std/` → только в readonly-контексте
 
 **Документация:**
-- [ ] Обновить этот файл (статус) + CLAUDE.md
+- [ ] Обновить этот файл (статус) + AGENTS.md
 
 ---
 

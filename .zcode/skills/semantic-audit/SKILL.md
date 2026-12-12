@@ -27,7 +27,7 @@ description: Аудит планов реализации и требовани�
 | данных | MCP `pg-readonly-test` (wb_data_test), при необходимости `pg-readonly` (prod, READ ONLY) | `db` + `as_of` |
 | спеке WB | `docs/wb_api_swagger/12-reports.yaml` (канон orders/sales), др. YAML | file:line в тексте |
 | коде/схеме | чтение `pkg/storage/postgres/*_schema.go`, `pkg/*/types.go` | `git` sha |
-| семантике денег | `dev_region_sales_replacement.md` (две семантики), CLAUDE.md «Sales Data Pipeline» | ссылка в тексте |
+| семантике денег | `dev_region_sales_replacement.md` (две семантики), `dev_lessons.md` §3 «WB API — семантика данных» | ссылка в тексте |
 
 Правила: только агрегирующие SELECT (без дампов фактов); не проверено —
 помечай «не проверено», не выдумывай; короткие слова trgm не ищет.

@@ -18,6 +18,31 @@ When adding a new downloader or analyzer, copy structure from an existing one an
 
 ---
 
+## Карта кода (пакеты и entrypoints)
+
+> Поддерживать при изменениях кода.
+
+**Библиотека `pkg/`:**
+- `pkg/chain/` — ReAct cycle: immutable template (`ReActCycle`) + per-call state (`ReActExecution`); `bundle_resolver.go` — 100 tools → 10 bundles.
+- `pkg/agent/` — Facade: `client.Run(ctx, query)`.
+- `pkg/app/` — DI container: `Initialize()` создаёт и связывает компоненты; `tool_setup.go` — config-driven регистрация tools.
+- `pkg/wb/` — WB SDK: pagination, rate limiting, service layer (Sales, Advertising, Feedbacks, Attribution).
+- Домены v2: `pkg/cards/`, `pkg/prices/`, `pkg/orders/`, `pkg/opsales/`, `pkg/sales/`, `pkg/feedbacks/`, `pkg/campaigns/`, `pkg/supplies/`, `pkg/searchvis/`, `pkg/regionsales/`, `pkg/funnel/`, `pkg/stocks/`, `pkg/nmreport/`, `pkg/onec/`.
+- `pkg/storage/sqlite/` — repository pattern, ~57 таблиц в 9 `*_schema.go`; `pkg/storage/postgres/` — `Pg*Repo` + схемы.
+- `pkg/events/` + `pkg/tui/` — Port & Adapter (tui реализует интерфейсы events).
+- `pkg/prompts/` — Source pattern с fallback: File → Default → API → Database.
+- `pkg/analytics/`, `pkg/dashboard/`, `pkg/progress/`, `pkg/testing/` (wbmock для WB-клиента).
+
+**Entrypoints `cmd/`:**
+- `cmd/poncho/` — main TUI agent; `cmd/simple-agent/` — headless CLI.
+- `cmd/data-downloaders/` — ~24 WB-коллектора + v2-версии; `cmd/data-analyzers/` — анализаторы;
+  `cmd/data-dashboards/` — веб-дашборды; `cmd/test-utils/` — API-пробы; `cmd/fix-utilities/` — точечные фиксы.
+
+**Data flow фреймворка:** Agent (`pkg/agent`) → ReAct (`pkg/chain`) → LLM (`pkg/llm` Provider)
+→ tool calls → Registry (`pkg/tools`) → `Tool.Execute()` → Events (`pkg/events`) → Subscriber (`pkg/tui`).
+
+---
+
 ## Go-Specific Patterns
 
 ### Interfaces
@@ -118,5 +143,10 @@ When in doubt about where code belongs: if it could be used by another Go projec
 
 - **Unit tests** for internal logic with mocked dependencies (`pkg/`)
 - **E2E tests** for downloader workflows with mock clients + SQLite (`cmd/`)
-- **Two mock levels**: HTTP-level (tests rate limiting) vs Service-level (tests business logic)
+- **Two mock levels**: HTTP-level (`mockHTTPClient` — tests rate limiting) vs
+  Service-level (`MockClient`/`MockPromotionClient` — tests business logic)
+- **E2E через `SnapshotDBClient`** — читает из SQLite вместо API
+  (`wb.NewSnapshotDBClient("e2e-snapshot.db")`); коллектор `examples/e2e-mock-collector/`,
+  порядок сбора: Sales → funnel → campaigns → feedbacks
+- `--mock` на всех downloaders возвращает детерминированные фейковые данные
 - Rule 9: Use CLI utilities for verification, not just unit tests

@@ -6,12 +6,23 @@
 |----------|----------------|------------------------|
 | [dev_solid.md](dev_solid.md) | Общие принципы Go, ревью кода | Базовый (переопределяется ниже) |
 | **dev_manifest.md** | Архитектурные правила проекта | **Высший** (immutable) |
+| [ai_manifest.md](ai_manifest.md) | Дисциплина изменений: Understand First, Smallest Correct Change, DoD | **Высший** для diff/scope/дисциплины |
+| [AGENTS.md](AGENTS.md) | Guardrails, операции, маршрут субагентов | **Высший** для безопасности/операций |
 | [dev_best_practices.md](dev_best_practices.md) | Куда положить код, общие паттерны | Средний (отражает текущее состояние) |
+| [dev_lessons.md](dev_lessons.md) | Заработанные факты и гэтчи (WB/PG/карточки/scraper/1C/ops) | Справочный (факты, не правила) |
 | [dev_v2_downloader.md](dev_v2_downloader.md) | Создание v2 даунлоадера (Source/Writer, антипаттерны) | Задачный (пошаговая инструкция) |
 | [dev_v2_postgres.md](dev_v2_postgres.md) | PostgreSQL адаптер (dual-backend, SQL cheat sheet) | Доменный (для PG — побеждает downloader) |
 | [dev_v3_scrub.md](dev_v3_scrub.md) | Миграция загрузчиков на v3 (превентивный scrub, декоратор Writer) | Доменный (для v3-scrub — побеждает v2) |
 | [dev_swagger_reusable_packages.md](dev_swagger_reusable_packages.md) | WB API write-утилиты, sandbox, песочницы | Доменный (для WB write — побеждает) |
 | [dev_data_layers.md](dev_data_layers.md) | Слои данных PG (сырые/аналитические/рекомендательные + action-loop, hybrid-схемы) | Доменный (для слоёв данных / материализованных представлений — побеждает v2_postgres) |
+| [dev_api_tools.md](dev_api_tools.md) | Внутренние API-tools через Service Layer (Client → Service → Tool) | Доменный (для tools — побеждает) |
+| [dev_money_reports.md](dev_money_reports.md) | Money-отчёты WB (issue #5): paid_storage, удержания, возвраты, тарифы | Доменный (для money-reports) |
+| [dev_pg_maintenance.md](dev_pg_maintenance.md) | PG maintenance: REINDEX, диск, `_ccnew`-зомби | Доменный (для ops-PG) |
+| [dev_region_sales_replacement.md](dev_region_sales_replacement.md) | Замена region-sales API: region_sales_daily, row_kind | Доменный (для region-sales) |
+| [dev_wb_promo_fixes.md](dev_wb_promo_fixes.md) | Промо-фиксы WB (кампании, ставки, календарь) | Доменный (для promo) |
+| [dev_wb_stocks_data_notes.md](dev_wb_stocks_data_notes.md) | Остатки WB: заметки по данным и row_kind | Доменный (для остатков) |
+| [dev_wb_chat_robot.md](dev_wb_chat_robot.md) | Чат-робот WB: архитектура и гэтчи | Доменный (для chat-robot) |
+| [dev_pdf.md](dev_pdf.md) | PDF-генерация отчётов | Доменный (для PDF) |
 | [docs/mpstats_api/phase-registry.md](docs/mpstats_api/phase-registry.md) | Реестр фаз и наборы `--phases` загрузчика MPStats, правила доли продавца (перенос в ARM_AI) | Доменный (для mpstats — побеждает общие) |
 
 **Правило:** более специфичный документ побеждает более общий.
@@ -22,8 +33,10 @@
 
 Ozon Seller API (`api-seller.ozon.ru`, 456 эндпоинтов) — следующая платформа после WB. Спека: `docs/ozon_api_swagger/ozon_api.json`. Этот раздел — **decision record**: что переиспользуем, что строим заново, чего нет в принципе.
 
+**Auth & style:** пара `Client-Id` + `Api-Key` на всех эндпоинтах (в WB — 4–5 отдельных ключей); env `OZON_CLIENT_ID` / `OZON_API_KEY`. Все чтения — `POST` + JSON body (даже «list products»); пагинация — `last_item_id`/курсор + `limit` в теле. Спека: 3.7 МБ, 456 путей, 54 домена.
+
 ### Архитектурная позиция
-- **Parallel tree `pkg/ozon/` mirroring `pkg/wb/`** (подтверждает CLAUDE.md → "Extending the Framework"). **НЕ** вводим `pkg/marketplace/` abstraction: WB и Ozon расходятся по форме JSON-ответов, пагинации (Ozon — `last_item_id`+`limit`, всё через `POST`) и модели данных. Абстракция поверх двух расходящихся API = premature (YAGNI).
+- **Parallel tree `pkg/ozon/` mirroring `pkg/wb/`** (decision record, 12.12). **НЕ** вводим `pkg/marketplace/` abstraction: WB и Ozon расходятся по форме JSON-ответов, пагинации (Ozon — `last_item_id`+`limit`, всё через `POST`) и модели данных. Абстракция поверх двух расходящихся API = premature (YAGNI).
 - **PG-first:** Ozon-даунлоадеры таргетят PostgreSQL, переиспользуя `pkg/config/pgconfig.go` (`V2StorageConfig.GetEffectiveDSN()`) и ISP Writer + compile-time assertion из `pkg/storage/postgres/`. SQLite для Ozon — **out of scope** (в отличие от WB, который держит dual-backend исторически). `DiscardWriter` для `--mock` обязателен — zero DB interaction.
 - **Таблицы с префиксом `ozon_`** (по аналогии с `onec_`) — не смешивать с WB-данными в одной схеме. Отдельные доменные репозитории `PgOzon*Repo`.
 

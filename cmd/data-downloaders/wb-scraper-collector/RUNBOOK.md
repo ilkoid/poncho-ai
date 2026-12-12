@@ -56,7 +56,7 @@ Or use `go run ./cmd/data-downloaders/wb-scraper-collector` directly.
 | `--report-only` | HTML report from an existing DB (Stage 7) | read existing |
 
 > ⚠️ `--mock` is NOT read-only against a real DB — it uses a DiscardWriter that opens
-> no database at all. Never point `--db` at `/var/db` in any mode. CLAUDE.md: the
+> no database at all. Never point `--db` at `/var/db` in any mode. AGENTS.md: the
 > production bases under `/var/db` are READ-ONLY for automation.
 
 ## D. SQLite live session (canonical scenario)
@@ -207,7 +207,7 @@ shutdown) — not per capture.
 | `query_id` empty in a capture | The extension stamps it from the active target; the target must arrive with `query_id` from `/targets` (the collector upserts into `search_queries`). |
 | `count` stays 0 in `/state` | Counts update on flush, not per capture. Wait one `flush_interval` (2s default), or `POST /done`. |
 
-## K. Safety (per CLAUDE.md)
+## K. Safety (per AGENTS.md)
 
 - DB: SQLite under `/tmp/*.db`; PostgreSQL `wb_data_test` (**NEVER** `wb_data_prod`,
   **NEVER** `/var/db` — production is READ-ONLY in any mode). The committed config
