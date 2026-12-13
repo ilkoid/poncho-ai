@@ -333,15 +333,21 @@ run go run "$PONCHO/cmd/data-downloaders/download-wb-whremains-v2" --config "$C/
 #  Phase 6b: Catalog directories — справочники WB Content API (PG-only):
 #  wb-content-dict (категории/предметы/характеристики) → wb-content-dirs
 #  (9 справочников значений). Строго после dict: subject-ручки dirs читают
-#  список предметов из wb_content_subjects. В конце ночи — чтобы не делить
-#  ведро «Контент» 100 req/min с cards (Phase 1); справочники меняются редко,
-#  свежесть к утру не критична, но каждый день — без дрейфа. Обе утилиты
+#  список предметов из wb_content_subjects. Только по субботам (issue #6):
+#  справочники меняются редко, а их полный обход — самый долгий код ночи
+#  (13.12: 5ч24м, 4602×429) и главный источник 429 в общем ведре «Контент»
+#  100 req/min (origin ag-content, жжёт не только наш конвейер). Ежедневным
+#  данным свежесть справочников к утру не нужна. Обе утилиты
 #  не принимают --backend: PG-only.
 ###############################################################################
 
-log "── Phase 6b: Catalog directories ──"
-run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dict-v2" --config "$C/download-wb-content-dict-v2-PG.yaml"
-run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dirs-v2" --config "$C/download-wb-content-dirs-v2-PG.yaml"
+if [ "$(date +%u)" = "6" ]; then
+  log "── Phase 6b: Catalog directories ──"
+  run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dict-v2" --config "$C/download-wb-content-dict-v2-PG.yaml"
+  run go run "$PONCHO/cmd/data-downloaders/download-wb-content-dirs-v2" --config "$C/download-wb-content-dirs-v2-PG.yaml"
+else
+  log "── Phase 6b: skipped (справочники только по субботам; сегодня $(date +%A)) ──"
+fi
 
 ###############################################################################
 #  Phase 6c: Money reports — денежный блок WB, issue #5 (PG-only, без --backend).
