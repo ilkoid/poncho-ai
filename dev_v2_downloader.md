@@ -297,6 +297,12 @@ for _, batch := range batches {
 
 ✅ **Correct** — per-item `DELETE WHERE key = ?` or `INSERT OR REPLACE` with correct UNIQUE constraint. If full snapshot replacement needed → ONE `DELETE` before the loop, not inside.
 
+**Исключение — cards (issue #7): delete-after-success, не before.** `DELETE` перед циклом
+обнуляет каталог при падении прогона посреди загрузки. Поэтому `pkg/cards` удаляет строки
+`downloaded_at < runStartedAt` **после** полного успешного прохода и только при всех
+условиях: не `--dry-run`, `--limit == 0`, нет частичных ошибок страниц, сохранена хоть одна
+карточка. Инвариант: `public.cards` = активный каталог.
+
 ### 6. JSON Tags Not Matching Swagger (Silent Data Loss)
 
 WB API uses **mixed naming conventions** across versions. `json.Unmarshal` silently ignores wrong fields → `Type=""`, `Value=0` → **all data lost with no error**.

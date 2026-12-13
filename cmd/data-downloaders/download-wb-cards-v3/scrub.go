@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"time"
 
 	"github.com/ilkoid/poncho-ai/pkg/cards"
 	"github.com/ilkoid/poncho-ai/pkg/scrub"
@@ -40,4 +41,14 @@ func (w *scrubCardsWriter) SaveCards(ctx context.Context, cs []wb.ProductCard) (
 // CountCards delegates unchanged — scrubbing does not affect counts.
 func (w *scrubCardsWriter) CountCards(ctx context.Context) (int, error) {
 	return w.inner.CountCards(ctx)
+}
+
+// CountStaleCards delegates unchanged — scrubbing does not affect prune.
+func (w *scrubCardsWriter) CountStaleCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	return w.inner.CountStaleCards(ctx, cutoff)
+}
+
+// PruneCards delegates unchanged — scrubbing does not affect deletion.
+func (w *scrubCardsWriter) PruneCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	return w.inner.PruneCards(ctx, cutoff)
 }

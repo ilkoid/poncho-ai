@@ -63,17 +63,42 @@ func (r *PgCardsRepo) CountCards(ctx context.Context) (int, error) {
 	return count, err
 }
 
+// Stale-card queries. downloaded_at is TEXT in 'YYYY-MM-DD HH:MM:SS' UTC,
+// matching the value written by saveCardsChunk.
+const (
+	countStaleCardsSQL = `SELECT count(*) FROM cards WHERE downloaded_at < $1`
+	pruneCardsSQL      = `DELETE FROM cards WHERE downloaded_at < $1`
+)
+
+// CountStaleCards counts cards not refreshed since cutoff (no deletion).
+func (r *PgCardsRepo) CountStaleCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	var count int64
+	err := r.pool.QueryRow(ctx, countStaleCardsSQL, cutoff.UTC().Format("2006-01-02 15:04:05")).Scan(&count)
+	return count, err
+}
+
+// PruneCards deletes cards not refreshed since cutoff. Child rows
+// (photos/sizes/characteristics/tags) are removed via FK ON DELETE CASCADE.
+// Returns the number of deleted parent rows.
+func (r *PgCardsRepo) PruneCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := r.pool.Exec(ctx, pruneCardsSQL, cutoff.UTC().Format("2006-01-02 15:04:05"))
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 // preprocessedCard holds flat fields extracted from nested ProductCard structures,
 // ready for batch parent INSERT without re-extracting per row.
 type preprocessedCard struct {
-	Card              wb.ProductCard
-	WholesaleEnabled  bool
-	WholesaleQuantum  int
-	DimLength         float64
-	DimWidth          float64
-	DimHeight         float64
-	DimWeight         float64
-	DimIsValid        bool
+	Card             wb.ProductCard
+	WholesaleEnabled bool
+	WholesaleQuantum int
+	DimLength        float64
+	DimWidth         float64
+	DimHeight        float64
+	DimWeight        float64
+	DimIsValid       bool
 }
 
 // saveCardsChunk saves up to 500 cards in a single transaction.

@@ -49,6 +49,12 @@ type cardsConfig struct {
 	BurstLimit         int    `yaml:"burst_limit"`
 	AdaptiveProbeAfter int    `yaml:"adaptive_probe_after"`
 	MaxBackoffSeconds  int    `yaml:"max_backoff_seconds"`
+
+	// PruneMissing deletes cards not refreshed by a complete successful pass
+	// (dropped out of cards/list: trash/deleted). Invariant: cards = active catalog.
+	PruneMissing bool `yaml:"prune_missing"`
+	// PruneCountOnly counts stale candidates without deleting (first-run safety).
+	PruneCountOnly bool `yaml:"prune_count_only"`
 }
 
 func main() {
@@ -137,8 +143,10 @@ func main() {
 	defer cleanup()
 
 	opts := cards.DownloadOptions{
-		DryRun: *dryRun,
-		Limit:  *limit,
+		DryRun:         *dryRun,
+		Limit:          *limit,
+		PruneMissing:   cfg.Cards.PruneMissing,
+		PruneCountOnly: cfg.Cards.PruneCountOnly,
 		OnProgress: func() func(string) {
 			var page int
 			start := time.Now()
@@ -153,6 +161,23 @@ func main() {
 	result, err := dl.Run(ctx)
 	if err != nil {
 		log.Fatalf("download: %v", err)
+	}
+
+	if cfg.Cards.PruneMissing {
+		switch {
+		case *dryRun:
+			dllog.Log("prune: skipped (dry-run)")
+		case *limit > 0:
+			dllog.Log("prune: skipped (limit set)")
+		case result.Partial:
+			dllog.Log("prune: skipped (partial run)")
+		case result.TotalCards == 0:
+			dllog.Log("prune: skipped (empty catalog)")
+		case cfg.Cards.PruneCountOnly:
+			dllog.Log("prune: %d stale candidates (count-only, nothing deleted)", result.StaleCandidates)
+		default:
+			dllog.Log("prune: %d stale cards deleted", result.Pruned)
+		}
 	}
 
 	dllog.Done(result.Duration, "%d cards, %d pages, %d API requests",

@@ -38,18 +38,22 @@ func NewDownloader(source CardsSource, writer CardsWriter, opts DownloadOptions)
 // Run downloads product cards using cursor-based pagination.
 //
 // Pagination loop:
-//  1. If opts.Resume: load saved cursor from writer.GetCardsLastCursor()
-//  2. Start with PageSize, ascending sort, withPhoto: -1 (all cards)
-//  3. Loop: source.GetCardsPage() → trim by Limit → writer.SaveCards() → writer.SaveCardsCursor()
-//  4. Break when len(cards)==0 || cursor==nil || cursor.Total < pageSize
+//  1. Always start from page 1 with PageSize, ascending sort, withPhoto: -1 (all cards)
+//  2. Loop: source.GetCardsPage() → trim by Limit → writer.SaveCards()
+//  3. Break when len(cards)==0 || cursor==nil || cursor.Total < pageSize
 //
-// Continue-on-error: individual page failures are logged but don't abort.
+// Continue-on-error: individual page failures are logged but don't abort; such a
+// run is marked Partial. After a complete successful pass (no limit, no partial
+// errors, non-empty catalog), optional prune removes cards not refreshed in this
+// run (opts.PruneMissing) — upsert alone never deletes rows that left the catalog.
+//
 // Context cancellation is checked before each page request.
 func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 	start := time.Now()
+	runStartedAt := time.Now().UTC()
 	result := &DownloadResult{}
 
-	// Start from page 1 — always full download (ON CONFLICT upsert is safe)
+	// Start from page 1 — always full download (upsert + prune, see above)
 	settings := wb.CardsSettings{
 		Sort:   &wb.CardsSort{Ascending: true},
 		Filter: &wb.CardsFilter{WithPhoto: -1},
@@ -78,6 +82,9 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 				result.Duration = time.Since(start)
 				return result, fmt.Errorf("failed to fetch page %d: %w", pageNum, err)
 			}
+			// Cards were returned alongside the error: the snapshot is incomplete,
+			// so prune must be skipped.
+			result.Partial = true
 			d.progress("page %d: partial fetch error: %v", pageNum, err)
 		}
 
@@ -129,6 +136,35 @@ func (d *Downloader) Run(ctx context.Context) (*DownloadResult, error) {
 
 	result.TotalCards = totalCards
 	result.Pages = result.Requests
+
+	// Prune stale rows only after a complete successful pass: a full catalog was
+	// read (no limit), no page failed partially, and the catalog was non-empty
+	// (an empty response is treated as an anomaly, never as "delete everything").
+	//
+	// Deliberate deviation from "ONE DELETE before the loop" (dev_v2_downloader.md
+	// §5): cards are upserted page by page, so a delete before the loop would wipe
+	// the previous snapshot and risk data loss on a mid-run failure. Deleting rows
+	// after a confirmed complete pass is the safe snapshot-replacement order.
+	if d.opts.PruneMissing && !d.opts.DryRun && d.opts.Limit == 0 && !result.Partial && totalCards > 0 {
+		if d.opts.PruneCountOnly {
+			n, err := d.writer.CountStaleCards(ctx, runStartedAt)
+			if err != nil {
+				result.Duration = time.Since(start)
+				return result, fmt.Errorf("count stale cards: %w", err)
+			}
+			result.StaleCandidates = n
+			d.progress("stale candidates: %d (count-only, nothing deleted)", n)
+		} else {
+			n, err := d.writer.PruneCards(ctx, runStartedAt)
+			if err != nil {
+				result.Duration = time.Since(start)
+				return result, fmt.Errorf("prune stale cards: %w", err)
+			}
+			result.Pruned = n
+			d.progress("%d stale cards pruned", n)
+		}
+	}
+
 	result.Duration = time.Since(start)
 
 	return result, nil

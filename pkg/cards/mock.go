@@ -207,6 +207,16 @@ func (w *DiscardWriter) CountCards(_ context.Context) (int, error) {
 	return w.saved, nil
 }
 
+// CountStaleCards is a no-op: mock mode knows no catalog timestamps.
+func (w *DiscardWriter) CountStaleCards(_ context.Context, _ time.Time) (int64, error) {
+	return 0, nil
+}
+
+// PruneCards is a no-op: mock mode never touches any database.
+func (w *DiscardWriter) PruneCards(_ context.Context, _ time.Time) (int64, error) {
+	return 0, nil
+}
+
 // Saved returns the total number of cards counted by SaveCards (test helper).
 func (w *DiscardWriter) Saved() int {
 	w.mu.Lock()

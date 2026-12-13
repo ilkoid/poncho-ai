@@ -18,6 +18,14 @@ cards:
   adaptive_probe_after: 10   # OKs перед probe desired rate после 429
   max_backoff_seconds: 60    # Максимальный backoff при 429
 
+  # Prune хвостов (issue #7). Этап 1 — count-only: полный прогон пишет свежие
+  # карточки и только считает кандидатов на удаление (лог:
+  # "prune: N stale candidates (count-only, nothing deleted)"). После сверки
+  # цифры prune_count_only снимается отдельным коммитом → prune начнёт удалять.
+  # Инвариант: cards = активный каталог.
+  prune_missing: true
+  prune_count_only: true
+
 # Хранение — выбор бэкенда
 storage:
   backend: "postgres"          # "sqlite" (pipeline default) | "postgres"

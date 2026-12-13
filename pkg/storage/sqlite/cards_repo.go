@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/ilkoid/poncho-ai/pkg/cards"
 	"github.com/ilkoid/poncho-ai/pkg/wb"
@@ -53,11 +54,15 @@ INSERT OR REPLACE INTO card_documents (
 ) VALUES (?,?,?,?,?,?,?,?,?,?)`
 
 	// Delete child records for a card (before re-insert)
-	deletePhotosSQL         = `DELETE FROM card_photos WHERE nm_id = ?`
-	deleteSizesSQL          = `DELETE FROM card_sizes WHERE nm_id = ?`
+	deletePhotosSQL          = `DELETE FROM card_photos WHERE nm_id = ?`
+	deleteSizesSQL           = `DELETE FROM card_sizes WHERE nm_id = ?`
 	deleteCharacteristicsSQL = `DELETE FROM card_characteristics WHERE nm_id = ?`
-	deleteTagsSQL           = `DELETE FROM card_tags WHERE nm_id = ?`
-	deleteDocumentsSQL      = `DELETE FROM card_documents WHERE nm_id = ?`
+	deleteTagsSQL            = `DELETE FROM card_tags WHERE nm_id = ?`
+	deleteDocumentsSQL       = `DELETE FROM card_documents WHERE nm_id = ?`
+
+	// Stale-card queries (downloaded_at is TEXT in 'YYYY-MM-DD HH:MM:SS' UTC).
+	countStaleCardsSQL = `SELECT count(*) FROM cards WHERE downloaded_at < ?`
+	pruneCardsSQL      = `DELETE FROM cards WHERE downloaded_at < ?`
 )
 
 const cardsChunkSize = 500 // Conservative: each card has many child records
@@ -298,4 +303,24 @@ func (r *SQLiteSalesRepository) CountCards(ctx context.Context) (int, error) {
 	var count int
 	err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM cards").Scan(&count)
 	return count, err
+}
+
+// CountStaleCards counts cards not refreshed since cutoff (no deletion).
+func (r *SQLiteSalesRepository) CountStaleCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	var count int64
+	err := r.db.QueryRowContext(ctx, countStaleCardsSQL,
+		cutoff.UTC().Format("2006-01-02 15:04:05")).Scan(&count)
+	return count, err
+}
+
+// PruneCards deletes cards not refreshed since cutoff. Child rows
+// (photos/sizes/characteristics/tags/documents) are removed via FK ON DELETE
+// CASCADE (foreign keys are enabled by the repository DSN).
+// Returns the number of deleted parent rows.
+func (r *SQLiteSalesRepository) PruneCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := r.db.ExecContext(ctx, pruneCardsSQL, cutoff.UTC().Format("2006-01-02 15:04:05"))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

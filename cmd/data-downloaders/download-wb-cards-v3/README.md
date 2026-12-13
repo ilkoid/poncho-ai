@@ -10,8 +10,10 @@ before persistence; rules come from a YAML file (`storage.scrub_rules_path`,
 see [pkg/scrub](../../../pkg/scrub)). When `scrub_rules_path` is empty, v3 behaves
 identically to v2.
 
-Full snapshot of all product cards — cursor-based pagination, replaces previous
-snapshot on each run. Light domain (~32k records, 3-5 min download).
+Full snapshot of all product cards — cursor-based pagination, upsert on each run.
+After a complete successful pass, optional prune deletes cards that dropped out of
+the active catalog (basket/deleted), so the table stays equal to `cards/list`.
+Light domain (~32k records, 3-5 min download).
 
 ## Features
 
@@ -68,6 +70,9 @@ Same as v2. Table `cards` (parent, PK `nm_id`) + child tables
 - **WB Content API:** 100 req/min, burst 5
 - **Pagination:** cursor-based (WB API native), page size 100
 - **Full snapshot:** no date range, upsert on each run
+- **Prune (optional):** `cards.prune_missing` deletes rows not refreshed by a
+  complete successful pass (`prune_count_only` = count without deleting). Same
+  semantics as v2; scrubbing does not affect prune.
 
 ## Safety
 

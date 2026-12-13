@@ -117,9 +117,17 @@ func (w *scrubCardsWriter) SaveCards(ctx context.Context, cs []wb.ProductCard) (
 	return w.inner.SaveCards(ctx, cs)
 }
 
-// Housekeeping метод: делегирование без изменений.
+// Housekeeping методы: делегирование без изменений.
 func (w *scrubCardsWriter) CountCards(ctx context.Context) (int, error) {
 	return w.inner.CountCards(ctx)
+}
+
+func (w *scrubCardsWriter) CountStaleCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	return w.inner.CountStaleCards(ctx, cutoff)
+}
+
+func (w *scrubCardsWriter) PruneCards(ctx context.Context, cutoff time.Time) (int64, error) {
+	return w.inner.PruneCards(ctx, cutoff)
 }
 ```
 
@@ -192,7 +200,7 @@ storage:
 
 | Домен | Интерфейс | Файл | Data-batch методы (скрабить) | Housekeeping (делегировать) | Стиль |
 |---|---|---|---|---|---|
-| cards | `CardsWriter` | [pkg/cards/types.go](pkg/cards/types.go) | `SaveCards([]wb.ProductCard)` | `CountCards` | paged |
+| cards | `CardsWriter` | [pkg/cards/types.go](pkg/cards/types.go) | `SaveCards([]wb.ProductCard)` | `CountCards`, `CountStaleCards`, `PruneCards` | paged |
 | feedbacks | `Writer` | [pkg/feedbacks/types.go](pkg/feedbacks/types.go) | `SaveFeedbacks([]wb.FeedbackFull)`, `SaveQuestions([]wb.QuestionFull)` | `CountFeedbacks`, `CountQuestions` | paged |
 | onec | `Writer` | [pkg/onec/types.go](pkg/onec/types.go) | `SaveGoods`, `SaveSKUs`, `SaveDimensions`, `SaveOneCPrices([]PriceRow,snapshotDate)`, `SavePIMGoods` | `CleanAll` | paged |
 | campaigns | `CampaignsWriter` | [pkg/campaigns/types.go](pkg/campaigns/types.go) | `SaveCampaigns`, `SaveCampaignDetails`, `SaveFullstats(wb.FlattenAllResult)` ⚠️ struct, не слайс | `GetLastCampaignStatsDateAll`, `PopulateCampaignProducts` | paged |

@@ -51,10 +51,12 @@
 **Каждый домен — свой Writer** с минимальной поверхностью.
 
 ```go
-// cards.CardsWriter — 2 метода
+// cards.CardsWriter — 4 метода
 type CardsWriter interface {
     SaveCards(ctx context.Context, cards []wb.ProductCard) (int, error)
     CountCards(ctx context.Context) (int, error)
+    CountStaleCards(ctx context.Context, cutoff time.Time) (int64, error)
+    PruneCards(ctx context.Context, cutoff time.Time) (int64, error)
 }
 ```
 
@@ -187,6 +189,10 @@ storage:
 
 **YAGNI — не добавлять Resume без необходимости:**
 - **Cards, stocks, prices** (~30k записей, 3-5 мин): полная перезагрузка. ON CONFLICT upsert безопасен.
+  - Cards (issue #7): upsert сам по себе не удаляет строки, выпавшие из активного каталога,
+    поэтому после **полного успешного** прохода идёт prune (`prune_missing`, cutoff = старт
+    прогона). Инвариант: `public.cards` = активный каталог. При `--limit`, `--dry-run`,
+    частичной ошибке страницы или пустом каталоге prune не выполняется.
 - **Sales** (миллионы записей, часы): resume оправдан. Но это решение домена `pkg/sales/`.
 - Writer interface без cursor-методов = проще.
 
@@ -249,7 +255,7 @@ type StorageBackend struct {
 }
 ```
 
-**✅ Вместо:** фокусированные интерфейсы по домену — `cards.CardsWriter` (2 метода), `sales.SalesWriter` (7 методов). Каждый адаптер реализует только нужные.
+**✅ Вместо:** фокусированные интерфейсы по домену — `cards.CardsWriter` (4 метода), `sales.SalesWriter` (7 методов). Каждый адаптер реализует только нужные.
 
 ### 2.2. ❌ pgx как Indirect Dependency
 
