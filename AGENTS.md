@@ -126,7 +126,9 @@ RECOMMENDATION (recommendation.) → tools (pkg/cardupdate, cmd/fix-utilities) �
 
 ## Процесс реализации — субагенты (норма 09.12)
 
-1. **Разведка** — `api-scout` (сам координатор, если проб ≤3). 2. **План** — `EnterPlanMode`
+1. **Разведка** — `api-scout` (внешние API), `data-scout` (БД: схема, объёмы,
+свежесть, качество), `web-scout` (веб: первоисточники, URL/дата/цитата); сам
+координатор, если проб ≤3. 2. **План** — `EnterPlanMode`
 + «ок»; что меняем, что НЕ трогаем, альтернативы, риски, проверка. 3. **Код** —
 `code-builder` (новые `pkg/<domain>/`, storage, CLI). 4. **Аудит кода** — `code-auditor`
 (автор ≠ аудитор) + `downloader-audit`. 5. **Аудит прогона** — `run-auditor` (данные,
