@@ -563,6 +563,8 @@ func (d *Downloader) windowAlreadyDownloaded(ctx context.Context, reportType, fr
 // incrementalFrom — M2: dateFrom для measurements/deductions.
 // FullArchive → "" (API отдаёт с первых данных). Пустая таблица → "" (полный
 // прогон). Непустая → max(dt) − 7 дней перекрытия.
+// dateFrom у обеих ручек — только date-time: date-only даёт 400 "invalid
+// parameter: dateFrom" (issue #8, прогоны 15–16.12).
 func (d *Downloader) incrementalFrom(
 	ctx context.Context,
 	res *Result,
@@ -576,7 +578,7 @@ func (d *Downloader) incrementalFrom(
 	value, ok, err := maxFn(ctx)
 	if err != nil {
 		res.addErr(fmt.Sprintf("%s: watermark: %v (dateFrom = начало периода)", part, err))
-		return formatDate(from)
+		return formatDateStartOfDayUTC(from)
 	}
 	if !ok {
 		return ""
@@ -584,10 +586,10 @@ func (d *Downloader) incrementalFrom(
 	maxTime, err := parseRangeDate(value)
 	if err != nil {
 		res.addErr(fmt.Sprintf("%s: watermark %q: %v (dateFrom = начало периода)", part, value, err))
-		return formatDate(from)
+		return formatDateStartOfDayUTC(from)
 	}
 	maxTime = dateOnly(maxTime.In(msk)).AddDate(0, 0, -watermarkOverlapDays)
-	return formatDate(maxTime)
+	return formatDateStartOfDayUTC(maxTime)
 }
 
 // warnZeroTotal — m2: total=0 при уже собранных строках не «записей нет», а
@@ -673,12 +675,20 @@ func formatDate(t time.Time) string {
 	return t.Format("2006-01-02")
 }
 
+// formatDateStartOfDayUTC — начало дня UTC (YYYY-MM-DDT00:00:00Z). Нужен для
+// dateFrom у warehouse-measurements и deductions: спека объявляет его
+// format: date-time (12-reports.yaml:934-940, :1025-1031), и живой прогон
+// получил 400 "invalid parameter: dateFrom" на date-only (issue #8).
+func formatDateStartOfDayUTC(t time.Time) string {
+	return t.Format("2006-01-02") + "T00:00:00Z"
+}
+
 // formatDateEndOfDayUTC — конец дня UTC (YYYY-MM-DDT23:59:59Z). Нужен для
 // dateTo у warehouse-measurements и deductions: спека объявляет его
-// format: date-time (12-reports.yaml:947-953, :1057-1063), и живой смоук
-// получил 400 "invalid parameter: dateTo" на dateTo=YYYY-MM-DD. dateFrom у
-// этих ручек допускает date; item-returns/acceptance/paid_storage остаются
-// на DATE — их dateTo не трогаем.
+// format: date-time (12-reports.yaml:941-948, :1032-1038), и живой смоук
+// получил 400 "invalid parameter: dateTo" на dateTo=YYYY-MM-DD. Форматтер
+// остаётся отдельным от dateFrom (00:00:00Z): граница конца дня не должна
+// съехать. item-returns/acceptance/paid_storage остаются на DATE — их не трогаем.
 func formatDateEndOfDayUTC(t time.Time) string {
 	return t.Format("2006-01-02") + "T23:59:59Z"
 }

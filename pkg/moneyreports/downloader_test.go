@@ -866,11 +866,11 @@ func TestT15Watermark(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Run: %v", err)
 		}
-		if len(src.measurementsFrom) != 1 || src.measurementsFrom[0] != "2026-11-24" {
-			t.Fatalf("measurements dateFrom = %v, want 2026-11-24 (max-7)", src.measurementsFrom)
+		if len(src.measurementsFrom) != 1 || src.measurementsFrom[0] != "2026-11-24T00:00:00Z" {
+			t.Fatalf("measurements dateFrom = %v, want 2026-11-24T00:00:00Z (max-7)", src.measurementsFrom)
 		}
-		if len(src.deductionsFrom) != 1 || src.deductionsFrom[0] != "2026-11-25" {
-			t.Fatalf("deductions dateFrom = %v, want 2026-11-25 (max-7)", src.deductionsFrom)
+		if len(src.deductionsFrom) != 1 || src.deductionsFrom[0] != "2026-11-25T00:00:00Z" {
+			t.Fatalf("deductions dateFrom = %v, want 2026-11-25T00:00:00Z (max-7)", src.deductionsFrom)
 		}
 	})
 
@@ -889,6 +889,58 @@ func TestT15Watermark(t *testing.T) {
 		}
 		if src.measurementsFrom[0] != "" || src.deductionsFrom[0] != "" {
 			t.Fatalf("FullArchive dateFrom = %q/%q, want пусто", src.measurementsFrom[0], src.deductionsFrom[0])
+		}
+	})
+
+	// Fallback'и incrementalFrom тоже шлют date-time: отказ БД и неразбираемый
+	// watermark дают dateFrom = начало периода в формате T00:00:00Z, а не date.
+	t.Run("watermark error falls back to period start", func(t *testing.T) {
+		src := newFakeSource()
+		fillAllParts(src)
+		w := newFakeWriter()
+		w.maxMeasureErr = errors.New("db down")
+		w.maxDeductErr = errors.New("db down")
+
+		res, err := runDownloader(t, src, w, Options{
+			From: "2026-01-01", To: "2026-12-08",
+			Only: []string{PartMeasurements, PartDeductions},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Errors != 2 {
+			t.Fatalf("res.Errors = %d, want 2 (%v)", res.Errors, res.ErrMessages)
+		}
+		if len(src.measurementsFrom) != 1 || src.measurementsFrom[0] != "2026-01-01T00:00:00Z" {
+			t.Fatalf("measurements dateFrom = %v, want 2026-01-01T00:00:00Z", src.measurementsFrom)
+		}
+		if len(src.deductionsFrom) != 1 || src.deductionsFrom[0] != "2026-01-01T00:00:00Z" {
+			t.Fatalf("deductions dateFrom = %v, want 2026-01-01T00:00:00Z", src.deductionsFrom)
+		}
+	})
+
+	t.Run("invalid watermark falls back to period start", func(t *testing.T) {
+		src := newFakeSource()
+		fillAllParts(src)
+		w := newFakeWriter()
+		w.maxMeasurement = "garbage"
+		w.maxDeduction = "garbage"
+
+		res, err := runDownloader(t, src, w, Options{
+			From: "2026-01-01", To: "2026-12-08",
+			Only: []string{PartMeasurements, PartDeductions},
+		})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if res.Errors != 2 {
+			t.Fatalf("res.Errors = %d, want 2 (%v)", res.Errors, res.ErrMessages)
+		}
+		if len(src.measurementsFrom) != 1 || src.measurementsFrom[0] != "2026-01-01T00:00:00Z" {
+			t.Fatalf("measurements dateFrom = %v, want 2026-01-01T00:00:00Z", src.measurementsFrom)
+		}
+		if len(src.deductionsFrom) != 1 || src.deductionsFrom[0] != "2026-01-01T00:00:00Z" {
+			t.Fatalf("deductions dateFrom = %v, want 2026-01-01T00:00:00Z", src.deductionsFrom)
 		}
 	})
 }

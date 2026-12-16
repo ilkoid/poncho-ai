@@ -19,8 +19,8 @@
 | 2 | `acceptance` | `GET /api/v1/acceptance_report` (create) | seller-analytics | Аналитика | 1/min, burst 1 | окно ≤31 дня |
 | 2 | | `GET /api/v1/acceptance_report/tasks/{id}/status` | seller-analytics | Аналитика | 1/5 с, burst 1 | опрос до done |
 | 2 | | `GET /api/v1/acceptance_report/tasks/{id}/download` | seller-analytics | Аналитика | 1/min, burst 1 | поток; **204 = нет данных** |
-| 3 | `measurements` | `GET /api/analytics/v1/warehouse-measurements` | seller-analytics | Аналитика | 1/min, burst 1 | limit≤1000, offset; `dateTo` **date-time** |
-| 4 | `deductions` | `GET /api/analytics/v1/deductions` | seller-analytics | Аналитика | 1/min, burst 1 | limit≤1000, offset; `dateTo` **date-time** |
+| 3 | `measurements` | `GET /api/analytics/v1/warehouse-measurements` | seller-analytics | Аналитика | 1/min, burst 1 | limit≤1000, offset; `dateFrom`/`dateTo` **date-time** |
+| 4 | `deductions` | `GET /api/analytics/v1/deductions` | seller-analytics | Аналитика | 1/min, burst 1 | limit≤1000, offset; `dateFrom`/`dateTo` **date-time** |
 | 5 | `returns` | `GET /api/analytics/v1/item-returns` | seller-analytics | Аналитика | 1/min, burst 10 | limit≤1000, offset; 204 |
 | 6 | `tariffs` | `GET /api/v1/tariffs/box`, `/pallet`, `/return` | common-api | Statistics (`WB_STAT`) | 60/min, burst 5 | нет пагинации; `date` обязателен |
 | 7 | `balance` | `GET /api/v1/account/balance` | finance-api | Финансы (`WB_API_KEY`) | 1/min, burst 1 | одно значение |
@@ -117,7 +117,8 @@
     upsert'ом по `srid`.
 17. **Watermark measurements/deductions:** таблица пуста → `dateFrom` не
     передаётся (полный прогон с первых данных); непуста → `dateFrom =
-    max(dt)/max(dt_bonus) − 7 дней` перекрытия. `--full-archive` форсит полный
+    max(dt)/max(dt_bonus) − 7 дней` перекрытия в формате
+    `YYYY-MM-DDT00:00:00Z`. `--full-archive` форсит полный
     прогон. Перекрытие дозабирает поздно пришедшие/пересчитанные строки.
 18. **Дедуп create по окну:** если окно `report_type+date_from+date_to` уже
     скачано успешно (`done`, `error=''`) менее 24 ч назад, часть пропускается
@@ -137,13 +138,15 @@
     (`WVB0RUNL`); второй прогон получает ошибку «уже идёт прогон». Это не
     транзакционный lock батчей (`WVB0MONY`). Пул live-прогона поднимает
     `statement_timeout` до 30 минут (окно storage).
-23. **`dateTo` WHM/deductions — `format: date-time`, иначе 400.** Спека
-    (`12-reports.yaml:947-953`, `:1057-1063`) объявляет `dateTo` как date-time;
-    живой смоук: `dateTo=2026-12-11` → `400 {"detail":"invalid parameter:
-    dateTo","origin":"dimension-penalty"}`, а `2026-12-11T23:59:59Z` → 200.
-    Загрузчик передаёт конец дня UTC (`YYYY-MM-DDT23:59:59Z`). `dateFrom`
-    допускает `date`. У item-returns / acceptance / paid_storage `dateTo` —
-    DATE, их формат не меняется.
+23. **`dateFrom`/`dateTo` WHM/deductions — `format: date-time`, иначе 400.**
+    Спека (`12-reports.yaml:934-940`, `:1025-1031` для `dateFrom`;
+    `:941-948`, `:1032-1038` для `dateTo`) объявляет оба как date-time; живьём:
+    `dateTo=2026-12-11` → `400 {"detail":"invalid parameter:
+    dateTo","origin":"dimension-penalty"}`, а `2026-12-11T23:59:59Z` → 200;
+    `dateFrom=2026-12-06` → 400 «invalid parameter: dateFrom» (ночи 15–16.12,
+    issue #8), а `2026-12-06T00:00:00Z` → 200 (проба 16.12). Загрузчик передаёт
+    начало/конец дня UTC (`YYYY-MM-DDT00:00:00Z` / `T23:59:59Z`). У item-returns
+    / acceptance / paid_storage `dateTo` — DATE, их формат не меняется.
 24. **`width/length/height` WHM — дробные, не int.** Живьём `28.5` см (на
     первых 1000 строках разведки были целые — не гарантия). Поля `float64`,
     колонки `DOUBLE PRECISION NOT NULL DEFAULT 0`; уже созданная INTEGER-схема
