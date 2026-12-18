@@ -94,7 +94,7 @@ postgresql://postgres@localhost:5432/wb_data_prod?sslmode=disable
 shell-синтаксис `export VAR='...'` с одинарными кавычками (критично для `!`, `@`,
 `$` в паролях/ключах). Скрипты навыка загружают `.env` через subprocess к `zsh`
 (см. `scripts/db.py` → `load_env`), потому что **`zsh -c` non-interactive НЕ
-исполняет `~/.zshrc`** (см. AGENTS.md gotcha) — там `PG_PWD` пуст.
+исполняет `~/.zshrc`** (см. AGENTS.md → .env — CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3`) — там `PG_PWD` пуст.
 
 ⚠️ **Никогда не полагайся на интерактивный env.** Перед любым ручным `psql`
 сначала сделай:

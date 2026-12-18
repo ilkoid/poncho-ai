@@ -8,7 +8,7 @@
 - [dev_v2_postgres.md](dev_v2_postgres.md) — Writer-интерфейсы для downloader (dual-backend)
 - [dev_manifest.md](dev_manifest.md) — Rule 1 (Tool Interface), Rule 6 (Port & Adapter)
 - [dev_best_practices.md](dev_best_practices.md) — общие паттерны, Rule 0: Code Reuse First
-- [AGENTS.md](AGENTS.md) — WB API, Tool interface, команды
+- [AGENTS.md](AGENTS.md) → CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3` — WB API, Tool interface, команды
 
 ---
 

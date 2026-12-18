@@ -14,13 +14,14 @@ architecture and style. It does not repeat project rules — it enforces restrai
   secrets only from `.env` / env.
 - **Architecture canon:** [`dev_manifest.md`](dev_manifest.md) (immutable rules,
   package boundaries, document map). **Guardrails:** [`AGENTS.md`](AGENTS.md) —
-  `.env`, secrets, **MASS WRITES FORBIDDEN**, DB reality.
+  полный текст: CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3` — `.env`, secrets,
+  **MASS WRITES FORBIDDEN**, DB reality.
 - **Domain guides:** `dev_v2_downloader.md`, `dev_v2_postgres.md`,
   `dev_swagger_reusable_packages.md`, `dev_data_layers.md`, `dev_v3_scrub.md`,
   `dev_api_tools.md`; hard-won facts — [`dev_lessons.md`](dev_lessons.md).
 - **Standard:** [`dev_solid.md`](dev_solid.md) + [`dev_best_practices.md`](dev_best_practices.md).
 
-**Priority:** `AGENTS.md` wins on security/guardrails and project operations;
+**Priority:** `AGENTS.md` (CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3`) wins on security/guardrails and project operations;
 `dev_manifest.md` wins on architecture; this manifest wins on **change discipline**;
 a more specific `dev_*` document wins over a general one.
 
@@ -122,7 +123,8 @@ A task is complete only if:
 - Errors are handled correctly; comments remain accurate.
 - Code matches project style; new abstractions are justified.
 - Required checks pass: `go build ./...`, `go vet ./...`, `go test ./...`, and
-  `golangci-lint run --new-from-rev=<base> ./...` (see `AGENTS.md` → Линтер).
+  `golangci-lint run --new-from-rev=<base> ./...` (see `AGENTS.md` → Fast Start /
+  Линтер — CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3`).
 - The change is understandable during code review.
 
 # Golden Rule

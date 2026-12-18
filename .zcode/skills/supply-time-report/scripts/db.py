@@ -1,8 +1,9 @@
 """Подключение к PostgreSQL для skill `supply-time-report`.
 
 Env загружается из канонического файла проекта /Users/ilkoid/dev/poncho-ai/.env
-(см. AGENTS.md — это shell-синтаксис `export VAR='...'` с одинарными кавычками,
-не dotenv-формат). Поэтому парсим его через zsh, а не python-dotenv.
+(см. AGENTS.md → .env — CrossMind 93da1b7a-9a3b-4ea6-a89f-386a42ced3c3; это
+shell-синтаксис `export VAR='...'` с одинарными кавычками, не dotenv-формат).
+Поэтому парсим его через zsh, а не python-dotenv.
 
 DSN резолвится по той же логике, что и pkg/config/pgconfig.go GetEffectiveDSN:
 host/port/user/password/database из env с дефолтами.
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-# Канонический источник секретов проекта (см. AGENTS.md, раздел ".env").
+# Канонический источник секретов проекта (AGENTS.md → .env; CrossMind 93da1b7a-9a3b-4ea6-a89f-386a42ced3c3).
 ENV_FILE = "/Users/ilkoid/dev/poncho-ai/.env"
 
 # Дефолты совпадают с pkg/config/pgconfig.go (BuildPgDSN): localhost:5432.
@@ -51,13 +52,13 @@ class DSN:
 def load_env(env_file: str = ENV_FILE) -> dict[str, str]:
     """Source'ит .env через zsh и возвращает dict переменных.
 
-    zsh -c non-interactive НЕ исполняет ~/.zshrc (см. AGENTS.md gotcha),
+    zsh -c non-interactive НЕ исполняет ~/.zshrc (см. AGENTS.md → .env; CrossMind 93da1b7a-9a3b-4ea6-a89f-386a42ced3c3),
     поэтому source'им .env явно. `set -a` экспортирует все переменные в env.
     """
     if not os.path.exists(env_file):
         raise FileNotFoundError(
             f".env не найден: {env_file}. Это канонический источник секретов "
-            "проекта (см. AGENTS.md)."
+            "проекта (см. AGENTS.md → .env; CrossMind 93da1b7a-9a3b-4ea6-a89f-386a42ced3c3)."
         )
     # Выводим нужные переменные через echo "${VAR:-}" внутри того же shell-процесса,
     # который уже source'ил .env. Используем ${VAR:-} (а не printenv VAR), потому что
@@ -84,7 +85,7 @@ def load_env(env_file: str = ENV_FILE) -> dict[str, str]:
         if val:
             env[key] = val
     if "PG_PWD" not in env or not env["PG_PWD"]:
-        # Двойная проверка (AGENTS.md): printenv может быть пустым, если var
+        # Двойная проверка (AGENTS.md → .env; CrossMind 93da1b7a-9a3b-4ea6-a89f-386a42ced3c3): printenv может быть пустым, если var
         # не загружена. Проверяем прямо в файле.
         raise RuntimeError(
             f"PG_PWD пуст после source {env_file}. Проверьте grep PG_PWD {env_file}."
@@ -108,7 +109,7 @@ def connect(dsn: DSN | None = None, statement_timeout: str = "60s") -> psycopg2.
     """Открывает соединение, выставляет statement_timeout и проверяет пинг.
 
     Параметр password передаётся psycopg2 через kwargs (не в conninfo строке),
-    чтобы не светиться в `ps`. См. AGENTS.md gotcha про PGPASSWORD.
+    чтобы не светиться в `ps`. См. AGENTS.md → .env (CrossMind 93da1b7a-9a3b-4ea6-a89f-386a42ced3c3) про PGPASSWORD.
     """
     dsn = dsn or resolve_dsn()
     conn = psycopg2.connect(

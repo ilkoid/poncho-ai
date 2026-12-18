@@ -1,6 +1,7 @@
 # dev_lessons.md — заработанные факты (poncho-ai)
 
-> Только факты, оплаченные инцидентами и живыми пробами. Правила — `AGENTS.md`,
+> Только факты, оплаченные инцидентами и живыми пробами. Правила — `AGENTS.md`
+> (полный текст — CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3`),
 > `ai_manifest.md`, `dev_manifest.md`; архитектура — профильные `dev_*.md`.
 > Факт восстанавливается кодом/спекой — здесь не дублируется.
 
@@ -48,7 +49,7 @@
 - **Корзина (trash):** фильтр `skipped_basket`; nmId из корзины в батче → HTTP 400 на весь батч. ИЗ КОРЗИНЫ НЕ УДАЛЯЕМ.
 - Перед любым card-`--apply` кеш карточек свежий: гард `max_snapshot_age_hours` (fix-card-dimensions-v1.5).
 - `ilkoid/cards.yaml`: реальный ключ резолвится `cards.api_key_env` > `WB_API_KEY` > значение конфига; `db_path` переопределяется `ilkoid.sh --db` (изолированный `fixer.db`, не прод).
-- `--apply` запускает только пользователь (см. AGENTS.md → WB API Safety).
+- `--apply` запускает только пользователь (см. AGENTS.md → WB API Safety — CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3`).
 
 ## 5. PostgreSQL / pgx
 

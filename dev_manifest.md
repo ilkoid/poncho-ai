@@ -7,7 +7,7 @@
 | [dev_solid.md](dev_solid.md) | Общие принципы Go, ревью кода | Базовый (переопределяется ниже) |
 | **dev_manifest.md** | Архитектурные правила проекта | **Высший** (immutable) |
 | [ai_manifest.md](ai_manifest.md) | Дисциплина изменений: Understand First, Smallest Correct Change, DoD | **Высший** для diff/scope/дисциплины |
-| [AGENTS.md](AGENTS.md) | Guardrails, операции, маршрут субагентов | **Высший** для безопасности/операций |
+| [AGENTS.md](AGENTS.md) → CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3` | Guardrails, операции, маршрут субагентов | **Высший** для безопасности/операций |
 | [dev_best_practices.md](dev_best_practices.md) | Куда положить код, общие паттерны | Средний (отражает текущее состояние) |
 | [dev_lessons.md](dev_lessons.md) | Заработанные факты и гэтчи (WB/PG/карточки/scraper/1C/ops) | Справочный (факты, не правила) |
 | [dev_v2_downloader.md](dev_v2_downloader.md) | Создание v2 даунлоадера (Source/Writer, антипаттерны) | Задачный (пошаговая инструкция) |

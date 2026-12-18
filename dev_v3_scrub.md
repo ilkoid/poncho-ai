@@ -309,7 +309,7 @@ gofmt -l pkg/scrub/ cmd/data-downloaders/download-wb-<domain>-v3/
 go vet ./cmd/data-downloaders/download-wb-<domain>-v3/...
 ```
 
-**Реальный прогон v3 на прод-БД — только пользователь вручную** (AGENTS.md → DB Reality Check: агент не пишет в `/var/db`). Отладка: `--db /tmp/test.db` или `-PG` с `wb_data_test`.
+**Реальный прогон v3 на прод-БД — только пользователь вручную** (AGENTS.md → DB Reality Check — CrossMind `93da1b7a-9a3b-4ea6-a89f-386a42ced3c3`: агент не пишет в `/var/db`). Отладка: `--db /tmp/test.db` или `-PG` с `wb_data_test`.
 
 ---
 
