@@ -271,6 +271,8 @@ func showDiff(ctx context.Context, db *sql.DB) error {
 			status = " [SKIPPED_HOLLOW: " + r.ErrorMsg + "]"
 		} else if r.Status == "skipped_basket" {
 			status = " [SKIPPED_BASKET: " + r.ErrorMsg + "]"
+		} else if r.Status == "skipped_gone" {
+			status = " [SKIPPED_GONE: " + r.ErrorMsg + "]"
 		}
 		fmt.Printf("%-12d %-20s | %-30s | %-30s%s\n", r.NmID, r.VendorCode, old, new, status)
 	}

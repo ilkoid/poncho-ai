@@ -168,6 +168,7 @@ func stagingStatuses(t *testing.T, db *sql.DB) map[int][2]string {
 type fakeWBClient struct {
 	posts        [][]int
 	poison       map[int]bool
+	notFound     map[int]bool // nmID уже нет в WB: 400 «can not be found», errorText=""
 	rejectAll    bool
 	transportErr error
 	// realistic400 моделирует РЕАЛЬНЫЙ клиент при HTTP 4xx (ночь 06.11):
@@ -180,6 +181,12 @@ func wrapped400() error {
 	return errors.New(`update cards: wb api error: status 400, body: {"title":"Invalid request body","detail":"Invalid request format"}`)
 }
 
+// notFoundErr — реалистичный отказ WB для удалённой карточки: HTTP 400,
+// errorText пустой, тело ответа зашито в текст ошибки (как у реального клиента).
+func notFoundErr(nm int) error {
+	return fmt.Errorf(`update cards: wb api error: status 400, body: {"data":null,"error":true,"errorText":"Failed to update, nm %d can not be found","additionalErrors":{}}`, nm)
+}
+
 func (f *fakeWBClient) UpdateCards(_ context.Context, _ string, _, _ int, cards []wb.CardUpdateItem) (string, string, error) {
 	ids := make([]int, len(cards))
 	for i, c := range cards {
@@ -188,6 +195,11 @@ func (f *fakeWBClient) UpdateCards(_ context.Context, _ string, _, _ int, cards 
 	f.posts = append(f.posts, ids)
 	if f.transportErr != nil {
 		return "", "", f.transportErr
+	}
+	for _, c := range cards {
+		if f.notFound[c.NmID] {
+			return "", "", notFoundErr(c.NmID)
+		}
 	}
 	rejected := f.rejectAll
 	if !rejected {
@@ -610,6 +622,93 @@ func TestRunApplyTransportStillNoBisect(t *testing.T) {
 	for _, nm := range []int{1, 2, 3, 4} {
 		if !strings.Contains(st[nm][1], "транспорт") {
 			t.Fatalf("карточка %d должна быть «транспорт», а не бисект: %v", nm, st[nm])
+		}
+	}
+}
+
+// ============================================================================
+// 9. Ghost-карточка (issue #9): WB 400 «can not be found» → skipped_gone,
+//    не failed, без взвода предохранителя
+// ============================================================================
+
+func TestIsCardNotFoundError(t *testing.T) {
+	cases := []struct {
+		name   string
+		detail string
+		want   bool
+	}{
+		{"errorText без обёртки", "update cards API error: Failed to update, nm 343217002 can not be found", true},
+		{"HTTP-обёртка с телом", `update cards: wb api error: status 400, body: {"data":null,"error":true,"errorText":"Failed to update, nm 343217002 can not be found","additionalErrors":{}}`, true},
+		{"другой 400 — не наш случай", `update cards: wb api error: status 400, body: {"title":"Invalid request body","detail":"Invalid request format"}`, false},
+		{"транспортный таймаут", "dial tcp: i/o timeout", false},
+		{"пустая строка", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isCardNotFoundError(tc.detail); got != tc.want {
+				t.Fatalf("isCardNotFoundError(%q) = %v, want %v", tc.detail, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunApplySkipsGoneCard(t *testing.T) {
+	db := newApplyTestDB(t)
+	seedCard(t, db, cardSeed{nmID: 9001})
+	seedStaging(t, db, 9001, "")
+
+	fake := &fakeWBClient{notFound: map[int]bool{9001: true}}
+	if err := runApply(context.Background(), db, fake, applyTestConfig(30), false, false); err != nil {
+		t.Fatalf("skipped_gone — не провал, ожидался nil: %v", err)
+	}
+
+	st := stagingStatuses(t, db)
+	if st[9001][0] != "skipped_gone" {
+		t.Fatalf("ожидался skipped_gone: %v", st[9001])
+	}
+	if !strings.Contains(st[9001][1], "can not be found") {
+		t.Fatalf("error_msg должен содержать причину WB: %v", st[9001])
+	}
+	for nm, s := range st {
+		if s[0] == "error" {
+			t.Fatalf("карточка %d не должна быть error: %v", nm, s)
+		}
+	}
+}
+
+func TestRunApplyBisectGoneDoesNotAbort(t *testing.T) {
+	db := newApplyTestDB(t)
+	ghosts := []int{9001, 9002, 9003, 9004}
+	alive := []int{9005, 9006}
+	for _, nm := range append(append([]int{}, ghosts...), alive...) {
+		seedCard(t, db, cardSeed{nmID: nm})
+		seedStaging(t, db, nm, "")
+	}
+
+	notFound := make(map[int]bool, len(ghosts))
+	for _, nm := range ghosts {
+		notFound[nm] = true
+	}
+	fake := &fakeWBClient{notFound: notFound}
+	err := runApply(context.Background(), db, fake, applyTestConfig(6), false, true)
+	if err != nil {
+		t.Fatalf("ghost'ы не должны валить прогон (0 failed): %v", err)
+	}
+
+	st := stagingStatuses(t, db)
+	for _, nm := range ghosts {
+		if st[nm][0] != "skipped_gone" {
+			t.Fatalf("ghost %d: ожидался skipped_gone: %v", nm, st[nm])
+		}
+	}
+	for _, nm := range alive {
+		if st[nm][0] != "applied" {
+			t.Fatalf("живая карточка %d: ожидался applied: %v", nm, st[nm])
+		}
+	}
+	for nm, s := range st {
+		if s[0] == "error" {
+			t.Fatalf("карточка %d в error (abort/без атрибуции?): %v", nm, s)
 		}
 	}
 }

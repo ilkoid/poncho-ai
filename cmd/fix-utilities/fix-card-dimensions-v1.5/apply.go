@@ -55,6 +55,7 @@ type applyRun struct {
 	sent             int
 	failed           int
 	skippedHollow    int
+	skippedGone      int
 	appliedThisChunk []cardSend
 }
 
@@ -82,6 +83,8 @@ func buildDimensionUpdatePayload(ctx context.Context, u *cardupdate.CardUpdater,
 // 8 ночей писал «OK» при 0 применённых (инцидент 28.10–05.11).
 // skipped_hollow — не провал: неполные карточки ждут дозаполнения и возвращаются
 // следующей ночью (staging пересоздаётся каждым --stage).
+// skipped_gone — не провал: карточка удалена в WB (ghost в кеше cards, issue #9),
+// повторять её отправку бессмысленно; кеш подчищается prune_missing загрузчика.
 func runApply(ctx context.Context, db *sql.DB, client wbUpdateClient, cfg *Config, dryRun, allowHollow bool) error {
 	if !dryRun {
 		if err := checkSnapshotFreshness(ctx, db, cfg.maxSnapshotAgeHours()); err != nil {
@@ -133,7 +136,7 @@ func runApply(ctx context.Context, db *sql.DB, client wbUpdateClient, cfg *Confi
 		}
 	}
 
-	fmt.Printf("\nDone: %d sent, %d failed, %d skipped_hollow\n", a.sent, a.failed, a.skippedHollow)
+	fmt.Printf("\nDone: %d sent, %d failed, %d skipped_hollow, %d skipped_gone\n", a.sent, a.failed, a.skippedHollow, a.skippedGone)
 	switch {
 	case stopErr != nil:
 		return stopErr
@@ -295,6 +298,15 @@ func isWBRejectionError(err error) bool {
 	return strings.Contains(msg, "wb api error: status 4") && !strings.Contains(msg, "status 429")
 }
 
+// isCardNotFoundError отличает отказ «карточки уже нет в WB» от прочих 400:
+// WB отвечает 400 «Failed to update, nm <id> can not be found», когда карточка
+// удалена в WB (автоудаление из корзины через >30 дней без остатков, ghost в
+// кеше cards); текст приходит либо в errorText, либо внутри HTTP-обёртки
+// «wb api error: status 400, body: …» — та же причина, что у isWBRejectionError.
+func isCardNotFoundError(detail string) bool {
+	return strings.Contains(detail, "can not be found")
+}
+
 // sendChunk — POST чанка; при WB-уровневом отказе (errorText != "" ИЛИ
 // HTTP-обёртка 4xx в тексте ошибки — см. isWBRejectionError) делит пополам
 // до одиночных карточек: чистые под-чанки применяются, яд получает
@@ -342,6 +354,13 @@ func (a *applyRun) sendChunk(ctx context.Context, cards []cardSend) {
 		log.Printf("  batch %d cards: %v", len(cards), err)
 		a.failAll(ctx, cards, "транспорт: "+err.Error())
 	case len(cards) == 1:
+		if isCardNotFoundError(detail) {
+			// Карточки уже нет в WB: не failed и не noteSingleReject — иначе
+			// 3 ghost подряд при sent==0 взводят bisect.abort и блокируют батч.
+			a.markStatus(ctx, cards[0].row.NmID, "skipped_gone", "WB: карточка не найдена (удалена в WB): "+detail)
+			a.skippedGone++
+			break
+		}
 		a.markStatus(ctx, cards[0].row.NmID, "error", "WB: "+detail)
 		a.failed++
 		a.noteSingleReject(detail)

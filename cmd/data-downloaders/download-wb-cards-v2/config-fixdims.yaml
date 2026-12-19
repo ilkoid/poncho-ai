@@ -16,6 +16,8 @@ cards:
   burst_limit: 4             # Burst для rate limiter
   adaptive_probe_after: 10   # OK-ответов до probe desired rate после 429
   max_backoff_seconds: 60    # Максимальный backoff при 429
+  prune_missing: true        # удалять из кеша карточки, выпавшие из cards/list (удалены в корзину/навсегда)
+  prune_count_only: true     # этап 1: только посчитать хвосты, ничего не удаляя; этап 2 — false (отдельно)
 
 storage:
   backend: "sqlite"
