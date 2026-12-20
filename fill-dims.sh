@@ -12,7 +12,9 @@
 # Повторный запуск идемпотентен.
 #
 # Usage:  bash fill-dims.sh [конфиг]     (default: config-years-25-26.yaml)
+#         bash fill-dims.sh --test-notify (проверить доставку в Telegram)
 # Cron:   30 2 * * * bash /Users/ilkoid/dev/poncho-ai/fill-dims.sh >> /Users/ilkoid/dev/poncho-ai/logs/cron-fill-dims.log 2>&1
+# Уведомления: Telegram на OK и FAILED (TG_BOT_TOKEN/TG_CHAT_ID в .env; TG_PROXY опционален).
 
 set -euo pipefail
 
@@ -21,9 +23,47 @@ FIX="$REPO/cmd/fix-utilities/fix-card-dimensions-v1.5"
 CFG="$FIX/${1:-config-years-25-26.yaml}"
 DB="$HOME/dev/fix-dims.db"
 STATUS="$REPO/logs/fill-dims-last-run.txt"
+LOGFILE="$REPO/logs/cron-fill-dims.log"   # крон пишет сюда stdout/err (хвост для FAILED-уведомления)
+STAGING_SUMMARY=""                        # сводка статусов staging для OK-уведомления (фаза 6)
+TG_TAG=""                                 # тег машины в Telegram (задаётся после source .env)
 
 # cron PATH минимален (/usr/bin:/bin) — добавляем homebrew (go), как в run-download-all-daily.sh
 export PATH="/opt/homebrew/bin:$PATH"
+
+# ── Telegram-уведомления (креды TG_BOT_TOKEN/TG_CHAT_ID в .env; TG_PROXY опционален). ──
+#    Идиома соседей (download-all-v2.sh:51, run-nightly-download.sh:90): 0 = доставлено,
+#    1 = нет (прогон не роняет). Токен передаётся curl через --config - (stdin), не в argv.
+tg_send() {
+    local text="$1" resp proxy_args=()
+    if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+        echo "$(date '+%F %T') WARNING: TG_BOT_TOKEN/TG_CHAT_ID не заданы в ${REPO}/.env — уведомление пропущено" >&2
+        return 1
+    fi
+    if [ -n "${TG_PROXY:-}" ]; then
+        proxy_args=(--proxy "${TG_PROXY}")
+    fi
+    resp=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_BOT_TOKEN" \
+        | curl -s --connect-timeout 10 --max-time 30 --config - ${proxy_args[@]+"${proxy_args[@]}"} \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${text}")
+    if printf '%s' "$resp" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+        return 0
+    fi
+    echo "$(date '+%F %T') WARNING: Telegram отклонил отправку: ${resp:0:300}" >&2
+    return 1
+}
+
+# --test-notify: проверить доставку в Telegram (без лока и без прогона фаз).
+if [[ "${1:-}" == "--test-notify" ]]; then
+    set -a; source "$REPO/.env"; set +a
+    TG_TAG="${TG_TAG:-[Mac $(hostname -s 2>/dev/null || hostname)] fill-dims}"
+    if tg_send "✅ ${TG_TAG}: тест Telegram OK ($(date '+%Y-%m-%d %H:%M:%S'), host $(hostname))"; then
+        echo "OK: сообщение доставлено в Telegram"
+        exit 0
+    fi
+    echo "FAIL: сообщение не доставлено (подробности выше)" >&2
+    exit 1
+fi
 
 # Лок: не пускать второй прогон, пока живёт первый
 LOCK="$REPO/.fill-dims.lock"
@@ -34,17 +74,28 @@ fi
 
 # Статус последнего прогона: OK/FAILED + время (ночными провалами можно поймать одним взглядом)
 finish() {
-    local rc=$?
+    local rc=$? ts
+    ts="$(date '+%F %T')"
     rmdir "$LOCK" 2>/dev/null || true
     if [[ $rc -eq 0 ]]; then
-        echo "$(date '+%F %T') OK" > "$STATUS"
+        echo "$ts OK" > "$STATUS"
+        tg_send "✅ ${TG_TAG:-fill-dims} fill-dims: OK, ${ts}, host $(hostname)${STAGING_SUMMARY:+ · ${STAGING_SUMMARY}}" || true
     else
-        echo "$(date '+%F %T') FAILED rc=$rc" >> "$STATUS"
+        echo "$ts FAILED rc=$rc" >> "$STATUS"
+        local tail_log text
+        tail_log="$(tail -25 "$LOGFILE" 2>/dev/null || true)"
+        text="⛔ ${TG_TAG:-fill-dims} fill-dims: упал rc=${rc}, ${ts}, host $(hostname), лог: ${LOGFILE}
+
+Хвост лога:
+${tail_log}"
+        text=${text:0:3500}
+        tg_send "$text" || true
     fi
 }
 trap finish EXIT
 
 set -a; source "$REPO/.env"; set +a
+TG_TAG="${TG_TAG:-[Mac $(hostname -s 2>/dev/null || hostname)] fill-dims}"
 if [[ -z "${WB_API_ANALYTICS_AND_PROMO_KEY:-}" && -z "${WB_API_KEY:-}" ]]; then
     echo "$(date '+%F %T') ERROR: в .env нет WB_API_ANALYTICS_AND_PROMO_KEY / WB_API_KEY" >&2
     exit 1
@@ -101,5 +152,6 @@ go run "$FIX" --apply --config "$CFG"
 echo "=== $(date '+%F %T') статусы staging ==="
 if command -v sqlite3 >/dev/null 2>&1; then
     sqlite3 "$DB" "SELECT status, COUNT(*) FROM fix_card_dimensions_staging GROUP BY status;"
+    STAGING_SUMMARY="$(sqlite3 "$DB" "SELECT status || ' ' || COUNT(*) FROM fix_card_dimensions_staging GROUP BY status;" | paste -sd ',' -)"
 fi
 echo "=== $(date '+%F %T') fill-dims: готово ==="
